@@ -1,0 +1,84 @@
+import * as Context from "effect/Context";
+import type * as Effect from "effect/Effect";
+import type { PoolError } from "./errors";
+import type { AppendEvidence, Command, TrackedIssue } from "./types";
+
+export interface IssueTrackerShape {
+  readonly list: Effect.Effect<ReadonlyArray<TrackedIssue>, PoolError>;
+  readonly ensureClaimLabel: Effect.Effect<void, PoolError>;
+  isAvailable(number: number, approval: boolean): Effect.Effect<boolean, PoolError>;
+  claim(number: number): Effect.Effect<boolean, PoolError>;
+  releaseClaim(number: number): Effect.Effect<void, PoolError>;
+  comment(number: number, body: string): Effect.Effect<void, PoolError>;
+  file(
+    title: string,
+    body: string,
+    labels?: ReadonlyArray<string>,
+  ): Effect.Effect<TrackedIssue, PoolError>;
+  hasClosedWork(number: number): Effect.Effect<boolean, PoolError>;
+  suppressesRecurrence(number: number): Effect.Effect<boolean, PoolError>;
+  appendEvidence(
+    issue: TrackedIssue,
+    items: ReadonlyArray<AppendEvidence>,
+  ): Effect.Effect<void, PoolError>;
+  approvalRequest(number: number): Effect.Effect<number, PoolError>;
+  parkApproval(
+    number: number,
+    event: number,
+  ): Effect.Effect<"parked" | "pending" | "superseded", PoolError>;
+  releaseApproval(number: number, event: number, parked?: boolean): Effect.Effect<void, PoolError>;
+  clearParking(number: number): Effect.Effect<void, PoolError>;
+}
+
+export class IssueTracker extends Context.Service<IssueTracker, IssueTrackerShape>()(
+  "IssuePool/IssueTracker",
+) {}
+
+export type ApprovalEvidence =
+  | { readonly kind: "council"; readonly taskId: string; readonly decision: string }
+  | { readonly kind: "human" }
+  | null;
+
+export interface WorkerRunnerShape {
+  find(
+    number: number,
+    approval: number | null,
+    reserved: boolean,
+  ): Effect.Effect<string | null, PoolError>;
+  start(number: number, approval: number | null): Effect.Effect<string, PoolError>;
+  hasLocalBranch(issue: number, approval: number | null): Effect.Effect<boolean, PoolError>;
+  notifyOrphan(issue: number, slot: number): Effect.Effect<void, PoolError>;
+  approvalEvidence(
+    thread: string,
+    issue: number,
+    event: number,
+  ): Effect.Effect<ApprovalEvidence, PoolError>;
+  humanApproval(
+    thread: string,
+    issue: number,
+    event: number,
+  ): Effect.Effect<{ readonly decision: string } | null, PoolError>;
+  approvalFinished(thread: string): Effect.Effect<boolean, PoolError>;
+  retryApproval(thread: string, issue: number, event: number): Effect.Effect<void, PoolError>;
+}
+
+export class WorkerRunner extends Context.Service<WorkerRunner, WorkerRunnerShape>()(
+  "IssuePool/WorkerRunner",
+) {}
+
+export interface AdmissionControlShape {
+  admit(
+    issue: number,
+    attempts: number,
+    startedThreads: ReadonlySet<string>,
+  ): Effect.Effect<boolean, PoolError>;
+}
+
+export class AdmissionControl extends Context.Service<AdmissionControl, AdmissionControlShape>()(
+  "IssuePool/AdmissionControl",
+) {}
+
+export class CommandRunner extends Context.Service<
+  CommandRunner,
+  { readonly run: Command }
+>()("IssuePool/CommandRunner") {}

@@ -1,0 +1,312 @@
+import { Database } from "bun:sqlite";
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as Effect from "effect/Effect";
+import { resolveRepository, verifyProjectOrigin } from "../src/github";
+import { acquireStateLock } from "../src/lock";
+import {
+  approvalTokens,
+  parseBriefEnvelope,
+  wrapApprovalBrief,
+  wrapWorkerBrief,
+} from "../src/protocol";
+import { renderSystemdUnits } from "../src/systemd";
+import { activePoolWorkers, createT3Runner } from "../src/t3";
+import { definePool, type Command, type RepositoryInfo } from "../src/types";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "issue-pool-test-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("protocol envelopes", () => {
+  test("wraps and parses modern worker and approval briefs", () => {
+    const workerText = wrapWorkerBrief(123, 45, "Do the thing");
+    expect(parseBriefEnvelope(workerText)).toEqual({ repoId: 123, issue: 45, eventId: undefined });
+
+    const approvalText = wrapApprovalBrief(123, 45, 999, "Decide");
+    expect(parseBriefEnvelope(approvalText)).toEqual({ repoId: 123, issue: 45, eventId: 999 });
+  });
+
+  test("parses legacy KvitBit and Deskohub briefs for seamless adoption", () => {
+    const kvitbit =
+      "$full-send\n\n<!-- issue-pool-repository-id:888 -->\n\nOwn https://github.com/KvitBit/KvitBit/issues/77 through investigation.";
+    expect(parseBriefEnvelope(kvitbit)).toEqual({ repoId: 888, issue: 77 });
+
+    const deskohub =
+      "$full-send\n\nOwn https://github.com/Deskohub/deskohub-site/issues/1620 through investigation.";
+    expect(parseBriefEnvelope(deskohub)).toEqual({ issue: 1620 });
+  });
+});
+
+describe("advisory state lock", () => {
+  test("blocks concurrent acquisition and releases cleanly on scope exit", async () => {
+    const dir = makeTempDir();
+    const lockPath = join(dir, "pool.sqlite.lock");
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* acquireStateLock(lockPath);
+          const second = yield* acquireStateLock(lockPath).pipe(Effect.exit);
+          expect(second._tag).toBe("Failure");
+        }),
+      ),
+    );
+
+    // Re-acquiring after scope exit succeeds
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* acquireStateLock(lockPath);
+        }),
+      ),
+    );
+  });
+});
+
+describe("systemd unit rendering", () => {
+  test("renders service and timer units with flock and state directory", () => {
+    const config = definePool({
+      repo: "Acme/App",
+      labels: ["planned"],
+      worker: { title: ({ issue }) => `#${issue}`, brief: () => "go" },
+      systemd: {
+        serviceName: "acme-issue-pool",
+        onCalendar: "*-*-* *:00/10:00",
+      },
+    });
+    const units = renderSystemdUnits(config, { projectRoot: "/srv/acme" });
+    expect(units.serviceFileName).toBe("acme-issue-pool.service");
+    expect(units.timerFileName).toBe("acme-issue-pool.timer");
+    expect(units.serviceContent).toContain("/usr/bin/flock -n %S/acme-issue-pool/pass.lock");
+    expect(units.serviceContent).toContain("--state %S/acme-issue-pool/pool.sqlite");
+    expect(units.timerContent).toContain("OnCalendar=*-*-* *:00/10:00");
+  });
+});
+
+describe("github repository verification", () => {
+  test("validates expectedRepoId, expectedOwnerId, and git origin", async () => {
+    const run: Command = ({ executable, args }) =>
+      Effect.sync(() => {
+        if (executable === "gh" && args.includes("repos/Acme/App")) {
+          return JSON.stringify({
+            id: 1001,
+            full_name: "Acme/App",
+            owner: { id: 2002, type: "Organization" },
+          });
+        }
+        if (executable === "git" && args.includes("origin")) {
+          return "git@github.com:Acme/App.git\n";
+        }
+        throw new Error(`Unexpected command: ${executable} ${args.join(" ")}`);
+      });
+
+    const repo = await Effect.runPromise(
+      resolveRepository({
+        run,
+        slug: "Acme/App",
+        expectedRepoId: 1001,
+        expectedOwnerId: 2002,
+        expectedOwnerType: "Organization",
+      }),
+    );
+    expect(repo.id).toBe(1001);
+    await Effect.runPromise(verifyProjectOrigin({ run, project: "/repo", repository: repo }));
+  });
+});
+
+describe("T3 SQLite registry verification", () => {
+  test("verifies council speaker lineage, member count, human approval, and active workers", async () => {
+    const dir = makeTempDir();
+    const registryPath = join(dir, "statev2.sqlite");
+    const db = new Database(registryPath);
+    db.exec(`
+      CREATE TABLE orchestration_v2_projection_threads (
+        thread_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        deleted_at TEXT
+      );
+      CREATE TABLE orchestration_v2_projection_runs (
+        run_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        ordinal INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        completed_at TEXT
+      );
+      CREATE TABLE orchestration_v2_projection_subagents (
+        subagent_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        child_thread_id TEXT,
+        origin TEXT NOT NULL,
+        status TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        completed_at TEXT,
+        payload_json TEXT NOT NULL
+      );
+      CREATE TABLE orchestration_v2_projection_messages (
+        message_id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        run_id TEXT,
+        role TEXT NOT NULL,
+        streaming INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL
+      );
+    `);
+
+    const repo: RepositoryInfo = { id: 99, full_name: "Acme/App", owner: { id: 1 } };
+    const tokens = approvalTokens(99, 10, 777);
+    const verdict = `Summary\n${tokens.councilConsensus}\nPick architecture A.`;
+
+    // Root approval thread + Council speaker + 2 members
+    db.query("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, NULL)").run(
+      "root-1",
+      "proj-1",
+      JSON.stringify({ branch: "issue-pool/approval-10-777", lineage: { parentThreadId: null } }),
+    );
+    db.query("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, NULL)").run(
+      "speaker-thread",
+      "proj-1",
+      JSON.stringify({
+        branch: null,
+        lineage: { parentThreadId: "root-1", relationshipToParent: "subagent" },
+      }),
+    );
+    db.query("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?)").run(
+      "run-speaker",
+      "speaker-thread",
+      1,
+      "completed",
+      "2026-12-05T00:01:00Z",
+    );
+    db.query("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "msg-speaker",
+      "speaker-thread",
+      "run-speaker",
+      "assistant",
+      0,
+      "2026-12-05T00:01:00Z",
+      JSON.stringify({ text: verdict }),
+    );
+    db.query(
+      "INSERT INTO orchestration_v2_projection_subagents VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    ).run(
+      "sub-speaker",
+      "root-1",
+      "speaker-thread",
+      "app_owned",
+      "completed",
+      "2026-12-05T00:00:00Z",
+      "2026-12-05T00:01:00Z",
+      JSON.stringify({ prompt: '<t3-subagent-profile role="council">decide', result: verdict }),
+    );
+
+    for (const label of ["alpha", "beta"]) {
+      db.query("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, NULL)").run(
+        `seat-${label}`,
+        "proj-1",
+        JSON.stringify({
+          branch: null,
+          lineage: { parentThreadId: "speaker-thread", relationshipToParent: "subagent" },
+        }),
+      );
+      db.query(
+        "INSERT INTO orchestration_v2_projection_subagents VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(
+        `sub-${label}`,
+        "speaker-thread",
+        `seat-${label}`,
+        "app_owned",
+        "completed",
+        "2026-12-05T00:00:10Z",
+        "2026-12-05T00:00:50Z",
+        JSON.stringify({ prompt: `<t3-subagent-profile role="council-member-${label}">vote` }),
+      );
+    }
+
+    // Human approval conversation on root-1
+    db.query("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "m1",
+      "root-1",
+      "r1",
+      "assistant",
+      0,
+      "2026-12-05T00:02:00Z",
+      JSON.stringify({ text: `Need Filip\n${tokens.humanApproval}`, createdBy: "agent" }),
+    );
+    db.query("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "m2",
+      "root-1",
+      "r2",
+      "user",
+      0,
+      "2026-12-05T00:03:00Z",
+      JSON.stringify({ text: "Approved", createdBy: "user" }),
+    );
+    db.query("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+      "m3",
+      "root-1",
+      "r2",
+      "assistant",
+      0,
+      "2026-12-05T00:04:00Z",
+      JSON.stringify({
+        text: `Done\n${tokens.humanApproved}\nProceed with migration.`,
+        createdBy: "agent",
+      }),
+    );
+
+    // Active run on root-1 to test activePoolWorkers
+    db.query("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, NULL)").run(
+      "run-active",
+      "root-1",
+      2,
+      "running",
+    );
+    db.close();
+
+    const config = definePool({
+      repo: "Acme/App",
+      labels: ["planned"],
+      approval: { brief: () => "approve" },
+      worker: { title: ({ issue }) => `#${issue}`, brief: () => "work" },
+    });
+    const project = { id: "proj-1", root: dir, registry: registryPath, worktrees: dir };
+    const runner = await Effect.runPromise(
+      createT3Runner({
+        repo,
+        project,
+        config,
+        run: () => Effect.succeed(""),
+        hasWorkerBinding: () => true,
+      }),
+    );
+
+    const evidence = await Effect.runPromise(runner.approvalEvidence("root-1", 10, 777));
+    expect(evidence).toEqual({
+      kind: "council",
+      taskId: "sub-speaker",
+      decision: "Pick architecture A.",
+    });
+
+    const human = await Effect.runPromise(runner.humanApproval("root-1", 10, 777));
+    expect(human).toEqual({ decision: "Proceed with migration." });
+
+    const active = await Effect.runPromise(activePoolWorkers(project));
+    expect(active).toEqual([{ id: "root-1" }]);
+  });
+});

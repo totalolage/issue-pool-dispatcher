@@ -1,0 +1,583 @@
+import * as Arr from "effect/Array";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Order from "effect/Order";
+import * as Schema from "effect/Schema";
+import { feedbackCommentIds, findCoveredIssues, groupIssues } from "./dedup";
+import { failureReason, PoolError } from "./errors";
+import { defaultSuppressionMarkers, sourceMarker } from "./protocol";
+import type { AdmissionControlShape, IssueTrackerShape, WorkerRunnerShape } from "./services";
+import type { PoolStore } from "./store";
+import type { PassResult, PoolConfig, Signal, TrackedIssue } from "./types";
+import { resolveAdmissionLimits, resolveLabels } from "./types";
+
+const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+
+const ownedByPoolMarker = (issue: TrackedIssue) =>
+  /<!-- (?:issue-pool-source:[0-9a-f]{64}|posthog-(?:log-uuid|error-issue|error-event|manual-issue):[^<>]+) -->/.test(
+    issue.body,
+  );
+
+function matchesSignal(issue: TrackedIssue, signal: Signal): boolean {
+  if (issue.body.includes(sourceMarker(signal.key))) return true;
+  if (signal.source === "vercel" && signal.key.startsWith("vercel:comment:")) {
+    const commentId = signal.key.slice("vercel:comment:".length);
+    if (feedbackCommentIds(issue.body).has(commentId)) return true;
+  }
+  return (signal.legacyMarkers ?? []).some((marker) => issue.body.includes(marker));
+}
+
+const needsIssue = Effect.fn("IssuePool.needsIssue")(function* (
+  matching: ReadonlyArray<TrackedIssue>,
+  signal: Signal,
+  tracker: IssueTrackerShape,
+  suppressionMarkers: ReadonlyArray<string>,
+) {
+  if (signal.source === "vercel") {
+    return matching.length === 0;
+  }
+  for (const issue of matching) {
+    if (
+      issue.state !== "closed" ||
+      issue.closedAt === null ||
+      Date.parse(signal.observedAt) <= Date.parse(issue.closedAt) ||
+      suppressionMarkers.some((marker) => issue.body.includes(marker)) ||
+      (yield* tracker.suppressesRecurrence(issue.number))
+    ) {
+      return false;
+    }
+  }
+  return true;
+});
+
+export interface PassOptions {
+  readonly apply: boolean;
+  readonly config: PoolConfig;
+  readonly maxWorkers?: number;
+  readonly maxIssuesPerPass?: number;
+  readonly store: PoolStore;
+  readonly tracker: IssueTrackerShape;
+  readonly runner: WorkerRunnerShape;
+  readonly admission: AdmissionControlShape;
+  readonly fetchMain: () => Effect.Effect<void, PoolError>;
+  readonly signals?: ReadonlyArray<Signal>;
+  readonly failedSources?: ReadonlyArray<string>;
+}
+
+export const runPass = Effect.fn("IssuePool.runPass")(function* ({
+  apply,
+  config,
+  maxWorkers: maxWorkersOverride,
+  maxIssuesPerPass: maxIssuesOverride,
+  store,
+  tracker,
+  runner,
+  admission,
+  fetchMain,
+  signals = [],
+  failedSources = [],
+}: PassOptions) {
+  const limits = resolveAdmissionLimits(config);
+  const maxWorkers = maxWorkersOverride ?? limits?.maxWorkers ?? 2;
+  const maxIssuesPerPass = maxIssuesOverride ?? config.intake?.maxIssuesPerPass ?? 3;
+  const labels = resolveLabels(config);
+  const approvalEnabled = config.approval !== undefined;
+  const maxRetries = config.approval?.maxRetries ?? 2;
+  const humanName = config.approval?.humanName ?? "Maintainer";
+  const orphanGraceMs = config.worker.orphanGraceMs ?? 600_000;
+  const suppressionMarkers = config.intake?.suppressionMarkers ?? defaultSuppressionMarkers;
+
+  const result: PassResult = {
+    failedSources: [...failedSources],
+    signalCount: signals.length,
+    filed: [],
+    plannedIntake: [],
+    pendingIntake: [],
+    duplicateGroups: [],
+    orphanedLaunches: [],
+    plannedAssignments: [],
+    started: [],
+    adopted: [],
+    failures: [],
+  };
+
+  const fetched = yield* Effect.cached(fetchMain());
+  let attempts = 0;
+  const startedThreads = new Set<string>();
+
+  const attempt = (
+    number: number,
+    operation: Effect.Effect<void, PoolError>,
+    opKind: "assignment" | "intake" = "assignment",
+  ) =>
+    operation.pipe(
+      Effect.catch((error) =>
+        Effect.sync(() => {
+          result.failures.push({
+            issue: number,
+            operation: opKind,
+            reason: failureReason(error),
+          });
+        }),
+      ),
+      Effect.catchDefect((defect) =>
+        Effect.sync(() => {
+          result.failures.push({
+            issue: number,
+            operation: opKind,
+            reason: failureReason(defect),
+          });
+        }),
+      ),
+    );
+
+  // 1. Clean up any interrupted claim reservations
+  const cleanClaim = Effect.fn("IssuePool.cleanClaim")(function* (number: number) {
+    yield* tracker.releaseClaim(number);
+    store.finishClaimCleanup(number);
+  });
+  const cleanups = apply ? store.pendingClaimCleanups() : [];
+  const cleaning = new Set(Arr.map(cleanups, ({ number }) => number));
+  for (const { number } of cleanups) {
+    yield* attempt(
+      number,
+      cleanClaim(number).pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            cleaning.delete(number);
+          }),
+        ),
+      ),
+    );
+  }
+
+  // 2. List issues from tracker
+  const allIssues: TrackedIssue[] = [...(yield* tracker.list)];
+  const sourceGroups = store.sourceGroups();
+  const enrolledBySource = new Set<number>();
+  for (const members of sourceGroups.values()) {
+    for (const num of members) enrolledBySource.add(num);
+  }
+
+  // 3. Signal intake & deduplication (when signals or intake config are present)
+  const hasIntake = config.intake !== undefined || signals.length > 0;
+  let covered = new Map<number, TrackedIssue>();
+
+  if (hasIntake) {
+    const seenSignals = new Set<string>();
+    const orderedSignals = Array.from(signals).sort(
+      (left, right) =>
+        Number(right.priority === "high") - Number(left.priority === "high") ||
+        left.observedAt.localeCompare(right.observedAt) ||
+        left.key.localeCompare(right.key),
+    );
+
+    const reports: Array<{
+      signal: Signal;
+      linked: Set<number>;
+      matching: TrackedIssue[];
+    }> = [];
+
+    for (const signal of orderedSignals) {
+      if (seenSignals.has(signal.key)) continue;
+      seenSignals.add(signal.key);
+      const linked = sourceGroups.get(signal.key) ?? new Set<number>();
+      sourceGroups.set(signal.key, linked);
+      const matching = allIssues.filter(
+        (issue) => linked.has(issue.number) || matchesSignal(issue, signal),
+      );
+      for (const issue of matching) {
+        enrolledBySource.add(issue.number);
+        if (apply && !linked.has(issue.number)) {
+          store.linkIssue(signal.key, issue.number);
+        }
+        linked.add(issue.number);
+      }
+      reports.push({ signal, linked, matching });
+    }
+
+    covered = yield* findCoveredIssues(groupIssues(allIssues, sourceGroups.values()), store, tracker);
+
+    let intakeAttempts = 0;
+    for (const { signal, linked, matching: original } of reports) {
+      const matching = original.map((issue) => covered.get(issue.number) ?? issue);
+      yield* Effect.gen(function* () {
+        if (apply && signal.appendEvidence !== undefined && signal.appendEvidence.length > 0) {
+          const existing = matching.find((issue) => issue.state === "open");
+          if (existing !== undefined) {
+            yield* tracker.appendEvidence(existing, signal.appendEvidence);
+          }
+        }
+        if (!(yield* needsIssue(matching, signal, tracker, suppressionMarkers))) {
+          return;
+        }
+        result.plannedIntake.push(signal.key);
+        if (!apply || intakeAttempts >= maxIssuesPerPass) return;
+
+        const previousIssue = Math.max(0, ...matching.map((issue) => issue.number));
+        if (!store.reserveIntake(signal.key, previousIssue)) {
+          result.pendingIntake.push(signal.key);
+          return;
+        }
+        intakeAttempts += 1;
+        const bodyParts = [
+          signal.evidence,
+          ...(signal.appendEvidence ?? []).map((item) => `${item.body}\n${item.marker}`),
+          sourceMarker(signal.key),
+          ...(signal.legacyMarkers ?? []).slice(-20),
+        ];
+        const fileLabels = labels.intakePool !== null ? [labels.intakePool] : undefined;
+        const created = yield* tracker.file(signal.title, bodyParts.join("\n\n"), fileLabels);
+        allIssues.push(created);
+        store.linkIssue(signal.key, created.number);
+        linked.add(created.number);
+        enrolledBySource.add(created.number);
+        result.filed.push(created.number);
+      }).pipe(
+        Effect.catch(() =>
+          Effect.sync(() => {
+            result.pendingIntake.push(signal.key);
+          }),
+        ),
+        Effect.catchDefect(() =>
+          Effect.sync(() => {
+            result.pendingIntake.push(signal.key);
+          }),
+        ),
+      );
+    }
+  }
+
+  // 4. Filter to open, eligible issues and resolve duplicate groups
+  const openIssues = allIssues.filter(
+    (issue) =>
+      issue.state === "open" &&
+      (issue.enrolledByLabel ||
+        ownedByPoolMarker(issue) ||
+        enrolledBySource.has(issue.number) ||
+        store.assignment(issue.number) !== null),
+  );
+
+  const canonicalOpen: TrackedIssue[] = [];
+  if (hasIntake) {
+    const groups = groupIssues(
+      allIssues.toSorted((a, b) => a.number - b.number),
+      sourceGroups.values(),
+    );
+    for (const related of groups) {
+      const open = related.filter((issue) => issue.state === "open");
+      const enrolled = open.filter(
+        (issue) =>
+          issue.enrolledByLabel ||
+          ownedByPoolMarker(issue) ||
+          enrolledBySource.has(issue.number) ||
+          store.assignment(issue.number) !== null,
+      );
+      if (enrolled.length === 0) continue;
+      if (related.length > 1) {
+        result.duplicateGroups.push(related.map((m) => m.number));
+      }
+      const uncoveredOpen = open.filter((issue) => !covered.has(issue.number));
+      const candidates = enrolled.filter((issue) => !covered.has(issue.number));
+      if (candidates.length === 0) continue;
+
+      if (uncoveredOpen.length === 1) {
+        canonicalOpen.push(candidates[0]!);
+      } else {
+        // If any sibling is already claimed or assigned, only process that sibling (or skip if someone else owns it)
+        const activeSibling = uncoveredOpen.find(
+          (issue) =>
+            issue.claimed ||
+            issue.assignees.length > 0 ||
+            store.assignment(issue.number) !== null,
+        );
+        if (activeSibling !== undefined) {
+          canonicalOpen.push(activeSibling);
+        } else {
+          canonicalOpen.push(candidates[0]!);
+        }
+      }
+    }
+  } else {
+    canonicalOpen.push(...openIssues);
+  }
+
+  const issues = new Map(canonicalOpen.map((issue) => [issue.number, issue] as const));
+  const pending = store.pendingAssignments();
+  const reclaimed = new Set<number>();
+
+  const admitLaunch = (number: number) => {
+    const unconfirmed = Arr.filter(
+      pending,
+      ({ number: slot, phase }) =>
+        phase === "starting" &&
+        !reclaimed.has(slot) &&
+        store.assignment(slot)?.phase === "starting",
+    ).length;
+    return admission.admit(number, attempts + unconfirmed, startedThreads);
+  };
+
+  const numbers = new Set([
+    ...Arr.map(
+      Arr.filter(pending, ({ number }) => number > 0),
+      ({ number }) => number,
+    ),
+    ...Arr.sort(
+      Arr.map(
+        Arr.filter(canonicalOpen, ({ priority }) => priority),
+        ({ number }) => number,
+      ),
+      Order.Number,
+    ),
+    ...Arr.sort(issues.keys(), Order.Number),
+  ]);
+
+  // 5. Approval workflow helpers
+  const parkApproval = Effect.fn("IssuePool.parkApproval")(function* (
+    number: number,
+    event: number,
+  ) {
+    store.requestParking(event);
+    const outcome = yield* tracker.parkApproval(number, event);
+    if (outcome === "parked") store.finishParking(event);
+    if (outcome === "superseded") store.removePendingParking(event);
+  });
+
+  if (apply && approvalEnabled) {
+    for (const { number, event } of store.pendingParking()) {
+      yield* attempt(number, parkApproval(number, event));
+    }
+  }
+
+  const recoverApproval = Effect.fn("IssuePool.recoverApproval")(function* (
+    number: number,
+    event: number,
+    threadId: string,
+  ) {
+    if (!(yield* runner.approvalFinished(threadId))) return;
+    if (!(yield* tracker.isAvailable(number, true))) return;
+    if ((yield* tracker.approvalRequest(number)) !== event) return;
+    const evidence = yield* runner.approvalEvidence(threadId, number, event);
+    if (evidence?.kind === "council") {
+      if (!store.hasHandoff(event)) {
+        const marker = yield* encodeJson({
+          event,
+          verdict: "resolved",
+          consensus: true,
+          taskId: evidence.taskId,
+        }).pipe(Effect.mapError(() => PoolError.make({ message: "Invalid Council evidence" })));
+        yield* tracker.comment(
+          number,
+          `<!-- issue-pool-council ${marker} -->\n\n${evidence.decision}`,
+        );
+        store.recordHandoff(event);
+      }
+      yield* tracker.releaseApproval(number, event);
+      return;
+    }
+    if (evidence?.kind === "human") {
+      yield* parkApproval(number, event);
+      return;
+    }
+    if (store.approvalRetriesExhausted(event, maxRetries)) {
+      yield* tracker.comment(
+        number,
+        `The approval worker finished without handing off this decision after ${maxRetries} retries. ${humanName}, please review the classification in T3 thread ${threadId}. The pool is parking the issue under ${labels.awaitingApproval ?? "awaiting-approval"}. Approve or decline in that thread; the pool releases the issue once the worker records your approval.`,
+      );
+      yield* parkApproval(number, event);
+      return;
+    }
+    if (!((yield* admitLaunch(number)) && store.reserveApprovalRetry(event, maxRetries))) return;
+    attempts += 1;
+    yield* runner.retryApproval(threadId, number, event);
+    startedThreads.add(threadId);
+  });
+
+  const releaseHumanApproval = Effect.fn("IssuePool.releaseHumanApproval")(function* (
+    number: number,
+    approval: number | null,
+  ) {
+    if (approval === null) {
+      if (!store.tracksApproval(number)) return;
+      const latest = yield* tracker.approvalRequest(number);
+      if (store.isAuthorized(latest)) yield* tracker.clearParking(number);
+      return;
+    }
+    if (store.approvalIssue(approval) !== number || !store.isParking(approval)) return;
+    if (!store.isAuthorized(approval)) {
+      const threadId = store.assignment(-approval)?.threadId;
+      if (threadId === undefined || threadId === null || threadId === "") return;
+      if (!(yield* runner.approvalFinished(threadId))) return;
+      const approved = yield* runner.humanApproval(threadId, number, approval);
+      if (approved === null) return;
+      const marker = yield* encodeJson({
+        event: approval,
+        verdict: "approved",
+        approver: "human",
+        threadId,
+      }).pipe(Effect.mapError(() => PoolError.make({ message: "Invalid human approval" })));
+      yield* tracker.comment(number, `<!-- issue-pool-human ${marker} -->\n\n${approved.decision}`);
+      if (!store.authorizeParking(approval)) return;
+    }
+    yield* tracker.releaseApproval(number, approval, true);
+    yield* tracker.clearParking(number);
+  });
+
+  // 6. Reconcile unconfirmed starting reservations (orphans)
+  const reconcile = Effect.fn("IssuePool.reconcile")(function* (slot: number, number: number) {
+    const threadId = yield* runner.find(number, slot < 0 ? -slot : null, true);
+    if (threadId !== null) {
+      if (apply) {
+        store.recordThread(slot, threadId, number);
+        result.adopted.push(number);
+      }
+      return;
+    }
+    const now = yield* Clock.currentTimeMillis;
+    if (apply) store.observeOrphan(slot, now);
+    const observation = store.orphan(slot);
+    const mature = observation !== null && now - observation.observedAt >= orphanGraceMs;
+    const branchExists =
+      mature && (yield* runner.hasLocalBranch(number, slot < 0 ? -slot : null));
+    const eligible = mature && !branchExists && reclaimed.size === 0;
+    const status = { issue: number, slot, capacityReclaimed: false, branchExists };
+    result.orphanedLaunches.push(status);
+    if (apply && mature && observation?.reported !== 1) {
+      yield* runner.notifyOrphan(number, slot);
+      store.reportOrphan(slot);
+    }
+    if (!eligible) return;
+    reclaimed.add(slot);
+    status.capacityReclaimed = true;
+  });
+
+  for (const { number: slot, phase } of pending) {
+    if (phase !== "starting") continue;
+    const number = slot < 0 ? store.approvalIssue(-slot) : slot;
+    if (number === undefined) continue;
+    yield* attempt(number, reconcile(slot, number));
+  }
+
+  // 7. Process eligible issues
+  const processIssue = Effect.fn("IssuePool.processIssue")(function* (number: number) {
+    if (cleaning.has(number)) return;
+    const issue = issues.get(number);
+    const approval =
+      approvalEnabled && issue?.approval === true ? yield* tracker.approvalRequest(number) : null;
+
+    if (approvalEnabled && issue?.parked === true) {
+      if (
+        apply &&
+        approval !== null &&
+        store.approvalIssue(approval) === number &&
+        store.assignment(-approval)?.phase === "assigned" &&
+        !store.isParking(approval)
+      ) {
+        store.requestParking(approval);
+        store.finishParking(approval);
+      }
+      if (apply) yield* releaseHumanApproval(number, approval);
+      return;
+    }
+
+    if (apply && approval !== null) {
+      store.saveApprovalRequest(approval, number);
+      if (store.isParking(approval)) return;
+    }
+
+    if (
+      apply &&
+      approvalEnabled &&
+      issue !== undefined &&
+      approval === null &&
+      store.tracksApproval(number)
+    ) {
+      const latestRequest = yield* tracker.approvalRequest(number);
+      if (!store.isAuthorized(latestRequest)) {
+        return yield* PoolError.make({
+          message: "Approval label removed without a verified handoff",
+        });
+      }
+    }
+
+    const slot = approval === null ? number : -approval;
+    const assignment = store.assignment(slot);
+    if (
+      assignment?.threadId !== undefined &&
+      assignment.threadId !== null &&
+      assignment.threadId !== ""
+    ) {
+      store.hasWorkerBinding(slot, assignment.threadId);
+      if (apply && approval !== null) {
+        yield* recoverApproval(number, approval, assignment.threadId);
+      }
+      return;
+    }
+
+    const threadId = yield* runner.find(number, approval, assignment?.phase === "starting");
+    if (threadId !== null && threadId !== "") {
+      if (apply) {
+        store.recordThread(slot, threadId, number);
+        result.adopted.push(number);
+      }
+      return;
+    }
+
+    if (assignment?.phase === "starting") {
+      return yield* PoolError.make({ message: "T3 has not confirmed the reserved worker" });
+    }
+
+    if (issue === undefined || issue.claimed) {
+      if (assignment !== null) {
+        return yield* PoolError.make({ message: "GitHub has not confirmed the reserved claim" });
+      }
+      return;
+    }
+
+    if (attempts >= maxWorkers && !apply) return;
+
+    if (!(yield* tracker.isAvailable(number, approval !== null))) {
+      if (assignment !== null) {
+        return yield* PoolError.make({ message: "GitHub has not confirmed the reserved claim" });
+      }
+      return;
+    }
+
+    if (!apply) {
+      result.plannedAssignments.push(number);
+      attempts += 1;
+      return;
+    }
+
+    yield* fetched;
+    if (approval === null) yield* tracker.ensureClaimLabel;
+    if (!(yield* tracker.isAvailable(number, approval !== null))) {
+      if (assignment !== null) {
+        return yield* PoolError.make({ message: "GitHub has not confirmed the reserved claim" });
+      }
+      return;
+    }
+    if (!(yield* admitLaunch(number))) return;
+
+    result.plannedAssignments.push(number);
+    if (!(assignment !== null || store.reserveAssignment(slot))) return;
+    if (approval === null && !(yield* tracker.claim(number))) {
+      store.requireClaimCleanup(number);
+      yield* cleanClaim(number);
+      return;
+    }
+    if (!store.reserveStart(slot)) return;
+
+    attempts += 1;
+    const started = yield* runner.start(number, approval);
+    startedThreads.add(started);
+    store.recordThread(slot, started, number);
+    result.started.push(number);
+  });
+
+  for (const number of numbers) {
+    yield* attempt(number, processIssue(number));
+  }
+
+  return result;
+});

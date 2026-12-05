@@ -2,4 +2,82 @@
 
 # issue-pool-dispatcher
 
-Created in [T3 Code](https://t3.codes).
+Autonomous GitHub issue-pool dispatcher for T3 Code workers, built on Bun and Effect TS.
+
+## Install
+
+Add as a git dependency in your repository:
+
+```bash
+bun add github:totalolage/issue-pool-dispatcher
+```
+
+## Quick start
+
+Create `issue-pool.config.ts` at the root of your repository:
+
+```ts
+import {
+  definePool,
+  githubActionsCollector,
+  posthogCollector,
+  vercelCollector,
+} from "issue-pool-dispatcher";
+
+export default definePool({
+  repo: "Owner/Repo",
+  labels: ["visual-feedback", "alert", "planned"],
+  priorityLabels: ["dependency-security"],
+  approval: {
+    humanName: "Filip",
+    brief: ({ repo, issue, tokens }) =>
+      `Own https://github.com/${repo.full_name}/issues/${issue} for a decision brief only.\n\n` +
+      `Council consensus marker: ${tokens.councilConsensus}\n` +
+      `Human approval marker: ${tokens.humanApproval}\n` +
+      `Human approved marker: ${tokens.humanApproved}`,
+  },
+  worker: {
+    title: ({ issue }) => `Repo issue #${issue}`,
+    brief: ({ repo, issue }) =>
+      `$full-send\n\nOwn https://github.com/${repo.full_name}/issues/${issue} through delivery.`,
+  },
+  systemd: {
+    serviceName: "repo-issue-pool",
+    onCalendar: "*-*-* *:00/5:00",
+  },
+});
+```
+
+The dispatcher wraps every worker and approval brief with a hidden protocol envelope (`<!-- issue-pool-envelope:... -->`) so thread matching and approval verification stay intact while your repository owns all prompt prose.
+
+## CLI commands
+
+```bash
+# Dry-run (default, no mutations)
+bunx issue-pool run --state ~/.local/state/repo-issue-pool/pool.sqlite
+
+# Apply pass (acquires <state>.lock, claims issues, launches T3 workers)
+bunx issue-pool run --apply --state ~/.local/state/repo-issue-pool/pool.sqlite
+
+# Authorize a parked approval event manually
+bunx issue-pool approve 123456 --apply --state ~/.local/state/repo-issue-pool/pool.sqlite
+
+# Inspect SQLite reservations, parked approvals, orphans, and active T3 workers
+bunx issue-pool status --state ~/.local/state/repo-issue-pool/pool.sqlite
+
+# Render or write systemd user service and timer units
+bunx issue-pool systemd --write ~/.config/systemd/user
+```
+
+## Built-in signal collectors
+
+Enable signal intake by setting `intake.collectors` in `definePool`:
+
+- `posthogCollector({ host, projectId, serviceNames, ... })` collects production error/fatal logs (with adaptive time-window splitting) and Error Tracking issues.
+- `vercelCollector({ fetchScript, directory, ... })` collects unresolved Vercel Toolbar comment threads.
+- `githubActionsCollector({ workflow, jobName, annotationTitle, parseAnnotation, ... })` collects failing check-run annotations and attaches new failed run URLs to open issues.
+- Custom collectors implement the `SignalCollector` interface (`{ name, collect }`).
+
+## Effect service seams
+
+The package exports typed Effect services (`IssueTracker`, `WorkerRunner`, `AdmissionControl`, `CommandRunner`) alongside `runPass`, `runPool`, `PoolStore`, `createGitHubTracker`, `createT3Runner`, and `createAdmissionControl`.

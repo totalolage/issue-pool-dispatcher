@@ -1,0 +1,261 @@
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import { alwaysAdmit, createAdmissionControl } from "./admission";
+import { runCommand } from "./command";
+import { runPass } from "./engine";
+import { PoolError } from "./errors";
+import { createGitHubTracker, resolveRepository, verifyProjectOrigin } from "./github";
+import { acquireStateLock } from "./lock";
+import { PoolStore, type StoreStatus } from "./store";
+import { activePoolWorkers, createT3Runner, resolveT3Project } from "./t3";
+import type {
+  AdmissionConfig,
+  Command,
+  PassResult,
+  PoolConfig,
+  Signal,
+} from "./types";
+import { resolveAdmissionLimits } from "./types";
+
+export interface RunPoolOptions {
+  readonly config: PoolConfig;
+  readonly projectPath: string;
+  readonly apply: boolean;
+  readonly statePath?: string;
+  readonly repoOverride?: string;
+  readonly maxWorkersOverride?: number;
+  readonly maxIssuesOverride?: number;
+  readonly admissionOverrides?: Partial<AdmissionConfig>;
+  readonly run?: Command;
+  readonly t3Executable?: string;
+}
+
+export interface RunPoolOutput extends PassResult {
+  readonly apply: boolean;
+  readonly repo: string;
+}
+
+export const runPool = Effect.fn("IssuePool.runPool")(function* ({
+  config,
+  projectPath,
+  apply,
+  statePath,
+  repoOverride,
+  maxWorkersOverride,
+  maxIssuesOverride,
+  admissionOverrides,
+  run = runCommand,
+  t3Executable = "t3",
+}: RunPoolOptions) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+
+  if (apply && (statePath === undefined || statePath === "")) {
+    return yield* PoolError.make({ message: "--apply requires --state" });
+  }
+
+  const project = yield* resolveT3Project(projectPath);
+  const repository = yield* resolveRepository({
+    run,
+    slug: repoOverride ?? config.repo,
+    expectedRepoId: config.expectedRepoId,
+    expectedOwnerId: config.expectedOwnerId,
+    expectedOwnerType: config.expectedOwnerType,
+    reporterId: config.reporterId,
+  });
+  yield* verifyProjectOrigin({ run, project: project.root, repository });
+
+  if (apply && statePath !== undefined) {
+    process.umask(0o077);
+    yield* fs.makeDirectory(path.dirname(statePath), { recursive: true, mode: 0o700 });
+    yield* acquireStateLock(`${statePath}.lock`);
+  }
+
+  const useState =
+    statePath !== undefined && statePath !== "" && (apply || (yield* fs.exists(statePath)));
+
+  const store = yield* Effect.acquireRelease(
+    Effect.try({
+      try: () => new PoolStore(useState ? statePath : ":memory:", repository.id, useState && !apply),
+      catch: () => PoolError.make({ message: "Unable to open issue pool state" }),
+    }),
+    (s) => Effect.sync(() => s.close()),
+  );
+
+  // Collect signals in parallel if intake collectors are configured
+  const failedSources: string[] = [];
+  const signals: Signal[] = [];
+  const collectors = config.intake?.collectors ?? [];
+  if (collectors.length > 0) {
+    const outcomes = yield* Effect.all(
+      collectors.map((collector) =>
+        collector
+          .collect({ repo: repository, projectRoot: project.root, run })
+          .pipe(
+            Effect.map((items) => ({ ok: true as const, name: collector.name, items })),
+            Effect.catch(() =>
+              Effect.succeed({ ok: false as const, name: collector.name, items: [] as Signal[] }),
+            ),
+          ),
+      ),
+      { concurrency: "unbounded" },
+    );
+    for (const outcome of outcomes) {
+      if (outcome.ok) {
+        signals.push(...outcome.items);
+      } else {
+        failedSources.push(outcome.name);
+      }
+    }
+  }
+
+  const tracker = yield* createGitHubTracker({ repository, config, run });
+  const runner = yield* createT3Runner({
+    repo: repository,
+    project,
+    config,
+    run,
+    executable: t3Executable,
+    hasWorkerBinding: (issue, threadId) => store.hasWorkerBinding(issue, threadId),
+  });
+
+  const baseLimits = resolveAdmissionLimits(config);
+  const limits =
+    baseLimits === null
+      ? null
+      : {
+          maxWorkers: maxWorkersOverride ?? admissionOverrides?.maxWorkers ?? baseLimits.maxWorkers,
+          minMemoryMiB: admissionOverrides?.minMemoryMiB ?? baseLimits.minMemoryMiB,
+          maxLoadPercent: admissionOverrides?.maxLoadPercent ?? baseLimits.maxLoadPercent,
+          minDiskMiB: admissionOverrides?.minDiskMiB ?? baseLimits.minDiskMiB,
+        };
+
+  const admission =
+    limits === null
+      ? alwaysAdmit
+      : createAdmissionControl({
+          worktrees: project.worktrees,
+          limits,
+          existingWorkers: activePoolWorkers(project, config.branchPrefix ?? "issue-pool"),
+          run,
+          fs,
+        });
+
+  const baseBranch = config.baseBranch ?? "main";
+  const result = yield* runPass({
+    apply,
+    config,
+    maxWorkers: limits?.maxWorkers ?? maxWorkersOverride,
+    maxIssuesPerPass: maxIssuesOverride,
+    store,
+    tracker,
+    runner,
+    admission,
+    signals,
+    failedSources,
+    fetchMain: () =>
+      run({ executable: "git", args: ["-C", project.root, "fetch", "origin", baseBranch] }).pipe(
+        Effect.asVoid,
+      ),
+  });
+
+  return {
+    apply,
+    repo: repository.full_name,
+    ...result,
+  } satisfies RunPoolOutput;
+});
+
+export const approveEvent = Effect.fn("IssuePool.approveEvent")(function* ({
+  config,
+  projectPath,
+  statePath,
+  eventId,
+  repoOverride,
+  run = runCommand,
+}: {
+  readonly config: PoolConfig;
+  readonly projectPath: string;
+  readonly statePath: string;
+  readonly eventId: number;
+  readonly repoOverride?: string;
+  readonly run?: Command;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const project = yield* resolveT3Project(projectPath);
+  const repository = yield* resolveRepository({
+    run,
+    slug: repoOverride ?? config.repo,
+    expectedRepoId: config.expectedRepoId,
+    expectedOwnerId: config.expectedOwnerId,
+    expectedOwnerType: config.expectedOwnerType,
+    reporterId: config.reporterId,
+  });
+  yield* verifyProjectOrigin({ run, project: project.root, repository });
+  yield* fs.makeDirectory(path.dirname(statePath), { recursive: true, mode: 0o700 });
+  yield* acquireStateLock(`${statePath}.lock`);
+
+  const store = yield* Effect.acquireRelease(
+    Effect.try({
+      try: () => new PoolStore(statePath, repository.id, false),
+      catch: () => PoolError.make({ message: "Unable to open issue pool state" }),
+    }),
+    (s) => Effect.sync(() => s.close()),
+  );
+
+  if (!store.authorizeParking(eventId)) {
+    return yield* PoolError.make({
+      message: "The supplied approval event is not parked in this pool",
+    });
+  }
+  return { repo: repository.full_name, eventId };
+});
+
+export interface PoolStatusReport extends StoreStatus {
+  readonly repo: string;
+  readonly projectId: string;
+  readonly activeWorkerIds: ReadonlyArray<string>;
+}
+
+export const readPoolStatus = Effect.fn("IssuePool.readPoolStatus")(function* ({
+  config,
+  projectPath,
+  statePath,
+  repoOverride,
+  run = runCommand,
+}: {
+  readonly config: PoolConfig;
+  readonly projectPath: string;
+  readonly statePath?: string;
+  readonly repoOverride?: string;
+  readonly run?: Command;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const project = yield* resolveT3Project(projectPath);
+  const repository = yield* resolveRepository({
+    run,
+    slug: repoOverride ?? config.repo,
+    expectedRepoId: config.expectedRepoId,
+    expectedOwnerId: config.expectedOwnerId,
+    expectedOwnerType: config.expectedOwnerType,
+  });
+  const active = yield* activePoolWorkers(project, config.branchPrefix ?? "issue-pool");
+
+  const useState = statePath !== undefined && statePath !== "" && (yield* fs.exists(statePath));
+  const store = yield* Effect.acquireRelease(
+    Effect.try({
+      try: () => new PoolStore(useState ? statePath : ":memory:", repository.id, useState),
+      catch: () => PoolError.make({ message: "Unable to open issue pool state" }),
+    }),
+    (s) => Effect.sync(() => s.close()),
+  );
+
+  return {
+    repo: repository.full_name,
+    projectId: project.id,
+    activeWorkerIds: active.map((w) => w.id),
+    ...store.status(),
+  } satisfies PoolStatusReport;
+});
