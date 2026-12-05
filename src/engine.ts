@@ -249,6 +249,10 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
   }
 
   // 4. Filter to open, eligible issues and resolve duplicate groups
+  const pending = store.pendingAssignments();
+  const reservedApprovals = new Set(
+    pending.filter(({ number }) => number < 0).map(({ number }) => store.approvalIssue(-number)),
+  );
   const canonicalOpen: TrackedIssue[] = [];
   const openSiblings = new Map<number, TrackedIssue[]>();
   const groups = groupIssues(
@@ -257,8 +261,10 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
   );
   for (const related of groups) {
     const open = related.filter((issue) => issue.state === "open");
+    for (const issue of open) openSiblings.set(issue.number, open);
     const candidate = open.find(
-      (issue) => !covered.has(issue.number) && store.assignment(issue.number) !== null,
+      (issue) => !covered.has(issue.number) &&
+        (store.assignment(issue.number) !== null || reservedApprovals.has(issue.number)),
     ) ?? open.find(
       (issue) =>
         !covered.has(issue.number) &&
@@ -272,7 +278,6 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
       result.duplicateGroups.push(related.map((m) => m.number));
     }
     canonicalOpen.push(candidate);
-    for (const issue of open) openSiblings.set(issue.number, open);
   }
 
   const issues = new Map(canonicalOpen.map((issue) => [issue.number, issue] as const));
@@ -284,7 +289,6 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
       }
     }
   }
-  const pending = store.pendingAssignments();
   const reclaimed = new Set<number>();
 
   const admitLaunch = (number: number) => {
@@ -315,18 +319,26 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
     ...Arr.sort(issues.keys(), Order.Number),
   ]);
 
-  const hasSiblingOwner = Effect.fn("IssuePool.hasSiblingOwner")(function* (number: number) {
+  const hasOtherOwner = Effect.fn("IssuePool.hasOtherOwner")(function* (number: number, event: number | null) {
     let owned = false;
     for (const sibling of openSiblings.get(number) ?? []) {
-      if (sibling.number === number) continue;
       const approval =
         approvalEnabled && sibling.approval ? yield* tracker.approvalRequest(sibling.number) : null;
-      for (const event of approval === null ? [null] : [null, approval]) {
-        const slot = event === null ? sibling.number : -event;
+      let activeApproval = approval;
+      if (approvalEnabled && approval === null && store.tracksApproval(sibling.number)) {
+        const latest = yield* tracker.approvalRequest(sibling.number);
+        if (!store.isAuthorized(latest)) {
+          owned = true;
+          activeApproval = latest;
+        }
+      }
+      for (const otherEvent of activeApproval === null ? [null] : [null, activeApproval]) {
+        if (sibling.number === number && otherEvent === event) continue;
+        const slot = otherEvent === null ? sibling.number : -otherEvent;
         const assignment = store.assignment(slot);
         if (assignment !== null) owned = true;
         if (assignment?.threadId) continue;
-        const thread = yield* runner.find(sibling.number, event, assignment?.phase === "starting");
+        const thread = yield* runner.find(sibling.number, otherEvent, assignment?.phase === "starting");
         if (!thread) continue;
         owned = true;
         if (apply) {
@@ -335,6 +347,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
         }
       }
       if (
+        sibling.number !== number &&
         !owned &&
         (sibling.claimed ||
           sibling.assignees.length > 0 ||
@@ -401,7 +414,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
       yield* parkApproval(number, event);
       return;
     }
-    if (yield* hasSiblingOwner(number)) return;
+    if (yield* hasOtherOwner(number, event)) return;
     if (!((yield* admitLaunch(number)) && store.reserveApprovalRetry(event, maxRetries))) return;
     attempts += 1;
     yield* runner.retryApproval(threadId, number, event);
@@ -551,7 +564,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
 
     if (!canonicalNumbers.has(number)) return;
 
-    if ((yield* hasSiblingOwner(number)) || attempts >= maxWorkers) return;
+    if ((yield* hasOtherOwner(number, approval)) || attempts >= maxWorkers) return;
 
     if (!(yield* tracker.isAvailable(number, approval !== null, enrolledBySource.has(number)))) {
       if (assignment !== null) {

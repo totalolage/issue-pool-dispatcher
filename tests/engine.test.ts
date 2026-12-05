@@ -1,6 +1,6 @@
 import * as BunServices from "@effect/platform-bun/BunServices";
 import { Database } from "bun:sqlite";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -602,6 +602,70 @@ test("resumes a duplicate issue with an interrupted local claim", async () => {
   store.close();
 });
 
+test.each(["saved", "discovered"])(
+  "blocks an approval launch when the selected issue has a %s regular worker",
+  async (binding) => {
+    const store = new PoolStore(":memory:", 1);
+    const tracker = makeFakeTracker([makeIssue({ number: 1, approval: true })]);
+    tracker.approvalEvents.set(1, 101);
+    const runner = makeFakeRunner();
+    if (binding === "saved") store.recordThread(1, "regular");
+    else runner.existingThreads.set("1:work", "regular");
+
+    const result = await Effect.runPromise(runPass({
+      apply: true, config: baseConfig, store, tracker, runner, admission: alwaysAdmit,
+      fetchMain: () => Effect.void,
+    }));
+
+    expect(result.started).toEqual([]);
+    expect(store.assignment(1)?.threadId).toBe("regular");
+    expect(store.assignment(-101)).toBeNull();
+    store.close();
+  },
+);
+
+test("blocks duplicate dispatch when an approval label was removed without handoff", async () => {
+  const store = new PoolStore(":memory:", 1);
+  const body = sourceMarker("vercel:comment:shared");
+  const tracker = makeFakeTracker([makeIssue({ number: 1, body }), makeIssue({ number: 2, body })]);
+  tracker.approvalEvents.set(2, 102);
+  store.recordThread(-102, "approval", 2);
+
+  const result = await Effect.runPromise(runPass({
+    apply: true, config: baseConfig, store, tracker, runner: makeFakeRunner(), admission: alwaysAdmit,
+    fetchMain: () => Effect.void,
+  }));
+
+  expect(result.started).toEqual([]);
+  expect(tracker.claimed).toEqual([]);
+  expect(result.failures).toEqual([expect.objectContaining({
+    issue: 2, reason: "Approval label removed without a verified handoff",
+  })]);
+  store.close();
+});
+
+test("resumes a duplicate issue with an interrupted approval reservation", async () => {
+  const store = new PoolStore(":memory:", 1);
+  const body = sourceMarker("vercel:comment:shared");
+  const tracker = makeFakeTracker([
+    makeIssue({ number: 1, body }),
+    makeIssue({ number: 2, body, approval: true }),
+  ]);
+  tracker.approvalEvents.set(2, 102);
+  store.saveApprovalRequest(102, 2);
+  store.reserveAssignment(-102);
+
+  const result = await Effect.runPromise(runPass({
+    apply: true, config: baseConfig, store, tracker, runner: makeFakeRunner(), admission: alwaysAdmit,
+    fetchMain: () => Effect.void,
+  }));
+
+  expect(tracker.claimed).toEqual([]);
+  expect(result.started).toEqual([2]);
+  expect(store.assignment(-102)?.phase).toBe("assigned");
+  store.close();
+});
+
 test("defers approval retries while another duplicate issue is assigned", async () => {
   const store = new PoolStore(":memory:", 1);
   const body = sourceMarker("vercel:comment:shared");
@@ -656,9 +720,16 @@ test("Vercel intake enrolls an exact comment marker and ignores URL prefixes", a
   store.close();
 });
 
-test.each(["dedicated directory", "project root"])(
-  "runPool secures state in the %s without changing the umask",
-  async (location) => {
+test.each([
+  ["new directory", 0o700],
+  ["empty directory", 0o700],
+  ["pool-only directory", 0o700],
+  ["unrelated file", 0o755],
+  ["unrelated subdirectory", 0o755],
+  ["project root", 0o755],
+] as const)(
+  "runPool enforces state permissions with %s without changing the umask",
+  async (location, expectedMode) => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "pool-run-")));
     const originalUmask = process.umask();
     try {
@@ -672,8 +743,13 @@ test.each(["dedicated directory", "project root"])(
       const runner = makeFakeRunner();
       const considered: number[] = [];
       const stateDir = location === "project root" ? root : join(root, "state");
-      mkdirSync(stateDir, { recursive: true });
-      chmodSync(stateDir, 0o755);
+      if (location !== "new directory") {
+        mkdirSync(stateDir, { recursive: true });
+        chmodSync(stateDir, 0o755);
+      }
+      if (location === "pool-only directory") writeFileSync(join(stateDir, "pass.lock"), "");
+      if (location === "unrelated file") writeFileSync(join(stateDir, "pool.sqlite.backup"), "");
+      if (location === "unrelated subdirectory") mkdirSync(join(stateDir, "other"));
       const statePath = join(stateDir, "pool.sqlite");
       const result = await Effect.runPromise(runPool({
         apply: true, config: baseConfig, projectPath: root, statePath,
@@ -702,7 +778,7 @@ test.each(["dedicated directory", "project root"])(
       ));
       expect(considered).toEqual([1, 2]);
       expect(result.started).toEqual([2]);
-      expect(statSync(stateDir).mode & 0o777).toBe(location === "project root" ? 0o755 : 0o700);
+      expect(statSync(stateDir).mode & 0o777).toBe(expectedMode);
       expect(statSync(statePath).mode & 0o777).toBe(0o600);
       expect(statSync(statePath + ".lock").mode & 0o777).toBe(0o600);
       expect(process.umask()).toBe(originalUmask);

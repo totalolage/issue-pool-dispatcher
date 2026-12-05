@@ -80,7 +80,15 @@ export const runPool = Effect.fn("IssuePool.runPool")(function* ({
     const sharedPaths = yield* Effect.forEach(sharedDirectories, (directory) =>
       fs.realPath(directory).pipe(Effect.orElseSucceed(() => directory)),
     );
-    if (!sharedPaths.includes(realDirectory)) yield* fs.chmod(realDirectory, 0o700);
+    if (!sharedPaths.includes(realDirectory)) {
+      const stateName = path.basename(statePath);
+      const artifacts = new Set([
+        stateName, `${stateName}-wal`, `${stateName}-shm`, `${stateName}-journal`,
+        `${stateName}.lock`, "pass.lock",
+      ]);
+      const entries = yield* fs.readDirectory(realDirectory);
+      if (entries.every((entry) => artifacts.has(entry))) yield* fs.chmod(realDirectory, 0o700);
+    }
     yield* acquireStateLock(`${statePath}.lock`);
     yield* Effect.try({
       try: () => {
