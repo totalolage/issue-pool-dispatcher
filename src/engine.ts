@@ -53,8 +53,8 @@ const needsIssue = Effect.fn("IssuePool.needsIssue")(function* (
 export interface PassOptions {
   readonly apply: boolean;
   readonly config: PoolConfig;
-  readonly maxWorkers?: number;
-  readonly maxIssuesPerPass?: number;
+  readonly maxWorkers?: number | undefined;
+  readonly maxIssuesPerPass?: number | undefined;
   readonly store: PoolStore;
   readonly tracker: IssueTrackerShape;
   readonly runner: WorkerRunnerShape;

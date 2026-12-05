@@ -114,10 +114,10 @@ export const resolveRepository = Effect.fn("IssuePool.resolveRepository")(functi
 }: {
   readonly run: Command;
   readonly slug: string;
-  readonly expectedRepoId?: number;
-  readonly expectedOwnerId?: number;
-  readonly expectedOwnerType?: "Organization" | "User";
-  readonly reporterId?: number;
+  readonly expectedRepoId?: number | undefined;
+  readonly expectedOwnerId?: number | undefined;
+  readonly expectedOwnerType?: "Organization" | "User" | undefined;
+  readonly reporterId?: number | undefined;
 }) {
   if (!isGitHubRepositorySlug(slug)) {
     return yield* PoolError.make({ message: "--repo must be a GitHub owner/name" });
@@ -458,7 +458,7 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
     ) {
       const payload: Record<string, unknown> = { title, body };
       if (issueLabels !== undefined && issueLabels.length > 0) {
-        payload.labels = [...issueLabels];
+        payload["labels"] = [...issueLabels];
       }
       const created = yield* api(
         run,

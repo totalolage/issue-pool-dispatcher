@@ -42,9 +42,9 @@ const legacyDeskohubPattern =
   /^\$full-send\n\nOwn https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/issues\/(\d+) /;
 
 export interface ParsedBriefEnvelope {
-  readonly repoId?: number;
+  readonly repoId?: number | undefined;
   readonly issue: number;
-  readonly eventId?: number;
+  readonly eventId?: number | undefined;
 }
 
 export function parseBriefEnvelope(text: string): ParsedBriefEnvelope | null {

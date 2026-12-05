@@ -22,13 +22,13 @@ export interface RunPoolOptions {
   readonly config: PoolConfig;
   readonly projectPath: string;
   readonly apply: boolean;
-  readonly statePath?: string;
-  readonly repoOverride?: string;
-  readonly maxWorkersOverride?: number;
-  readonly maxIssuesOverride?: number;
-  readonly admissionOverrides?: Partial<AdmissionConfig>;
-  readonly run?: Command;
-  readonly t3Executable?: string;
+  readonly statePath?: string | undefined;
+  readonly repoOverride?: string | undefined;
+  readonly maxWorkersOverride?: number | undefined;
+  readonly maxIssuesOverride?: number | undefined;
+  readonly admissionOverrides?: Partial<AdmissionConfig> | undefined;
+  readonly run?: Command | undefined;
+  readonly t3Executable?: string | undefined;
 }
 
 export interface RunPoolOutput extends PassResult {
@@ -179,8 +179,8 @@ export const approveEvent = Effect.fn("IssuePool.approveEvent")(function* ({
   readonly projectPath: string;
   readonly statePath: string;
   readonly eventId: number;
-  readonly repoOverride?: string;
-  readonly run?: Command;
+  readonly repoOverride?: string | undefined;
+  readonly run?: Command | undefined;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -228,9 +228,9 @@ export const readPoolStatus = Effect.fn("IssuePool.readPoolStatus")(function* ({
 }: {
   readonly config: PoolConfig;
   readonly projectPath: string;
-  readonly statePath?: string;
-  readonly repoOverride?: string;
-  readonly run?: Command;
+  readonly statePath?: string | undefined;
+  readonly repoOverride?: string | undefined;
+  readonly run?: Command | undefined;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const project = yield* resolveT3Project(projectPath);

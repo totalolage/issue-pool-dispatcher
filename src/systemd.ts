@@ -19,8 +19,8 @@ export function renderSystemdUnits(
   config: PoolConfig,
   options: {
     readonly projectRoot: string;
-    readonly configPath?: string;
-    readonly execBin?: string;
+    readonly configPath?: string | undefined;
+    readonly execBin?: string | undefined;
   },
 ): SystemdUnits {
   const serviceName =

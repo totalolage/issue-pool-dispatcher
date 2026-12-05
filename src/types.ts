@@ -13,9 +13,9 @@ export interface RepositoryInfo {
 export interface CommandOptions {
   readonly executable: string;
   readonly args: ReadonlyArray<string>;
-  readonly input?: string;
-  readonly env?: Readonly<Record<string, string | undefined>>;
-  readonly timeoutMs?: number;
+  readonly input?: string | undefined;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly timeoutMs?: number | undefined;
 }
 
 export type Command = (options: CommandOptions) => Effect.Effect<string, PoolError>;
@@ -107,10 +107,10 @@ export interface AdmissionLimits {
 }
 
 export interface AdmissionConfig {
-  readonly maxWorkers?: number;
-  readonly minMemoryMiB?: number;
-  readonly maxLoadPercent?: number;
-  readonly minDiskMiB?: number;
+  readonly maxWorkers?: number | undefined;
+  readonly minMemoryMiB?: number | undefined;
+  readonly maxLoadPercent?: number | undefined;
+  readonly minDiskMiB?: number | undefined;
 }
 
 export interface SystemdConfig {

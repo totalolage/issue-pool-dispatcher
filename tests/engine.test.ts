@@ -45,7 +45,7 @@ function makeFakeTracker(initial: TrackedIssue[]): IssueTrackerShape & {
   comments: Array<{ issue: number; body: string }>;
   claimed: number[];
   releasedClaims: number[];
-  releasedApprovals: Array<{ issue: number; event: number; parked?: boolean }>;
+  releasedApprovals: Array<{ issue: number; event: number; parked?: boolean | undefined }>;
   clearedParking: number[];
   appended: Array<{ issue: number; markers: string[] }>;
   approvalEvents: Map<number, number>;
@@ -57,7 +57,7 @@ function makeFakeTracker(initial: TrackedIssue[]): IssueTrackerShape & {
   const comments: Array<{ issue: number; body: string }> = [];
   const claimed: number[] = [];
   const releasedClaims: number[] = [];
-  const releasedApprovals: Array<{ issue: number; event: number; parked?: boolean }> = [];
+  const releasedApprovals: Array<{ issue: number; event: number; parked?: boolean | undefined }> = [];
   const clearedParking: number[] = [];
   const appended: Array<{ issue: number; markers: string[] }> = [];
   const approvalEvents = new Map<number, number>();

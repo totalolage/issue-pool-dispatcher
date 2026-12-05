@@ -39,13 +39,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isFailure(row: Record<string, unknown>): boolean {
   return (
-    row.status === "completed" &&
-    (row.conclusion === "failure" || row.conclusion === "timed_out")
+    row["status"] === "completed" &&
+    (row["conclusion"] === "failure" || row["conclusion"] === "timed_out")
   );
 }
 
 function isActionsBot(actor: unknown): boolean {
-  return isRecord(actor) && actor.id === githubActionsBotId && actor.login === githubActionsBot;
+  return (
+    isRecord(actor) && actor["id"] === githubActionsBotId && actor["login"] === githubActionsBot
+  );
 }
 
 function positiveId(value: unknown): number {
@@ -142,25 +144,26 @@ export function githubActionsCollector(options: GitHubActionsCollectorOptions): 
         >();
 
         for (const row of runs) {
+          const headRepo = row["head_repository"];
           if (
             !isFailure(row) ||
-            row.event !== event ||
-            row.head_branch !== branch ||
+            row["event"] !== event ||
+            row["head_branch"] !== branch ||
             (requireBotActor &&
-              (!isActionsBot(row.actor) || !isActionsBot(row.triggering_actor))) ||
-            !isRecord(row.head_repository) ||
-            typeof row.head_repository.full_name !== "string" ||
-            row.head_repository.full_name.toLowerCase() !== repo.full_name.toLowerCase() ||
-            row.pr_count !== 0
+              (!isActionsBot(row["actor"]) || !isActionsBot(row["triggering_actor"]))) ||
+            !isRecord(headRepo) ||
+            typeof headRepo["full_name"] !== "string" ||
+            headRepo["full_name"].toLowerCase() !== repo.full_name.toLowerCase() ||
+            row["pr_count"] !== 0
           ) {
             continue;
           }
 
           const { id, attempt, observedAt } = yield* Effect.try({
             try: () => ({
-              id: positiveId(row.id),
-              attempt: positiveId(row.run_attempt),
-              observedAt: parseTimestamp(row.updated_at),
+              id: positiveId(row["id"]),
+              attempt: positiveId(row["run_attempt"]),
+              observedAt: parseTimestamp(row["updated_at"]),
             }),
             catch: (e) =>
               e instanceof PoolError
@@ -176,9 +179,9 @@ export function githubActionsCollector(options: GitHubActionsCollectorOptions): 
           );
 
           for (const job of jobs) {
-            if (job.name !== options.jobName || !isFailure(job)) continue;
+            if (job["name"] !== options.jobName || !isFailure(job)) continue;
             const jobId = yield* Effect.try({
-              try: () => positiveId(job.id),
+              try: () => positiveId(job["id"]),
               catch: (e) =>
                 e instanceof PoolError
                   ? e
@@ -191,17 +194,20 @@ export function githubActionsCollector(options: GitHubActionsCollectorOptions): 
             );
 
             for (const raw of annotations) {
+              const title = raw["title"];
+              const annotation_level = raw["annotation_level"];
+              const message = raw["message"];
               if (
-                typeof raw.title !== "string" ||
-                typeof raw.annotation_level !== "string" ||
-                typeof raw.message !== "string"
+                typeof title !== "string" ||
+                typeof annotation_level !== "string" ||
+                typeof message !== "string"
               ) {
                 continue;
               }
               const parsed = options.parseAnnotation({
-                title: raw.title,
-                annotation_level: raw.annotation_level,
-                message: raw.message,
+                title,
+                annotation_level,
+                message,
               });
               if (parsed == null) continue;
               const existing = groups.get(parsed.key);

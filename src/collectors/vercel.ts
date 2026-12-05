@@ -55,30 +55,34 @@ export function vercelCollector(options: VercelCollectorOptions): SignalCollecto
         return yield* Effect.try({
           try: () => {
             const page = record(JSON.parse(output), context);
-            if (!Array.isArray(page.threads)) {
+            const rawThreads = page["threads"];
+            if (!Array.isArray(rawThreads)) {
               throw PoolError.make({ message: `${context} returned a malformed thread list` });
             }
+            const rawCount = page["count"];
             if (
-              typeof page.count !== "number" ||
-              !Number.isSafeInteger(page.count) ||
-              page.count !== page.threads.length
+              typeof rawCount !== "number" ||
+              !Number.isSafeInteger(rawCount) ||
+              rawCount !== rawThreads.length
             ) {
               throw PoolError.make({ message: `${context} returned an incomplete thread list` });
             }
 
             const signals = new Map<string, Signal>();
-            for (const value of page.threads) {
+            for (const value of rawThreads) {
               const thread = record(value, context);
-              if (typeof thread.id !== "string" || !commentIdPattern.test(thread.id)) {
+              const rawId = thread["id"];
+              if (typeof rawId !== "string" || !commentIdPattern.test(rawId)) {
                 throw PoolError.make({ message: `${context} returned an invalid thread ID` });
               }
-              const id = thread.id;
-              const timestamp = observedAt(thread.createdAt, context);
+              const id = rawId;
+              const timestamp = observedAt(thread["createdAt"], context);
+              const rawLink = thread["link"];
               const link =
-                thread.link == null
+                rawLink == null
                   ? undefined
-                  : typeof thread.link === "string" && commentLinkPattern.test(thread.link)
-                    ? thread.link
+                  : typeof rawLink === "string" && commentLinkPattern.test(rawLink)
+                    ? rawLink
                     : (() => {
                         throw PoolError.make({ message: "Vercel feedback link is invalid" });
                       })();

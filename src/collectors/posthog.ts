@@ -140,18 +140,19 @@ function addLog(
 ) {
   const context = "PostHog log";
   const row = record(value, context);
-  const rawId = identity(row.uuid, uuidPattern, context);
+  const rawId = identity(row["uuid"], uuidPattern, context);
   const id = rawId.toLowerCase();
   if (windowIds.has(id)) {
     throw PoolError.make({ message: "PostHog repeated a log occurrence inside a window" });
   }
   windowIds.add(id);
-  const timestamp = observedAt(row.timestamp, context);
-  const severity = row.severity_text;
-  if (typeof row.body !== "string" || (severity !== "error" && severity !== "fatal")) {
+  const timestamp = observedAt(row["timestamp"], context);
+  const severity = row["severity_text"];
+  const body = row["body"];
+  if (typeof body !== "string" || (severity !== "error" && severity !== "fatal")) {
     throw PoolError.make({ message: `${context} returned an invalid body or severity` });
   }
-  const fingerprint = logFingerprint(row.body, row.attributes);
+  const fingerprint = logFingerprint(body, row["attributes"]);
   const occurrence = `${fingerprint}:${timestamp}:${severity}`;
   const seen = seenLogs.get(id);
   if (seen !== undefined && seen !== occurrence) {
@@ -241,7 +242,7 @@ export function posthogCollector(options: PostHogCollectorOptions): SignalCollec
           };
           const result = yield* callPostHog(run, "logs-count", { query });
           const expected = yield* Effect.try({
-            try: () => count(result.count, "PostHog logs-count"),
+            try: () => count(result["count"], "PostHog logs-count"),
             catch: (e) =>
               e instanceof PoolError ? e : PoolError.make({ message: "Invalid PostHog log count" }),
           });
@@ -270,11 +271,11 @@ export function posthogCollector(options: PostHogCollectorOptions): SignalCollec
             });
             yield* Effect.try({
               try: () => {
-                const rows = list(page.results, "PostHog query-logs");
+                const rows = list(page["results"], "PostHog query-logs");
                 if (
                   rows.length !== expected ||
-                  (page.hasMore !== undefined && page.hasMore !== false) ||
-                  page.nextCursor != null
+                  (page["hasMore"] !== undefined && page["hasMore"] !== false) ||
+                  page["nextCursor"] != null
                 ) {
                   throw PoolError.make({ message: "PostHog returned an incomplete log window" });
                 }
@@ -327,24 +328,26 @@ export function posthogCollector(options: PostHogCollectorOptions): SignalCollec
 
         const done = yield* Effect.try({
           try: () => {
-            const rows = list(page.results, context);
+            const rows = list(page["results"], context);
+            const hasMore = page["hasMore"];
+            const pageOffset = page["offset"];
+            const nextOffset = page["nextOffset"];
             if (
               rows.length > issuePageSize ||
-              (page.hasMore !== undefined && typeof page.hasMore !== "boolean") ||
-              (page.offset !== undefined && page.offset !== offset)
+              (hasMore !== undefined && typeof hasMore !== "boolean") ||
+              (pageOffset !== undefined && pageOffset !== offset)
             ) {
               throw PoolError.make({ message: `${context} returned invalid pagination` });
             }
             const previousSize = issues.size;
             for (const value of rows) {
               const row = record(value, context);
-              const rawId = identity(row.id, uuidPattern, context);
+              const rawId = identity(row["id"], uuidPattern, context);
               const id = rawId.toLowerCase();
-              const timestamp = observedAt(row.last_seen, context);
+              const timestamp = observedAt(row["last_seen"], context);
+              const rawAgg = row["aggregations"];
               const rawOccurrences =
-                row.aggregations == null
-                  ? undefined
-                  : record(row.aggregations, context).occurrences;
+                rawAgg == null ? undefined : record(rawAgg, context)["occurrences"];
               const occurrences =
                 rawOccurrences === undefined ? undefined : count(rawOccurrences, context);
               const previous = issues.get(id);
@@ -372,15 +375,11 @@ export function posthogCollector(options: PostHogCollectorOptions): SignalCollec
             if (offset > 0 && rows.length > 0 && issues.size === previousSize) {
               throw PoolError.make({ message: `${context} repeated a page without new issues` });
             }
-            if (page.hasMore === true || page.nextOffset != null) {
-              if (
-                page.hasMore === false ||
-                rows.length === 0 ||
-                page.nextOffset !== offset + rows.length
-              ) {
+            if (hasMore === true || nextOffset != null) {
+              if (hasMore === false || rows.length === 0 || nextOffset !== offset + rows.length) {
                 throw PoolError.make({ message: `${context} returned incomplete pagination` });
               }
-            } else if (page.hasMore === false || rows.length < issuePageSize) {
+            } else if (hasMore === false || rows.length < issuePageSize) {
               return true;
             }
             offset += rows.length;
