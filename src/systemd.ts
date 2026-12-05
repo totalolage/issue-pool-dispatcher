@@ -8,11 +8,21 @@ export interface SystemdUnits {
   readonly timerContent: string;
 }
 
+const escapeSpecifiers = (value: string) => value.replaceAll("%", "%%");
+function quoteArgument(value: string): string {
+  const escaped = value.replace(/[\x00-\x1f"\\$]/g, (character) => {
+    if (character === "$") return "$$";
+    if (character === '"' || character === "\\") return `\\${character}`;
+    return `\\x${character.charCodeAt(0).toString(16).padStart(2, "0")}`;
+  });
+  return `"${escaped}"`;
+}
+
 function toSystemdHomePath(absPath: string): string {
   const home = homedir();
   if (absPath === home) return "%h";
-  if (absPath.startsWith(`${home}/`)) return `%h/${absPath.slice(home.length + 1)}`;
-  return absPath;
+  if (absPath.startsWith(`${home}/`)) return `%h/${escapeSpecifiers(absPath.slice(home.length + 1))}`;
+  return escapeSpecifiers(absPath);
 }
 
 export function renderSystemdUnits(
@@ -53,7 +63,7 @@ export function renderSystemdUnits(
     `Environment=PATH=${uniquePath}`,
     `StateDirectory=${serviceName}`,
     "UMask=0077",
-    `ExecStart=/usr/bin/flock -n %S/${serviceName}/pass.lock ${execBin} run --apply --config ${configPath} --state %S/${serviceName}/pool.sqlite --project ${projectSpec}`,
+    `ExecStart=/usr/bin/flock -n ${quoteArgument(`%S/${escapeSpecifiers(serviceName)}/pass.lock`)} ${execBin} run --apply --config ${quoteArgument(escapeSpecifiers(configPath))} --state ${quoteArgument(`%S/${escapeSpecifiers(serviceName)}/pool.sqlite`)} --project ${quoteArgument(projectSpec)}`,
     `TimeoutStartSec=${timeoutStartSec}`,
     "",
   ].join("\n");

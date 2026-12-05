@@ -97,19 +97,6 @@ export const resolveT3Project = Effect.fn("IssuePool.resolveT3Project")(function
   } satisfies T3Project;
 });
 
-const defaultOrphanNotice = ({
-  repo,
-  issue,
-  slot,
-  humanName,
-}: {
-  readonly repo: RepositoryInfo;
-  readonly issue: number;
-  readonly slot: number;
-  readonly humanName: string;
-}) =>
-  `Report this dispatcher notice to ${humanName} in your final answer. Leave this thread visible and take no action. The pool could not confirm its reserved launch for https://github.com/${repo.full_name}/issues/${issue} (reservation ${slot}) after ten minutes. The pool will adopt the original worker if it appears. Check the latest pool status for whether this reservation still counts toward worker capacity.`;
-
 export const createT3Runner = Effect.fn("IssuePool.createT3Runner")(function* ({
   repo,
   project,
@@ -386,7 +373,7 @@ export const createT3Runner = Effect.fn("IssuePool.createT3Runner")(function* ({
     notifyOrphan: (issue: number, slot: number) => {
       const notice =
         config.worker.orphanNotice?.({ repo, issue, slot, humanName }) ??
-        defaultOrphanNotice({ repo, issue, slot, humanName });
+        `The dispatcher could not confirm the launch for https://github.com/${repo.full_name}/issues/${issue} (reservation ${slot}) after ${(config.worker.orphanGraceMs ?? 600_000) / 1000} seconds.`;
       return run({
         executable,
         args: [

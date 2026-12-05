@@ -1,12 +1,15 @@
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import { closeSync, fchmodSync, openSync } from "node:fs";
 import { alwaysAdmit, createAdmissionControl } from "./admission";
 import { runCommand } from "./command";
 import { runPass } from "./engine";
 import { PoolError } from "./errors";
 import { createGitHubTracker, resolveRepository, verifyProjectOrigin } from "./github";
 import { acquireStateLock } from "./lock";
+import { AdmissionControl, CommandRunner, IssueTracker, WorkerRunner } from "./services";
 import { PoolStore, type StoreStatus } from "./store";
 import { activePoolWorkers, createT3Runner, resolveT3Project } from "./t3";
 import type {
@@ -45,11 +48,13 @@ export const runPool = Effect.fn("IssuePool.runPool")(function* ({
   maxWorkersOverride,
   maxIssuesOverride,
   admissionOverrides,
-  run = runCommand,
+  run: runOverride,
   t3Executable = "t3",
 }: RunPoolOptions) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const command = yield* Effect.serviceOption(CommandRunner);
+  const run = runOverride ?? Option.getOrUndefined(command)?.run ?? runCommand;
 
   if (apply && (statePath === undefined || statePath === "")) {
     return yield* PoolError.make({ message: "--apply requires --state" });
@@ -67,9 +72,19 @@ export const runPool = Effect.fn("IssuePool.runPool")(function* ({
   yield* verifyProjectOrigin({ run, project: project.root, repository });
 
   if (apply && statePath !== undefined) {
-    process.umask(0o077);
     yield* fs.makeDirectory(path.dirname(statePath), { recursive: true, mode: 0o700 });
     yield* acquireStateLock(`${statePath}.lock`);
+    yield* Effect.try({
+      try: () => {
+        const fd = openSync(statePath, "a", 0o600);
+        try {
+          fchmodSync(fd, 0o600);
+        } finally {
+          closeSync(fd);
+        }
+      },
+      catch: () => PoolError.make({ message: "Unable to secure issue pool state" }),
+    });
   }
 
   const useState =
@@ -110,15 +125,21 @@ export const runPool = Effect.fn("IssuePool.runPool")(function* ({
     }
   }
 
-  const tracker = yield* createGitHubTracker({ repository, config, run });
-  const runner = yield* createT3Runner({
-    repo: repository,
-    project,
-    config,
-    run,
-    executable: t3Executable,
-    hasWorkerBinding: (issue, threadId) => store.hasWorkerBinding(issue, threadId),
-  });
+  const providedTracker = yield* Effect.serviceOption(IssueTracker);
+  const tracker = Option.isSome(providedTracker)
+    ? providedTracker.value
+    : yield* createGitHubTracker({ repository, config, run });
+  const providedRunner = yield* Effect.serviceOption(WorkerRunner);
+  const runner = Option.isSome(providedRunner)
+    ? providedRunner.value
+    : yield* createT3Runner({
+        repo: repository,
+        project,
+        config,
+        run,
+        executable: t3Executable,
+        hasWorkerBinding: (issue, threadId) => store.hasWorkerBinding(issue, threadId),
+      });
 
   const baseLimits = resolveAdmissionLimits(config);
   const limits =
@@ -131,7 +152,8 @@ export const runPool = Effect.fn("IssuePool.runPool")(function* ({
           minDiskMiB: admissionOverrides?.minDiskMiB ?? baseLimits.minDiskMiB,
         };
 
-  const admission =
+  const providedAdmission = yield* Effect.serviceOption(AdmissionControl);
+  const admission = Option.getOrElse(providedAdmission, () =>
     limits === null
       ? alwaysAdmit
       : createAdmissionControl({
@@ -140,13 +162,14 @@ export const runPool = Effect.fn("IssuePool.runPool")(function* ({
           existingWorkers: activePoolWorkers(project, config.branchPrefix ?? "issue-pool"),
           run,
           fs,
-        });
+        }),
+  );
 
   const baseBranch = config.baseBranch ?? "main";
   const result = yield* runPass({
     apply,
     config,
-    maxWorkers: limits?.maxWorkers ?? maxWorkersOverride,
+    maxWorkers: limits?.maxWorkers ?? maxWorkersOverride ?? admissionOverrides?.maxWorkers,
     maxIssuesPerPass: maxIssuesOverride,
     store,
     tracker,

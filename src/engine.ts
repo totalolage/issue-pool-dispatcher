@@ -20,9 +20,9 @@ const ownedByPoolMarker = (issue: TrackedIssue) =>
 
 function matchesSignal(issue: TrackedIssue, signal: Signal): boolean {
   if (issue.body.includes(sourceMarker(signal.key))) return true;
-  if (signal.source === "vercel" && signal.key.startsWith("vercel:comment:")) {
-    const commentId = signal.key.slice("vercel:comment:".length);
-    if (feedbackCommentIds(issue.body).has(commentId)) return true;
+  if (signal.source === "vercel") {
+    const prefix = "vercel:comment:";
+    return signal.key.startsWith(prefix) && feedbackCommentIds(issue.body).has(signal.key.slice(prefix.length));
   }
   return (signal.legacyMarkers ?? []).some((marker) => issue.body.includes(marker));
 }
@@ -249,60 +249,38 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
   }
 
   // 4. Filter to open, eligible issues and resolve duplicate groups
-  const openIssues = allIssues.filter(
-    (issue) =>
-      issue.state === "open" &&
-      (issue.enrolledByLabel ||
-        ownedByPoolMarker(issue) ||
-        enrolledBySource.has(issue.number) ||
-        store.assignment(issue.number) !== null),
-  );
-
   const canonicalOpen: TrackedIssue[] = [];
-  if (hasIntake) {
-    const groups = groupIssues(
-      allIssues.toSorted((a, b) => a.number - b.number),
-      sourceGroups.values(),
-    );
-    for (const related of groups) {
-      const open = related.filter((issue) => issue.state === "open");
-      const enrolled = open.filter(
-        (issue) =>
-          issue.enrolledByLabel ||
+  const openSiblings = new Map<number, TrackedIssue[]>();
+  const groups = groupIssues(
+    allIssues.toSorted((a, b) => a.number - b.number),
+    sourceGroups.values(),
+  );
+  for (const related of groups) {
+    const open = related.filter((issue) => issue.state === "open");
+    const candidate = open.find(
+      (issue) =>
+        !covered.has(issue.number) &&
+        (issue.enrolledByLabel ||
           ownedByPoolMarker(issue) ||
           enrolledBySource.has(issue.number) ||
-          store.assignment(issue.number) !== null,
-      );
-      if (enrolled.length === 0) continue;
-      if (related.length > 1) {
-        result.duplicateGroups.push(related.map((m) => m.number));
-      }
-      const uncoveredOpen = open.filter((issue) => !covered.has(issue.number));
-      const candidates = enrolled.filter((issue) => !covered.has(issue.number));
-      if (candidates.length === 0) continue;
-
-      if (uncoveredOpen.length === 1) {
-        canonicalOpen.push(candidates[0]!);
-      } else {
-        // If any sibling is already claimed or assigned, only process that sibling (or skip if someone else owns it)
-        const activeSibling = uncoveredOpen.find(
-          (issue) =>
-            issue.claimed ||
-            issue.assignees.length > 0 ||
-            store.assignment(issue.number) !== null,
-        );
-        if (activeSibling !== undefined) {
-          canonicalOpen.push(activeSibling);
-        } else {
-          canonicalOpen.push(candidates[0]!);
-        }
-      }
+          store.assignment(issue.number) !== null),
+    );
+    if (candidate === undefined) continue;
+    if (related.length > 1) {
+      result.duplicateGroups.push(related.map((m) => m.number));
     }
-  } else {
-    canonicalOpen.push(...openIssues);
+    canonicalOpen.push(candidate);
+    openSiblings.set(candidate.number, open.filter((issue) => issue.number !== candidate.number));
   }
 
   const issues = new Map(canonicalOpen.map((issue) => [issue.number, issue] as const));
+  if (approvalEnabled) {
+    for (const issue of allIssues) {
+      if (issue.state === "open" && !covered.has(issue.number) && store.tracksApproval(issue.number)) {
+        issues.set(issue.number, issue);
+      }
+    }
+  }
   const pending = store.pendingAssignments();
   const reclaimed = new Set<number>();
 
@@ -314,7 +292,9 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
         !reclaimed.has(slot) &&
         store.assignment(slot)?.phase === "starting",
     ).length;
-    return admission.admit(number, attempts + unconfirmed, startedThreads);
+    return attempts + unconfirmed >= maxWorkers
+      ? Effect.succeed(false)
+      : admission.admit(number, attempts + unconfirmed, startedThreads);
   };
 
   const numbers = new Set([
@@ -355,7 +335,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
     threadId: string,
   ) {
     if (!(yield* runner.approvalFinished(threadId))) return;
-    if (!(yield* tracker.isAvailable(number, true))) return;
+    if (!(yield* tracker.isAvailable(number, true, enrolledBySource.has(number)))) return;
     if ((yield* tracker.approvalRequest(number)) !== event) return;
     const evidence = yield* runner.approvalEvidence(threadId, number, event);
     if (evidence?.kind === "council") {
@@ -534,9 +514,45 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
       return;
     }
 
-    if (attempts >= maxWorkers && !apply) return;
+    const siblings = openSiblings.get(number);
+    if (siblings === undefined) return;
 
-    if (!(yield* tracker.isAvailable(number, approval !== null))) {
+    let siblingOwned = false;
+    for (const sibling of siblings) {
+      const siblingApproval =
+        approvalEnabled && sibling.approval ? yield* tracker.approvalRequest(sibling.number) : null;
+      const siblingSlot = siblingApproval === null ? sibling.number : -siblingApproval;
+      const siblingAssignment = store.assignment(siblingSlot);
+      if (siblingAssignment?.threadId) {
+        siblingOwned = true;
+        continue;
+      }
+      const siblingThread = yield* runner.find(
+        sibling.number,
+        siblingApproval,
+        siblingAssignment?.phase === "starting",
+      );
+      if (siblingThread) {
+        if (apply) {
+          store.recordThread(siblingSlot, siblingThread, sibling.number);
+          result.adopted.push(sibling.number);
+        }
+        siblingOwned = true;
+        continue;
+      }
+      if (
+        sibling.claimed ||
+        sibling.assignees.length > 0 ||
+        siblingAssignment !== null ||
+        store.assignment(sibling.number) !== null ||
+        !(yield* tracker.isAvailable(sibling.number, siblingApproval !== null, true))
+      ) {
+        siblingOwned = true;
+      }
+    }
+    if (siblingOwned || attempts >= maxWorkers) return;
+
+    if (!(yield* tracker.isAvailable(number, approval !== null, enrolledBySource.has(number)))) {
       if (assignment !== null) {
         return yield* PoolError.make({ message: "GitHub has not confirmed the reserved claim" });
       }
@@ -551,7 +567,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
 
     yield* fetched;
     if (approval === null) yield* tracker.ensureClaimLabel;
-    if (!(yield* tracker.isAvailable(number, approval !== null))) {
+    if (!(yield* tracker.isAvailable(number, approval !== null, enrolledBySource.has(number)))) {
       if (assignment !== null) {
         return yield* PoolError.make({ message: "GitHub has not confirmed the reserved claim" });
       }

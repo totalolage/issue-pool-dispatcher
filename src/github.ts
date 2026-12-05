@@ -338,13 +338,13 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
     return parked ? ("parked" as const) : ("open" as const);
   });
 
-  const isEligiblePoolIssue = (issue: RestIssue): boolean => {
+  const isEligiblePoolIssue = (issue: RestIssue, enrolled: boolean): boolean => {
     if (issue.pull_request !== undefined || issue.state !== "open") return false;
     if (!isTrustedAuthor(issue.user?.id)) return false;
     const hasPoolLabel = Arr.some(issue.labels, ({ name: labelName }) =>
       labels.pool.includes(labelName),
     );
-    if (hasPoolLabel) return true;
+    if (hasPoolLabel || enrolled) return true;
     if (hasIntake) {
       return /<!-- (?:issue-pool-source:[0-9a-f]{64}|posthog-(?:log-uuid|error-issue|error-event|manual-issue):[^<>]+) -->/.test(
         issue.body ?? "",
@@ -385,10 +385,11 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
     isAvailable: Effect.fn("IssuePool.isIssueAvailable")(function* (
       number: number,
       approval: boolean,
+      enrolled = false,
     ) {
       const issue = yield* api(run, [`${base}/issues/${number}`]).pipe(Effect.flatMap(decodeIssue));
       if (
-        !isEligiblePoolIssue(issue) ||
+        !isEligiblePoolIssue(issue, enrolled) ||
         (labels.awaitingApproval !== null && hasLabel(issue, labels.awaitingApproval)) ||
         hasLabel(issue, labels.claim) ||
         issue.assignees.length > 0

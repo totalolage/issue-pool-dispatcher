@@ -1,5 +1,5 @@
 import { dlopen, FFIType } from "bun:ffi";
-import { closeSync, openSync } from "node:fs";
+import { closeSync, fchmodSync, openSync } from "node:fs";
 import * as Effect from "effect/Effect";
 import { PoolError } from "./errors";
 
@@ -40,7 +40,13 @@ export const acquireStateLock = (lockPath: string) =>
             message: `Another issue-pool process holds the lock at ${lockPath}`,
           });
         }
-        return fd;
+        try {
+          fchmodSync(fd, 0o600);
+          return fd;
+        } catch (error) {
+          closeSync(fd);
+          throw error;
+        }
       },
       catch: (error) =>
         error instanceof PoolError

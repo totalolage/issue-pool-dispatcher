@@ -6,17 +6,17 @@ import type { TrackedIssue } from "./types";
 const issueMarkers =
   /<!-- (issue-pool-source:[0-9a-f]{64}|issue-pool-fix:[a-z0-9-]+|posthog-(?:log-uuid|error-issue|error-event):[^<>]+) -->/g;
 
+const vercelMarkerPattern = /<!--\s*vercel-comment:([A-Za-z0-9_-]{1,128})\s*-->/g;
 const vercelThreadIdPattern = /Vercel Toolbar thread ID:\s*([A-Za-z0-9_-]{1,128})/g;
 const vercelCommentLinkPattern =
   /https:\/\/vercel\.com(?:\/[A-Za-z0-9_-]{1,128}){1,4}\/c\/([A-Za-z0-9_-]{1,128})/g;
 
 export function feedbackCommentIds(body: string): Set<string> {
   const ids = new Set<string>();
-  for (const match of body.matchAll(vercelThreadIdPattern)) {
-    if (match[1] !== undefined) ids.add(match[1]);
-  }
-  for (const match of body.matchAll(vercelCommentLinkPattern)) {
-    if (match[1] !== undefined) ids.add(match[1]);
+  for (const pattern of [vercelMarkerPattern, vercelThreadIdPattern, vercelCommentLinkPattern]) {
+    for (const match of body.matchAll(pattern)) {
+      if (match[1] !== undefined) ids.add(match[1]);
+    }
   }
   return ids;
 }

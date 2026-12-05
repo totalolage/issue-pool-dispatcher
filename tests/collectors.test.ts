@@ -19,44 +19,40 @@ describe("collectors", () => {
       serviceNames: ["web"],
     });
 
+    let countCalls = 0;
+    let logPages = 0;
+    const offsets: number[] = [];
     const run: Command = ({ executable, args }) =>
       Effect.sync(() => {
         expect(executable).toBe("posthog-cli");
         const tool = args[5];
         if (tool === "logs-count") {
-          return JSON.stringify({ count: 2 });
+          return JSON.stringify({ count: ++countCalls === 1 ? 1001 : countCalls === 2 ? 1000 : 1 });
         }
         if (tool === "query-logs") {
+          const second = ++logPages === 2;
           return JSON.stringify({
-            results: [
-              {
-                uuid: "11111111-1111-1111-1111-111111111111",
-                timestamp: "2026-12-04T10:00:00Z",
-                severity_text: "error",
-                body: "Failed to load user 42",
-                attributes: { operation: "getUser" },
-              },
-              {
-                uuid: "22222222-2222-2222-2222-222222222222",
-                timestamp: "2026-12-04T11:00:00Z",
-                severity_text: "fatal",
-                body: "Failed to load user 99",
-                attributes: { operation: "getUser" },
-              },
-            ],
+            results: Array.from({ length: second ? 1 : 1000 }, (_, index) => ({
+              uuid: `11111111-1111-1111-1111-${String(second ? 1001 : index).padStart(12, "0")}`,
+              timestamp: second ? "2026-12-04T11:00:00Z" : new Date(Date.parse("2026-12-01T10:00:00Z") + index * 1000).toISOString(),
+              severity_text: second ? "fatal" : "error",
+              body: "Failed to load user 42",
+              attributes: { operation: "getUser" },
+            })),
             hasMore: false,
           });
         }
         if (tool === "query-error-tracking-issues-list") {
+          const { offset } = JSON.parse(args[6]!);
+          offsets.push(offset);
           return JSON.stringify({
-            results: [
-              {
-                id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
-                last_seen: "2026-12-04T12:00:00Z",
-                aggregations: { occurrences: 5 },
-              },
-            ],
-            hasMore: false,
+            results: [{
+              id: offset === 0 ? "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" : "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+              last_seen: "2026-12-04T12:00:00Z",
+              aggregations: { occurrences: 5 },
+            }],
+            hasMore: offset === 0,
+            ...(offset === 0 ? { nextOffset: 1 } : {}),
           });
         }
         throw new Error(`Unexpected tool: ${tool}`);
@@ -65,10 +61,14 @@ describe("collectors", () => {
     const signals = await Effect.runPromise(
       collector.collect({ repo, projectRoot: "/tmp", run }),
     );
-    expect(signals).toHaveLength(2);
+    expect(logPages).toBe(2);
+    expect(offsets).toEqual([0, 1]);
+    expect(signals).toHaveLength(3);
+    expect(signals.map((signal) => signal.key)).toContain("posthog:error:bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
     const logSig = signals.find((s) => s.key.startsWith("posthog:log:"));
+    expect(logSig?.key).toBe("posthog:log:9c122d306b9dc4b1f917ba1475f1c73da402d24a50d64fb9df341fe476d07af1");
     expect(logSig?.priority).toBe("high");
-    expect(logSig?.evidence).toContain("past 7 days: 2");
+    expect(logSig?.evidence).toContain("past 7 days: 1001");
     const errSig = signals.find((s) => s.key === "posthog:error:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
     expect(errSig?.evidence).toContain("occurrences in the past 7 days: 5");
   });

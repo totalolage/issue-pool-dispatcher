@@ -1,3 +1,11 @@
+import * as BunServices from "@effect/platform-bun/BunServices";
+import { Database } from "bun:sqlite";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as ConfigProvider from "effect/ConfigProvider";
+import { runPool } from "../src/runner";
+import { AdmissionControl, CommandRunner, IssueTracker, WorkerRunner } from "../src/services";
 import { describe, expect, test } from "bun:test";
 import * as Effect from "effect/Effect";
 import { alwaysAdmit } from "../src/admission";
@@ -512,4 +520,128 @@ describe("runPass", () => {
     expect(result.started).toEqual([102]);
     store.close();
   });
+});
+
+test("apply caps starts and approval retries with host admission disabled", async () => {
+  const store = new PoolStore(":memory:", 1);
+  const tracker = makeFakeTracker([
+    makeIssue({ number: 1, approval: true }),
+    makeIssue({ number: 2 }),
+    makeIssue({ number: 3 }),
+  ]);
+  tracker.approvalEvents.set(1, 101);
+  store.saveApprovalRequest(101, 1);
+  store.recordThread(-101, "approval", 1);
+  const runner = makeFakeRunner();
+  runner.finishedThreads.add("approval");
+  const options = {
+    apply: true, config: baseConfig, store, tracker, runner, admission: alwaysAdmit,
+    fetchMain: () => Effect.void,
+  };
+  const retryPass = await Effect.runPromise(runPass({ ...options, maxWorkers: 1 }));
+  expect(runner.retried).toHaveLength(1);
+  expect(retryPass.started).toEqual([]);
+  runner.finishedThreads.clear();
+  const startPass = await Effect.runPromise(runPass({ ...options, maxWorkers: 1 }));
+  expect(startPass.started).toEqual([2]);
+  store.close();
+});
+
+test.each(["worker", "assigned", "fresh claim", "reservation"])(
+  "checks duplicate siblings for %s before starting",
+  async (ownership) => {
+    const store = new PoolStore(":memory:", 1);
+    const body = sourceMarker("vercel:comment:shared");
+    const tracker = makeFakeTracker([
+      makeIssue({ number: 1, body }),
+      makeIssue({ number: 2, body }),
+      makeIssue({ number: 3, body, assignees: ownership === "assigned" ? ["someone"] : [] }),
+    ]);
+    const runner = makeFakeRunner();
+    if (ownership === "worker") runner.existingThreads.set("3:work", "existing");
+    if (ownership === "reservation") store.reserveAssignment(3);
+    const result = await Effect.runPromise(runPass({
+      apply: true, config: baseConfig, store, tracker, runner, admission: alwaysAdmit,
+      fetchMain: () => Effect.void,
+      ...(ownership === "fresh claim"
+        ? { tracker: { ...tracker, isAvailable: (number: number) => Effect.succeed(number !== 3) } }
+        : {}),
+    }));
+    expect(result.started).toEqual([]);
+    expect(result.adopted).toEqual(ownership === "worker" ? [3] : []);
+    store.close();
+  },
+);
+
+test("Vercel intake enrolls an exact comment marker and ignores URL prefixes", async () => {
+  const store = new PoolStore(":memory:", 1);
+  const url = "https://vercel.com/team/app/c/comment";
+  const tracker = makeFakeTracker([
+    makeIssue({ number: 1, body: url + "-other", enrolledByLabel: false }),
+    makeIssue({ number: 2, body: "<!-- vercel-comment:comment -->", enrolledByLabel: false }),
+  ]);
+  const result = await Effect.runPromise(runPass({
+    apply: true, config: baseConfig, store, runner: makeFakeRunner(), admission: alwaysAdmit,
+    tracker: { ...tracker, isAvailable: (_, __, enrolled) => Effect.succeed(enrolled === true) },
+    fetchMain: () => Effect.void,
+    signals: [{
+      source: "vercel", key: "vercel:comment:comment", title: "Feedback", evidence: "Feedback",
+      priority: "normal", observedAt: "2026-12-05T00:00:00Z", legacyMarkers: [url],
+    }],
+  }));
+  expect(result.filed).toEqual([]);
+  expect(result.started).toEqual([2]);
+  store.close();
+});
+
+test("runPool uses provided services and creates private state without changing the umask", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pool-run-")));
+  const originalUmask = process.umask();
+  try {
+    mkdirSync(join(root, "userdata"));
+    const db = new Database(join(root, "userdata", "statev2.sqlite"));
+    db.exec("CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, deleted_at TEXT, archived_at TEXT)");
+    db.query("INSERT INTO projection_projects VALUES ('project', ?, NULL, NULL)").run(root);
+    db.close();
+
+    const tracker = makeFakeTracker([makeIssue({ number: 1 }), makeIssue({ number: 2 })]);
+    const runner = makeFakeRunner();
+    const considered: number[] = [];
+    const stateDir = join(root, "state");
+    const statePath = join(stateDir, "pool.sqlite");
+    const result = await Effect.runPromise(runPool({
+      apply: true, config: baseConfig, projectPath: root, statePath,
+    }).pipe(
+      Effect.provideService(CommandRunner, {
+        run: ({ executable, args }) => Effect.sync(() => {
+          if (executable === "gh" && args.includes("repos/Acme/App")) {
+            return JSON.stringify({ id: 1, full_name: "Acme/App", owner: { id: 2, type: "Organization" } });
+          }
+          if (executable === "git" && args.includes("get-url")) return "git@github.com:Acme/App.git";
+          if (executable === "git" && args.includes("fetch")) return "";
+          throw new Error(`Unexpected command ${executable} ${args.join(" ")}`);
+        }),
+      }),
+      Effect.provideService(IssueTracker, tracker),
+      Effect.provideService(WorkerRunner, runner),
+      Effect.provideService(AdmissionControl, {
+        admit: (number) => Effect.sync(() => {
+          considered.push(number);
+          return number === 2;
+        }),
+      }),
+      Effect.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ T3CODE_HOME: root }))),
+      Effect.provide(BunServices.layer),
+      Effect.scoped,
+    ));
+    expect(considered).toEqual([1, 2]);
+    expect(result.started).toEqual([2]);
+    expect(statSync(stateDir).mode & 0o777).toBe(0o700);
+    expect(statSync(statePath).mode & 0o777).toBe(0o600);
+    expect(statSync(statePath + ".lock").mode & 0o777).toBe(0o600);
+    expect(process.umask()).toBe(originalUmask);
+  } finally {
+    if (process.umask() !== originalUmask) process.umask(originalUmask);
+    rmSync(root, { recursive: true, force: true });
+  }
 });

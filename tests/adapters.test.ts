@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Effect from "effect/Effect";
-import { resolveRepository, verifyProjectOrigin } from "../src/github";
+import { createGitHubTracker, resolveRepository, verifyProjectOrigin } from "../src/github";
 import { acquireStateLock } from "../src/lock";
 import {
   approvalTokens,
@@ -88,11 +88,13 @@ describe("systemd unit rendering", () => {
         onCalendar: "*-*-* *:00/10:00",
       },
     });
-    const units = renderSystemdUnits(config, { projectRoot: "/srv/acme" });
+    const units = renderSystemdUnits(config, { projectRoot: "/srv/acme team", configPath: 'config "with" spaces\\%h.ts' });
     expect(units.serviceFileName).toBe("acme-issue-pool.service");
     expect(units.timerFileName).toBe("acme-issue-pool.timer");
-    expect(units.serviceContent).toContain("/usr/bin/flock -n %S/acme-issue-pool/pass.lock");
-    expect(units.serviceContent).toContain("--state %S/acme-issue-pool/pool.sqlite");
+    expect(units.serviceContent).toContain('/usr/bin/flock -n "%S/acme-issue-pool/pass.lock"');
+    expect(units.serviceContent).toContain('--state "%S/acme-issue-pool/pool.sqlite"');
+    expect(units.serviceContent).toContain('--project "/srv/acme team"');
+    expect(units.serviceContent).toContain(String.raw`--config "config \"with\" spaces\\%%h.ts"`);
     expect(units.timerContent).toContain("OnCalendar=*-*-* *:00/10:00");
   });
 });
@@ -309,4 +311,62 @@ describe("T3 SQLite registry verification", () => {
     const active = await Effect.runPromise(activePoolWorkers(project));
     expect(active).toEqual([{ id: "root-1" }]);
   });
+});
+
+test("verified source enrollment retains fresh GitHub availability checks", async () => {
+  const repo: RepositoryInfo = { id: 99, full_name: "Acme/App", owner: { id: 1 } };
+  const config = definePool({
+    repo: "Acme/App",
+    labels: ["planned"],
+    trustedAuthors: [1],
+    worker: { title: () => "Work", brief: () => "Go" },
+  });
+  const issue = {
+    number: 42, state: "open", created_at: "", closed_at: null,
+    body: "<!-- vercel-comment:abc -->", labels: [] as { name: string }[],
+    assignees: [] as { login: string }[], user: { id: 1 },
+  };
+  let nodes: { state: string }[] = [];
+  const tracker = await Effect.runPromise(createGitHubTracker({
+    repository: repo, config,
+    run: ({ args }) => Effect.succeed(JSON.stringify(args.includes("graphql")
+      ? { data: { repository: { issue: { state: "OPEN", closedByPullRequestsReferences: { nodes } } } } }
+      : args.some((arg) => arg.includes("/pulls?")) ? [] : issue)),
+  }));
+  const available = (enrolled?: boolean) => Effect.runPromise(tracker.isAvailable(42, false, enrolled));
+  expect(await available()).toBe(false);
+  expect(await available(true)).toBe(true);
+  nodes = [{ state: "OPEN" }];
+  expect(await available(true)).toBe(false);
+  nodes = [];
+  issue.assignees = [{ login: "someone" }];
+  expect(await available(true)).toBe(false);
+  issue.assignees = [];
+  issue.labels = [{ name: "pool:claimed" }];
+  expect(await available(true)).toBe(false);
+  issue.labels = [];
+  issue.user.id = 2;
+  expect(await available(true)).toBe(false);
+  issue.user.id = 1;
+  issue.state = "closed";
+  expect(await available(true)).toBe(false);
+});
+
+test("default orphan notice reports the configured grace period", async () => {
+  const repo: RepositoryInfo = { id: 99, full_name: "Acme/App", owner: { id: 1 } };
+  const config = definePool({
+    repo: "Acme/App", labels: ["planned"],
+    worker: { title: () => "Work", brief: () => "Go", orphanGraceMs: 12500 },
+  });
+  let message: string | undefined;
+  const runner = await Effect.runPromise(createT3Runner({
+    repo, config, project: { id: "p", root: "/repo", registry: "", worktrees: "" },
+    hasWorkerBinding: () => false,
+    run: ({ input }) => Effect.sync(() => {
+      message = input;
+      return '{"threadId":"notice"}';
+    }),
+  }));
+  await Effect.runPromise(runner.notifyOrphan(42, -101));
+  expect(message).toBe("The dispatcher could not confirm the launch for https://github.com/Acme/App/issues/42 (reservation -101) after 12.5 seconds.");
 });
