@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import { closeSync, fchmodSync, openSync } from "node:fs";
+import { closeSync, fchmodSync, openSync, readdirSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { alwaysAdmit, createAdmissionControl } from "./admission";
 import { runCommand } from "./command";
@@ -86,8 +86,13 @@ export const runPool = Effect.fn("IssuePool.runPool")(function* ({
         stateName, `${stateName}-wal`, `${stateName}-shm`, `${stateName}-journal`,
         `${stateName}.lock`, "pass.lock",
       ]);
-      const entries = yield* fs.readDirectory(realDirectory);
-      if (entries.every((entry) => artifacts.has(entry))) yield* fs.chmod(realDirectory, 0o700);
+      const entries = yield* Effect.try({
+        try: () => readdirSync(realDirectory, { withFileTypes: true }),
+        catch: () => PoolError.make({ message: "Unable to inspect issue pool state directory" }),
+      });
+      if (entries.every((entry) => entry.isFile() && artifacts.has(entry.name))) {
+        yield* fs.chmod(realDirectory, 0o700);
+      }
     }
     yield* acquireStateLock(`${statePath}.lock`);
     yield* Effect.try({

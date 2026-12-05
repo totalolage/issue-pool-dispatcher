@@ -254,6 +254,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
     pending.filter(({ number }) => number < 0).map(({ number }) => store.approvalIssue(-number)),
   );
   const canonicalOpen: TrackedIssue[] = [];
+  const relatedIssues = new Map<number, TrackedIssue[]>();
   const openSiblings = new Map<number, TrackedIssue[]>();
   const groups = groupIssues(
     allIssues.toSorted((a, b) => a.number - b.number),
@@ -261,7 +262,10 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
   );
   for (const related of groups) {
     const open = related.filter((issue) => issue.state === "open");
-    for (const issue of open) openSiblings.set(issue.number, open);
+    for (const issue of open) {
+      openSiblings.set(issue.number, open);
+      relatedIssues.set(issue.number, related);
+    }
     const candidate = open.find(
       (issue) => !covered.has(issue.number) &&
         (store.assignment(issue.number) !== null || reservedApprovals.has(issue.number)),
@@ -321,6 +325,17 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
 
   const hasOtherOwner = Effect.fn("IssuePool.hasOtherOwner")(function* (number: number, event: number | null) {
     let owned = false;
+    for (const issue of relatedIssues.get(number) ?? []) {
+      for (const assignment of store.approvalAssignmentsForIssue(issue.number)) {
+        if (issue.number === number && event !== null && assignment.number === -event) continue;
+        if (
+          assignment.phase !== "assigned" ||
+          (assignment.threadId && !(yield* runner.approvalFinished(assignment.threadId)))
+        ) {
+          owned = true;
+        }
+      }
+    }
     for (const sibling of openSiblings.get(number) ?? []) {
       const approval =
         approvalEnabled && sibling.approval ? yield* tracker.approvalRequest(sibling.number) : null;

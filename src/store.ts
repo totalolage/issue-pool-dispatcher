@@ -123,6 +123,18 @@ export class PoolStore {
       .get(this.repoId, issue);
   }
 
+  approvalAssignmentsForIssue(issue: number): Assignment[] {
+    if (!this.hasTable("assignment") || !this.hasTable("approval_request")) return [];
+    return this.db
+      .query<Assignment, [number, number]>(`
+        SELECT assignment.issue AS number, assignment.phase, assignment.thread_id AS threadId
+        FROM approval_request AS request
+        JOIN assignment ON assignment.repo_id = request.repo_id AND assignment.issue = -request.event
+        WHERE request.repo_id = ? AND request.issue = ?
+      `)
+      .all(this.repoId, issue);
+  }
+
   pendingAssignments(): Assignment[] {
     if (!this.hasTable("assignment")) return [];
     return this.db

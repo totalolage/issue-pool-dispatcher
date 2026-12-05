@@ -624,6 +624,26 @@ test.each(["saved", "discovered"])(
   },
 );
 
+test("defers a reapplied approval while the previous approval worker is running", async () => {
+  const store = new PoolStore(":memory:", 1);
+  try {
+    const tracker = makeFakeTracker([makeIssue({ number: 1, approval: true })]);
+    tracker.approvalEvents.set(1, 102);
+    store.recordThread(-101, "previous-approval", 1);
+
+    const result = await Effect.runPromise(runPass({
+      apply: true, config: baseConfig, store, tracker, runner: makeFakeRunner(), admission: alwaysAdmit,
+      fetchMain: () => Effect.void,
+    }));
+
+    expect(result.failures).toEqual([]);
+    expect(result.started).toEqual([]);
+    expect(store.assignment(-102)).toBeNull();
+  } finally {
+    store.close();
+  }
+});
+
 test("blocks duplicate dispatch when an approval label was removed without handoff", async () => {
   const store = new PoolStore(":memory:", 1);
   const body = sourceMarker("vercel:comment:shared");
@@ -726,6 +746,7 @@ test.each([
   ["pool-only directory", 0o700],
   ["unrelated file", 0o755],
   ["unrelated subdirectory", 0o755],
+  ["subdirectory named pass.lock", 0o755],
   ["project root", 0o755],
 ] as const)(
   "runPool enforces state permissions with %s without changing the umask",
@@ -750,6 +771,7 @@ test.each([
       if (location === "pool-only directory") writeFileSync(join(stateDir, "pass.lock"), "");
       if (location === "unrelated file") writeFileSync(join(stateDir, "pool.sqlite.backup"), "");
       if (location === "unrelated subdirectory") mkdirSync(join(stateDir, "other"));
+      if (location === "subdirectory named pass.lock") mkdirSync(join(stateDir, "pass.lock"));
       const statePath = join(stateDir, "pool.sqlite");
       const result = await Effect.runPromise(runPool({
         apply: true, config: baseConfig, projectPath: root, statePath,
