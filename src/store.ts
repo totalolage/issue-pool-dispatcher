@@ -346,6 +346,17 @@ export class PoolStore {
       .run(this.repoId, event, issue);
   }
 
+  retireSupersededClaimingApproval(event: number, issue: number): void {
+    this.db
+      .query(`
+        DELETE FROM assignment
+        WHERE repo_id = ? AND phase = 'claiming' AND issue IN (
+          SELECT -event FROM approval_request WHERE repo_id = ? AND issue = ? AND event != ?
+        )
+      `)
+      .run(this.repoId, this.repoId, issue, event);
+  }
+
   approvalIssue(event: number): number | undefined {
     if (!this.hasTable("approval_request")) return undefined;
     return this.db

@@ -1,6 +1,6 @@
 import * as BunServices from "@effect/platform-bun/BunServices";
 import { Database } from "bun:sqlite";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -624,6 +624,32 @@ test.each(["saved", "discovered"])(
   },
 );
 
+test("starts a reapplied approval after an interrupted claiming reservation", async () => {
+  const store = new PoolStore(":memory:", 1);
+  try {
+    const tracker = makeFakeTracker([makeIssue({ number: 1, approval: true })]);
+    const runner = makeFakeRunner();
+    store.saveApprovalRequest(101, 1);
+    expect(store.reserveAssignment(-101)).toBe(true);
+    tracker.approvalEvents.set(1, 102);
+
+    const pass = () => Effect.runPromise(runPass({
+      apply: true, config: baseConfig, store, tracker, runner, admission: alwaysAdmit,
+      fetchMain: () => Effect.void,
+    }));
+
+    const result = await pass();
+    expect(result.failures).toEqual([]);
+    expect(result.started).toEqual([1]);
+    expect(store.assignment(-101)).toBeNull();
+    expect(store.assignment(-102)?.phase).toBe("assigned");
+    expect((await pass()).started).toEqual([]);
+    expect(runner.started).toHaveLength(1);
+  } finally {
+    store.close();
+  }
+});
+
 test("defers a reapplied approval while the previous approval worker is running", async () => {
   const store = new PoolStore(":memory:", 1);
   try {
@@ -747,6 +773,7 @@ test.each([
   ["unrelated file", 0o755],
   ["unrelated subdirectory", 0o755],
   ["subdirectory named pass.lock", 0o755],
+  ["symlink named pass.lock", 0o755],
   ["project root", 0o755],
 ] as const)(
   "runPool enforces state permissions with %s without changing the umask",
@@ -772,6 +799,7 @@ test.each([
       if (location === "unrelated file") writeFileSync(join(stateDir, "pool.sqlite.backup"), "");
       if (location === "unrelated subdirectory") mkdirSync(join(stateDir, "other"));
       if (location === "subdirectory named pass.lock") mkdirSync(join(stateDir, "pass.lock"));
+      if (location === "symlink named pass.lock") symlinkSync(join(root, "userdata"), join(stateDir, "pass.lock"));
       const statePath = join(stateDir, "pool.sqlite");
       const result = await Effect.runPromise(runPool({
         apply: true, config: baseConfig, projectPath: root, statePath,

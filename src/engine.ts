@@ -251,7 +251,9 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
   // 4. Filter to open, eligible issues and resolve duplicate groups
   const pending = store.pendingAssignments();
   const reservedApprovals = new Set(
-    pending.filter(({ number }) => number < 0).map(({ number }) => store.approvalIssue(-number)),
+    pending
+      .filter(({ number, phase }) => number < 0 && phase === "starting")
+      .map(({ number }) => store.approvalIssue(-number)),
   );
   const canonicalOpen: TrackedIssue[] = [];
   const relatedIssues = new Map<number, TrackedIssue[]>();
@@ -260,6 +262,21 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
     allIssues.toSorted((a, b) => a.number - b.number),
     sourceGroups.values(),
   );
+  if (approvalEnabled) {
+    for (const issue of allIssues) {
+      if (issue.state !== "open" || !issue.approval || !store.tracksApproval(issue.number)) continue;
+      const assignments = store.approvalAssignmentsForIssue(issue.number);
+      if (!assignments.some(({ phase }) => phase === "claiming")) continue;
+      yield* attempt(issue.number, Effect.gen(function* () {
+        const event = yield* tracker.approvalRequest(issue.number);
+        if (event === null) return;
+        if (apply) store.retireSupersededClaimingApproval(event, issue.number);
+        if (assignments.some(({ number, phase }) => number === -event && phase === "claiming")) {
+          reservedApprovals.add(issue.number);
+        }
+      }));
+    }
+  }
   for (const related of groups) {
     const open = related.filter((issue) => issue.state === "open");
     for (const issue of open) {
@@ -329,8 +346,8 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
       for (const assignment of store.approvalAssignmentsForIssue(issue.number)) {
         if (issue.number === number && event !== null && assignment.number === -event) continue;
         if (
-          assignment.phase !== "assigned" ||
-          (assignment.threadId && !(yield* runner.approvalFinished(assignment.threadId)))
+          assignment.phase === "starting" ||
+          (assignment.phase === "assigned" && assignment.threadId && !(yield* runner.approvalFinished(assignment.threadId)))
         ) {
           owned = true;
         }
@@ -525,6 +542,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
 
     if (apply && approval !== null) {
       store.saveApprovalRequest(approval, number);
+      store.retireSupersededClaimingApproval(approval, number);
       if (store.isParking(approval)) return;
     }
 
