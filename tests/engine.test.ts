@@ -1,6 +1,6 @@
 import * as BunServices from "@effect/platform-bun/BunServices";
 import { Database } from "bun:sqlite";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -9,6 +9,7 @@ import { AdmissionControl, CommandRunner, IssueTracker, WorkerRunner } from "../
 import { describe, expect, test } from "bun:test";
 import * as Effect from "effect/Effect";
 import { alwaysAdmit } from "../src/admission";
+import { feedbackCommentIds } from "../src/dedup";
 import { runPass } from "../src/engine";
 import { PoolError } from "../src/errors";
 import { sourceMarker } from "../src/protocol";
@@ -266,6 +267,7 @@ describe("runPass", () => {
     expect(tracker.claimed).toEqual([2]);
     expect(store.assignment(1)?.threadId).toBe("existing-thread-1");
     expect(store.assignment(2)?.phase).toBe("assigned");
+  store.close();
     store.close();
   });
 
@@ -547,7 +549,7 @@ test("apply caps starts and approval retries with host admission disabled", asyn
   store.close();
 });
 
-test.each(["worker", "assigned", "fresh claim", "reservation"])(
+test.each(["worker", "worker before approval label", "approval worker", "assigned", "fresh claim", "conflicting reservations"])(
   "checks duplicate siblings for %s before starting",
   async (ownership) => {
     const store = new PoolStore(":memory:", 1);
@@ -555,11 +557,21 @@ test.each(["worker", "assigned", "fresh claim", "reservation"])(
     const tracker = makeFakeTracker([
       makeIssue({ number: 1, body }),
       makeIssue({ number: 2, body }),
-      makeIssue({ number: 3, body, assignees: ownership === "assigned" ? ["someone"] : [] }),
+      makeIssue({
+        number: 3,
+        body,
+        approval: ownership === "worker before approval label" || ownership === "approval worker",
+        assignees: ownership === "assigned" ? ["someone"] : [],
+      }),
     ]);
     const runner = makeFakeRunner();
-    if (ownership === "worker") runner.existingThreads.set("3:work", "existing");
-    if (ownership === "reservation") store.reserveAssignment(3);
+    tracker.approvalEvents.set(3, 103);
+    if (ownership.startsWith("worker")) runner.existingThreads.set("3:work", "existing");
+    if (ownership === "approval worker") runner.existingThreads.set("3:103", "existing");
+    if (ownership === "conflicting reservations") {
+      store.reserveAssignment(1);
+      store.reserveAssignment(3);
+    }
     const result = await Effect.runPromise(runPass({
       apply: true, config: baseConfig, store, tracker, runner, admission: alwaysAdmit,
       fetchMain: () => Effect.void,
@@ -568,10 +580,60 @@ test.each(["worker", "assigned", "fresh claim", "reservation"])(
         : {}),
     }));
     expect(result.started).toEqual([]);
-    expect(result.adopted).toEqual(ownership === "worker" ? [3] : []);
+    expect(result.adopted).toEqual(ownership.includes("worker") ? [3] : []);
     store.close();
   },
 );
+
+test("resumes a duplicate issue with an interrupted local claim", async () => {
+  const store = new PoolStore(":memory:", 1);
+  const body = sourceMarker("vercel:comment:shared");
+  const tracker = makeFakeTracker([makeIssue({ number: 1, body }), makeIssue({ number: 2, body })]);
+  store.reserveAssignment(2);
+
+  const result = await Effect.runPromise(runPass({
+    apply: true, config: baseConfig, store, tracker, runner: makeFakeRunner(), admission: alwaysAdmit,
+    fetchMain: () => Effect.void,
+  }));
+
+  expect(tracker.claimed).toEqual([2]);
+  expect(result.started).toEqual([2]);
+  expect(store.assignment(2)?.phase).toBe("assigned");
+  store.close();
+});
+
+test("defers approval retries while another duplicate issue is assigned", async () => {
+  const store = new PoolStore(":memory:", 1);
+  const body = sourceMarker("vercel:comment:shared");
+  const tracker = makeFakeTracker([
+    makeIssue({ number: 1, body, assignees: ["someone"] }),
+    makeIssue({ number: 2, body, approval: true }),
+  ]);
+  tracker.approvalEvents.set(2, 102);
+  store.saveApprovalRequest(102, 2);
+  store.recordThread(-102, "approval", 2);
+  const runner = makeFakeRunner();
+  runner.finishedThreads.add("approval");
+  const options = {
+    apply: true, config: baseConfig, store, tracker, runner, admission: alwaysAdmit,
+    fetchMain: () => Effect.void,
+  };
+
+  await Effect.runPromise(runPass(options));
+  expect(runner.retried).toEqual([]);
+  tracker.issues.set(1, makeIssue({ number: 1, body }));
+  await Effect.runPromise(runPass(options));
+  expect(runner.retried).toEqual([{ issue: 2, event: 102, thread: "approval" }]);
+  store.close();
+});
+
+test("Vercel comment IDs cannot match a prefix of an overlong token", () => {
+  const maxId = "a".repeat(128);
+  for (const prefix of ["Vercel Toolbar thread ID: ", "https://vercel.com/team/app/c/"]) {
+    expect(feedbackCommentIds(prefix + maxId)).toEqual(new Set([maxId]));
+    expect(feedbackCommentIds(prefix + maxId + "-")).toEqual(new Set());
+  }
+});
 
 test("Vercel intake enrolls an exact comment marker and ignores URL prefixes", async () => {
   const store = new PoolStore(":memory:", 1);
@@ -594,54 +656,59 @@ test("Vercel intake enrolls an exact comment marker and ignores URL prefixes", a
   store.close();
 });
 
-test("runPool uses provided services and creates private state without changing the umask", async () => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "pool-run-")));
-  const originalUmask = process.umask();
-  try {
-    mkdirSync(join(root, "userdata"));
-    const db = new Database(join(root, "userdata", "statev2.sqlite"));
-    db.exec("CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, deleted_at TEXT, archived_at TEXT)");
-    db.query("INSERT INTO projection_projects VALUES ('project', ?, NULL, NULL)").run(root);
-    db.close();
+test.each(["dedicated directory", "project root"])(
+  "runPool secures state in the %s without changing the umask",
+  async (location) => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "pool-run-")));
+    const originalUmask = process.umask();
+    try {
+      mkdirSync(join(root, "userdata"));
+      const db = new Database(join(root, "userdata", "statev2.sqlite"));
+      db.exec("CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, deleted_at TEXT, archived_at TEXT)");
+      db.query("INSERT INTO projection_projects VALUES ('project', ?, NULL, NULL)").run(root);
+      db.close();
 
-    const tracker = makeFakeTracker([makeIssue({ number: 1 }), makeIssue({ number: 2 })]);
-    const runner = makeFakeRunner();
-    const considered: number[] = [];
-    const stateDir = join(root, "state");
-    const statePath = join(stateDir, "pool.sqlite");
-    const result = await Effect.runPromise(runPool({
-      apply: true, config: baseConfig, projectPath: root, statePath,
-    }).pipe(
-      Effect.provideService(CommandRunner, {
-        run: ({ executable, args }) => Effect.sync(() => {
-          if (executable === "gh" && args.includes("repos/Acme/App")) {
-            return JSON.stringify({ id: 1, full_name: "Acme/App", owner: { id: 2, type: "Organization" } });
-          }
-          if (executable === "git" && args.includes("get-url")) return "git@github.com:Acme/App.git";
-          if (executable === "git" && args.includes("fetch")) return "";
-          throw new Error(`Unexpected command ${executable} ${args.join(" ")}`);
+      const tracker = makeFakeTracker([makeIssue({ number: 1 }), makeIssue({ number: 2 })]);
+      const runner = makeFakeRunner();
+      const considered: number[] = [];
+      const stateDir = location === "project root" ? root : join(root, "state");
+      mkdirSync(stateDir, { recursive: true });
+      chmodSync(stateDir, 0o755);
+      const statePath = join(stateDir, "pool.sqlite");
+      const result = await Effect.runPromise(runPool({
+        apply: true, config: baseConfig, projectPath: root, statePath,
+      }).pipe(
+        Effect.provideService(CommandRunner, {
+          run: ({ executable, args }) => Effect.sync(() => {
+            if (executable === "gh" && args.includes("repos/Acme/App")) {
+              return JSON.stringify({ id: 1, full_name: "Acme/App", owner: { id: 2, type: "Organization" } });
+            }
+            if (executable === "git" && args.includes("get-url")) return "git@github.com:Acme/App.git";
+            if (executable === "git" && args.includes("fetch")) return "";
+            throw new Error(`Unexpected command ${executable} ${args.join(" ")}`);
+          }),
         }),
-      }),
-      Effect.provideService(IssueTracker, tracker),
-      Effect.provideService(WorkerRunner, runner),
-      Effect.provideService(AdmissionControl, {
-        admit: (number) => Effect.sync(() => {
-          considered.push(number);
-          return number === 2;
+        Effect.provideService(IssueTracker, tracker),
+        Effect.provideService(WorkerRunner, runner),
+        Effect.provideService(AdmissionControl, {
+          admit: (number) => Effect.sync(() => {
+            considered.push(number);
+            return number === 2;
+          }),
         }),
-      }),
-      Effect.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ T3CODE_HOME: root }))),
-      Effect.provide(BunServices.layer),
-      Effect.scoped,
-    ));
-    expect(considered).toEqual([1, 2]);
-    expect(result.started).toEqual([2]);
-    expect(statSync(stateDir).mode & 0o777).toBe(0o700);
-    expect(statSync(statePath).mode & 0o777).toBe(0o600);
-    expect(statSync(statePath + ".lock").mode & 0o777).toBe(0o600);
-    expect(process.umask()).toBe(originalUmask);
-  } finally {
-    if (process.umask() !== originalUmask) process.umask(originalUmask);
-    rmSync(root, { recursive: true, force: true });
-  }
-});
+        Effect.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ T3CODE_HOME: root }))),
+        Effect.provide(BunServices.layer),
+        Effect.scoped,
+      ));
+      expect(considered).toEqual([1, 2]);
+      expect(result.started).toEqual([2]);
+      expect(statSync(stateDir).mode & 0o777).toBe(location === "project root" ? 0o755 : 0o700);
+      expect(statSync(statePath).mode & 0o777).toBe(0o600);
+      expect(statSync(statePath + ".lock").mode & 0o777).toBe(0o600);
+      expect(process.umask()).toBe(originalUmask);
+    } finally {
+      if (process.umask() !== originalUmask) process.umask(originalUmask);
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);

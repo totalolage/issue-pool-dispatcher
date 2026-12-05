@@ -19,7 +19,9 @@ describe("collectors", () => {
       serviceNames: ["web"],
     });
 
-    let countCalls = 0;
+    type DateRange = { date_from: string; date_to: string };
+    const countRanges: DateRange[] = [];
+    const logRanges: DateRange[] = [];
     let logPages = 0;
     const offsets: number[] = [];
     const run: Command = ({ executable, args }) =>
@@ -27,9 +29,11 @@ describe("collectors", () => {
         expect(executable).toBe("posthog-cli");
         const tool = args[5];
         if (tool === "logs-count") {
-          return JSON.stringify({ count: ++countCalls === 1 ? 1001 : countCalls === 2 ? 1000 : 1 });
+          countRanges.push(JSON.parse(args[6]!).query.dateRange);
+          return JSON.stringify({ count: [1001, 1000, 1][countRanges.length - 1] });
         }
         if (tool === "query-logs") {
+          logRanges.push(JSON.parse(args[6]!).query.dateRange);
           const second = ++logPages === 2;
           return JSON.stringify({
             results: Array.from({ length: second ? 1 : 1000 }, (_, index) => ({
@@ -62,6 +66,16 @@ describe("collectors", () => {
       collector.collect({ repo, projectRoot: "/tmp", run }),
     );
     expect(logPages).toBe(2);
+    expect(countRanges).toHaveLength(3);
+    const [original, ...children] = countRanges;
+    const start = Date.parse(original!.date_from);
+    const end = Date.parse(original!.date_to);
+    const midpoint = new Date(start + Math.floor((end - start) / 2)).toISOString();
+    expect(children).toEqual([
+      { date_from: original!.date_from, date_to: midpoint },
+      { date_from: midpoint, date_to: original!.date_to },
+    ]);
+    expect(logRanges).toEqual(children);
     expect(offsets).toEqual([0, 1]);
     expect(signals).toHaveLength(3);
     expect(signals.map((signal) => signal.key)).toContain("posthog:error:bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");

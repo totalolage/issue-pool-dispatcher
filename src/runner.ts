@@ -3,6 +3,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import { closeSync, fchmodSync, openSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { alwaysAdmit, createAdmissionControl } from "./admission";
 import { runCommand } from "./command";
 import { runPass } from "./engine";
@@ -72,7 +73,14 @@ export const runPool = Effect.fn("IssuePool.runPool")(function* ({
   yield* verifyProjectOrigin({ run, project: project.root, repository });
 
   if (apply && statePath !== undefined) {
-    yield* fs.makeDirectory(path.dirname(statePath), { recursive: true, mode: 0o700 });
+    const stateDirectory = path.dirname(statePath);
+    yield* fs.makeDirectory(stateDirectory, { recursive: true, mode: 0o700 });
+    const realDirectory = yield* fs.realPath(stateDirectory);
+    const sharedDirectories = [path.parse(realDirectory).root, "/tmp", "/var/tmp", tmpdir(), homedir(), project.root];
+    const sharedPaths = yield* Effect.forEach(sharedDirectories, (directory) =>
+      fs.realPath(directory).pipe(Effect.orElseSucceed(() => directory)),
+    );
+    if (!sharedPaths.includes(realDirectory)) yield* fs.chmod(realDirectory, 0o700);
     yield* acquireStateLock(`${statePath}.lock`);
     yield* Effect.try({
       try: () => {

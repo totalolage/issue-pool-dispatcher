@@ -258,6 +258,8 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
   for (const related of groups) {
     const open = related.filter((issue) => issue.state === "open");
     const candidate = open.find(
+      (issue) => !covered.has(issue.number) && store.assignment(issue.number) !== null,
+    ) ?? open.find(
       (issue) =>
         !covered.has(issue.number) &&
         (issue.enrolledByLabel ||
@@ -270,10 +272,11 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
       result.duplicateGroups.push(related.map((m) => m.number));
     }
     canonicalOpen.push(candidate);
-    openSiblings.set(candidate.number, open.filter((issue) => issue.number !== candidate.number));
+    for (const issue of open) openSiblings.set(issue.number, open);
   }
 
   const issues = new Map(canonicalOpen.map((issue) => [issue.number, issue] as const));
+  const canonicalNumbers = new Set(issues.keys());
   if (approvalEnabled) {
     for (const issue of allIssues) {
       if (issue.state === "open" && !covered.has(issue.number) && store.tracksApproval(issue.number)) {
@@ -311,6 +314,37 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
     ),
     ...Arr.sort(issues.keys(), Order.Number),
   ]);
+
+  const hasSiblingOwner = Effect.fn("IssuePool.hasSiblingOwner")(function* (number: number) {
+    let owned = false;
+    for (const sibling of openSiblings.get(number) ?? []) {
+      if (sibling.number === number) continue;
+      const approval =
+        approvalEnabled && sibling.approval ? yield* tracker.approvalRequest(sibling.number) : null;
+      for (const event of approval === null ? [null] : [null, approval]) {
+        const slot = event === null ? sibling.number : -event;
+        const assignment = store.assignment(slot);
+        if (assignment !== null) owned = true;
+        if (assignment?.threadId) continue;
+        const thread = yield* runner.find(sibling.number, event, assignment?.phase === "starting");
+        if (!thread) continue;
+        owned = true;
+        if (apply) {
+          store.recordThread(slot, thread, sibling.number);
+          result.adopted.push(sibling.number);
+        }
+      }
+      if (
+        !owned &&
+        (sibling.claimed ||
+          sibling.assignees.length > 0 ||
+          !(yield* tracker.isAvailable(sibling.number, approval !== null, true)))
+      ) {
+        owned = true;
+      }
+    }
+    return owned;
+  });
 
   // 5. Approval workflow helpers
   const parkApproval = Effect.fn("IssuePool.parkApproval")(function* (
@@ -367,6 +401,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
       yield* parkApproval(number, event);
       return;
     }
+    if (yield* hasSiblingOwner(number)) return;
     if (!((yield* admitLaunch(number)) && store.reserveApprovalRetry(event, maxRetries))) return;
     attempts += 1;
     yield* runner.retryApproval(threadId, number, event);
@@ -514,43 +549,9 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
       return;
     }
 
-    const siblings = openSiblings.get(number);
-    if (siblings === undefined) return;
+    if (!canonicalNumbers.has(number)) return;
 
-    let siblingOwned = false;
-    for (const sibling of siblings) {
-      const siblingApproval =
-        approvalEnabled && sibling.approval ? yield* tracker.approvalRequest(sibling.number) : null;
-      const siblingSlot = siblingApproval === null ? sibling.number : -siblingApproval;
-      const siblingAssignment = store.assignment(siblingSlot);
-      if (siblingAssignment?.threadId) {
-        siblingOwned = true;
-        continue;
-      }
-      const siblingThread = yield* runner.find(
-        sibling.number,
-        siblingApproval,
-        siblingAssignment?.phase === "starting",
-      );
-      if (siblingThread) {
-        if (apply) {
-          store.recordThread(siblingSlot, siblingThread, sibling.number);
-          result.adopted.push(sibling.number);
-        }
-        siblingOwned = true;
-        continue;
-      }
-      if (
-        sibling.claimed ||
-        sibling.assignees.length > 0 ||
-        siblingAssignment !== null ||
-        store.assignment(sibling.number) !== null ||
-        !(yield* tracker.isAvailable(sibling.number, siblingApproval !== null, true))
-      ) {
-        siblingOwned = true;
-      }
-    }
-    if (siblingOwned || attempts >= maxWorkers) return;
+    if ((yield* hasSiblingOwner(number)) || attempts >= maxWorkers) return;
 
     if (!(yield* tracker.isAvailable(number, approval !== null, enrolledBySource.has(number)))) {
       if (assignment !== null) {
