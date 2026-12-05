@@ -712,6 +712,42 @@ test("resumes a duplicate issue with an interrupted approval reservation", async
   store.close();
 });
 
+test.each([false, true])(
+  "keeps a superseded approval on its duplicate issue with first pass deferred = %s",
+  async (deferred) => {
+    const store = new PoolStore(":memory:", 1);
+    try {
+      const body = sourceMarker("vercel:comment:shared");
+      const tracker = makeFakeTracker([
+        makeIssue({ number: 1, body }),
+        makeIssue({ number: 2, body, approval: true }),
+      ]);
+      tracker.approvalEvents.set(2, 102);
+      store.saveApprovalRequest(101, 2);
+      expect(store.reserveAssignment(-101)).toBe(true);
+      const runner = makeFakeRunner();
+      let admit = !deferred;
+      const pass = () => Effect.runPromise(runPass({
+        apply: true, config: baseConfig, store, tracker, runner,
+        admission: { admit: () => Effect.succeed(admit) },
+        fetchMain: () => Effect.void,
+      }));
+
+      expect((await pass()).started).toEqual(deferred ? [] : [2]);
+      expect(store.assignment(-101)).toBeNull();
+      expect(store.approvalIssue(102)).toBe(2);
+      admit = true;
+      expect((await pass()).started).toEqual(deferred ? [2] : []);
+      expect((await pass()).started).toEqual([]);
+      expect(runner.started).toEqual([{ issue: 2, approval: 102, threadId: "thread-1" }]);
+      expect(tracker.claimed).toEqual([]);
+      expect(store.assignment(1)).toBeNull();
+    } finally {
+      store.close();
+    }
+  },
+);
+
 test("defers approval retries while another duplicate issue is assigned", async () => {
   const store = new PoolStore(":memory:", 1);
   const body = sourceMarker("vercel:comment:shared");

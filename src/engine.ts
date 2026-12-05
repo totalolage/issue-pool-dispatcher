@@ -270,10 +270,11 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
       yield* attempt(issue.number, Effect.gen(function* () {
         const event = yield* tracker.approvalRequest(issue.number);
         if (event === null) return;
-        if (apply) store.retireSupersededClaimingApproval(event, issue.number);
-        if (assignments.some(({ number, phase }) => number === -event && phase === "claiming")) {
-          reservedApprovals.add(issue.number);
+        if (apply) {
+          store.saveApprovalRequest(event, issue.number);
+          store.retireSupersededClaimingApproval(event, issue.number);
         }
+        reservedApprovals.add(issue.number);
       }));
     }
   }
@@ -286,6 +287,8 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
     const candidate = open.find(
       (issue) => !covered.has(issue.number) &&
         (store.assignment(issue.number) !== null || reservedApprovals.has(issue.number)),
+    ) ?? open.find(
+      (issue) => approvalEnabled && !covered.has(issue.number) && (issue.approval || issue.parked),
     ) ?? open.find(
       (issue) =>
         !covered.has(issue.number) &&
