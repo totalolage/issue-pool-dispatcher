@@ -719,9 +719,10 @@ test.each([false, true])(
     try {
       const body = sourceMarker("vercel:comment:shared");
       const tracker = makeFakeTracker([
-        makeIssue({ number: 1, body }),
+        makeIssue({ number: 1, body, approval: true }),
         makeIssue({ number: 2, body, approval: true }),
       ]);
+      tracker.approvalEvents.set(1, 201);
       tracker.approvalEvents.set(2, 102);
       store.saveApprovalRequest(101, 2);
       expect(store.reserveAssignment(-101)).toBe(true);
@@ -736,6 +737,7 @@ test.each([false, true])(
       expect((await pass()).started).toEqual(deferred ? [] : [2]);
       expect(store.assignment(-101)).toBeNull();
       expect(store.approvalIssue(102)).toBe(2);
+      if (deferred) expect(store.assignment(-102)?.phase).toBe("claiming");
       admit = true;
       expect((await pass()).started).toEqual(deferred ? [2] : []);
       expect((await pass()).started).toEqual([]);

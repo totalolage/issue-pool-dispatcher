@@ -271,8 +271,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
         const event = yield* tracker.approvalRequest(issue.number);
         if (event === null) return;
         if (apply) {
-          store.saveApprovalRequest(event, issue.number);
-          store.retireSupersededClaimingApproval(event, issue.number);
+          store.replaceSupersededClaimingApproval(event, issue.number);
         }
         reservedApprovals.add(issue.number);
       }));
@@ -544,8 +543,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
     }
 
     if (apply && approval !== null) {
-      store.saveApprovalRequest(approval, number);
-      store.retireSupersededClaimingApproval(approval, number);
+      store.replaceSupersededClaimingApproval(approval, number);
       if (store.isParking(approval)) return;
     }
 

@@ -346,15 +346,19 @@ export class PoolStore {
       .run(this.repoId, event, issue);
   }
 
-  retireSupersededClaimingApproval(event: number, issue: number): void {
-    this.db
-      .query(`
-        DELETE FROM assignment
-        WHERE repo_id = ? AND phase = 'claiming' AND issue IN (
-          SELECT -event FROM approval_request WHERE repo_id = ? AND issue = ? AND event != ?
-        )
-      `)
-      .run(this.repoId, this.repoId, issue, event);
+  replaceSupersededClaimingApproval(event: number, issue: number): void {
+    this.db.transaction(() => {
+      const { changes } = this.db
+        .query(`
+          DELETE FROM assignment
+          WHERE repo_id = ? AND phase = 'claiming' AND issue IN (
+            SELECT -event FROM approval_request WHERE repo_id = ? AND issue = ? AND event != ?
+          )
+        `)
+        .run(this.repoId, this.repoId, issue, event);
+      this.saveApprovalRequest(event, issue);
+      if (changes > 0) this.reserveAssignment(-event);
+    })();
   }
 
   approvalIssue(event: number): number | undefined {
