@@ -134,7 +134,7 @@ export function createAdmissionControl({
   const memoryMiB = limits.reservationMemoryMiB ?? defaultAdmissionLimits.reservationMemoryMiB;
   const loadPercent = limits.reservationLoadPercent ?? defaultAdmissionLimits.reservationLoadPercent;
   const ttlMs = (limits.reservationTtlSeconds ?? defaultAdmissionLimits.reservationTtlSeconds) * 1000;
-  const dispatchLockPath = (id: string) => `${path}.${id}.dispatch.lock`;
+  const dispatchLockPath = (id: string) => join(dirname(path), `.issue-pool-dispatch-${id}.lock`);
   const prepareLedger = Effect.gen(function* () {
     if (!isAbsolute(path)) {
       return yield* PoolError.make({ message: "The launch reservation path must be absolute" });

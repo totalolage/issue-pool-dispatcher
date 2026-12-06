@@ -17,7 +17,7 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function fixture(overrides: Partial<AdmissionLimits> = {}) {
+function fixture(overrides: Partial<AdmissionLimits> = {}, ledgerName = "launches.sqlite") {
   const dir = mkdtempSync(join(tmpdir(), "issue-pool-admission-"));
   dirs.push(dir);
   const host = { now: 1_000, memMiB: 9_000, load: 2, workers: [] as string[] };
@@ -28,7 +28,7 @@ function fixture(overrides: Partial<AdmissionLimits> = {}) {
     worktrees: dir,
     pool,
     assignmentState,
-    limits: { ...defaultAdmissionLimits, reservationPath: join(dir, "launches.sqlite"), ...overrides },
+    limits: { ...defaultAdmissionLimits, reservationPath: join(dir, ledgerName), ...overrides },
     existingWorkers: Effect.sync(() => host.workers.map((id) => ({ id }))),
     run,
     fs: FileSystem.makeNoop({
@@ -99,6 +99,16 @@ test("a dispatch reservation stays live until its owner finishes and an abandone
   })));
   expect(await Effect.runPromise(first.prepareDispatch.pipe(Effect.scoped))).toBe(false);
   expect(typeof await Effect.runPromise(control("project-b").admit(2, 0, noThreads))).toBe("object");
+});
+
+test("dispatch works with a long custom ledger filename", async () => {
+  const { control } = fixture({}, `${"a".repeat(220)}.sqlite`);
+  const reservation = await Effect.runPromise(control().admit(1, 0, noThreads));
+  if (typeof reservation === "boolean") throw new Error("Missing reservation");
+  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    expect(yield* reservation.prepareDispatch).toBe(true);
+    yield* reservation.confirm("thread-a");
+  })));
 });
 
 test("another pool stays blocked through T3 brief rendering, launch, and confirmation", async () => {
