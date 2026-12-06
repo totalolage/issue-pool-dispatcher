@@ -43,6 +43,8 @@ const usage = `Usage:
   issue-pool run [--apply] [--config <path>] [--state <path>] [--project <path>]
                  [--repo <owner/name>] [--max-workers <n>] [--max-issues <n>]
                  [--min-memory-mib <n>] [--max-load-per-cpu-percent <n>] [--min-disk-mib <n>]
+                 [--reservation-memory-mib <n>] [--reservation-load-percent <n>]
+                 [--reservation-ttl-seconds <n>] [--reservation-path <absolute-path>]
   issue-pool approve <eventId> --apply --state <path> [--config <path>] [--project <path>]
   issue-pool status [--config <path>] [--state <path>] [--project <path>]
   issue-pool systemd [--config <path>] [--project <path>] [--write <dir>] [--exec-bin <cmd>]
@@ -71,6 +73,10 @@ export const runCli = Effect.fn("IssuePool.cli")(function* (argv: ReadonlyArray<
             "min-memory-mib": { type: "string" },
             "max-load-per-cpu-percent": { type: "string" },
             "min-disk-mib": { type: "string" },
+            "reservation-memory-mib": { type: "string" },
+            "reservation-load-percent": { type: "string" },
+            "reservation-ttl-seconds": { type: "string" },
+            "reservation-path": { type: "string" },
             t3: { type: "string", default: "t3" },
           },
         }).values,
@@ -87,18 +93,19 @@ export const runCli = Effect.fn("IssuePool.cli")(function* (argv: ReadonlyArray<
       parsed["max-issues"] !== undefined
         ? yield* readThreshold("max-issues", parsed["max-issues"])
         : undefined;
-    const minMemoryMiB =
-      parsed["min-memory-mib"] !== undefined
-        ? yield* readThreshold("min-memory-mib", parsed["min-memory-mib"])
-        : undefined;
-    const maxLoadPercent =
-      parsed["max-load-per-cpu-percent"] !== undefined
-        ? yield* readThreshold("max-load-per-cpu-percent", parsed["max-load-per-cpu-percent"])
-        : undefined;
-    const minDiskMiB =
-      parsed["min-disk-mib"] !== undefined
-        ? yield* readThreshold("min-disk-mib", parsed["min-disk-mib"])
-        : undefined;
+    const threshold = (flag: keyof typeof parsed) => {
+      const value = parsed[flag];
+      return typeof value === "string" ? readThreshold(flag, value) : Effect.succeed(undefined);
+    };
+    const admissionOverrides = {
+      minMemoryMiB: yield* threshold("min-memory-mib"),
+      maxLoadPercent: yield* threshold("max-load-per-cpu-percent"),
+      minDiskMiB: yield* threshold("min-disk-mib"),
+      reservationMemoryMiB: yield* threshold("reservation-memory-mib"),
+      reservationLoadPercent: yield* threshold("reservation-load-percent"),
+      reservationTtlSeconds: yield* threshold("reservation-ttl-seconds"),
+      reservationPath: parsed["reservation-path"],
+    };
 
     const result = yield* runPool({
       config,
@@ -108,7 +115,7 @@ export const runCli = Effect.fn("IssuePool.cli")(function* (argv: ReadonlyArray<
       repoOverride: parsed.repo,
       maxWorkersOverride,
       maxIssuesOverride,
-      admissionOverrides: { minMemoryMiB, maxLoadPercent, minDiskMiB },
+      admissionOverrides,
       t3Executable: parsed.t3,
     });
 

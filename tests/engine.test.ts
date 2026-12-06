@@ -8,14 +8,15 @@ import { runPool } from "../src/runner";
 import { AdmissionControl, CommandRunner, IssueTracker, WorkerRunner } from "../src/services";
 import { describe, expect, test } from "bun:test";
 import * as Effect from "effect/Effect";
-import { alwaysAdmit } from "../src/admission";
+import * as FileSystem from "effect/FileSystem";
+import { alwaysAdmit, createAdmissionControl } from "../src/admission";
 import { feedbackCommentIds } from "../src/dedup";
 import { runPass } from "../src/engine";
 import { PoolError } from "../src/errors";
 import { sourceMarker } from "../src/protocol";
 import type { AdmissionControlShape, ApprovalEvidence, IssueTrackerShape, WorkerRunnerShape } from "../src/services";
 import { PoolStore } from "../src/store";
-import { definePool, type Signal, type TrackedIssue } from "../src/types";
+import { defaultAdmissionLimits, definePool, type Signal, type TrackedIssue } from "../src/types";
 
 const baseConfig = definePool({
   repo: "Acme/App",
@@ -523,6 +524,169 @@ describe("runPass", () => {
     store.close();
   });
 });
+
+test.each(["success", "claim", "expired claim", "reserve start", "start", "unknown start", "retry success", "retry failure", "unknown retry with worker", "unknown retry without worker", "expired retry", "adoption", "saved assignment"] as const)(
+  "admission and cleanup before the next issue (%s)",
+  async (outcome) => {
+    const dir = mkdtempSync(join(tmpdir(), "issue-pool-launch-"));
+    const store = new PoolStore(":memory:", 1);
+    try {
+      const unknownRetry = outcome === "unknown retry with worker" || outcome === "unknown retry without worker";
+      const isRetry = unknownRetry || outcome === "retry success" || outcome === "retry failure" || outcome === "expired retry";
+      const adopting = outcome === "adoption";
+      const recovering = adopting || outcome === "saved assignment";
+      const tracker = makeFakeTracker([
+        ...(outcome === "saved assignment" ? [] : [makeIssue({ number: 1, approval: isRetry })]),
+        makeIssue({ number: 2 }),
+      ]);
+      if (isRetry) {
+        tracker.approvalEvents.set(1, 101);
+        store.saveApprovalRequest(101, 1);
+        store.recordThread(-101, "approval", 1);
+      }
+      const fake = makeFakeRunner();
+      if (isRetry) fake.finishedThreads.add("approval");
+      if (adopting) {
+        store.reserveAssignment(1);
+        store.reserveStart(1);
+        fake.existingThreads.set("1:work", "recovered");
+      }
+      if (outcome === "saved assignment") store.recordThread(1, "recovered", 1);
+      if (outcome === "reserve start") {
+        const reserveStart = store.reserveStart.bind(store);
+        store.reserveStart = (slot) => slot !== 1 && reserveStart(slot);
+      }
+      let now = 1_000;
+      let retryDispatched = false;
+      const decisions: string[] = [];
+      const admission = createAdmissionControl({
+        worktrees: dir,
+        limits: { ...defaultAdmissionLimits, reservationPath: join(dir, "launches.sqlite") },
+        assignmentState: "pool-state",
+        existingWorkers: Effect.sync(() => {
+          if (recovering) return [{ id: "recovered" }];
+          return retryDispatched && outcome === "unknown retry with worker" ? [{ id: "approval" }] : [];
+        }),
+        run: () => Effect.succeed("/dev/test 70000000 10000000 60000000 20% /\n"),
+        fs: FileSystem.makeNoop({
+          readFileString: () => Effect.succeed(
+            recovering || unknownRetry ? "MemAvailable: 30720000 kB\n" : "MemAvailable: 9216000 kB\n",
+          ),
+          makeDirectory: () => Effect.void,
+        }),
+        probes: { now: () => now, loadavg: () => [0], availableParallelism: () => 4 },
+        log: (line) => decisions.push(line),
+      });
+      const runner: WorkerRunnerShape = {
+        ...fake,
+        start: (issue, approval) => {
+          if (issue === 1 && outcome === "unknown start") {
+            return fake.start(issue, approval).pipe(
+              Effect.andThen(Effect.fail(PoolError.make({ message: "Lost launch result", outcomeUnknown: true }))),
+            );
+          }
+          if (issue === 1 && outcome === "start") return Effect.fail(PoolError.make({ message: "Failed to start worker" }));
+          return fake.start(issue, approval);
+        },
+        retryApproval: outcome === "retry failure"
+          ? () => Effect.gen(function* () {
+              const overlapping = yield* admission.admit(2, 0, new Set(), {
+                slot: 2,
+                recordedThread: (slot) => store.assignment(slot)?.threadId,
+              });
+              expect(overlapping).toBe(false);
+              const ledger = new Database(join(dir, "launches.sqlite"), { readonly: true });
+              try {
+                expect(ledger.query("SELECT threadId FROM launch_reservation").all()).toEqual([
+                  { threadId: "approval" },
+                ]);
+              } finally {
+                ledger.close();
+              }
+              return yield* PoolError.make({ message: "Failed to retry approval" });
+            })
+          : unknownRetry
+            ? () => Effect.sync(() => { retryDispatched = true; }).pipe(
+                Effect.andThen(Effect.fail(PoolError.make({ message: "Lost retry result", outcomeUnknown: true }))),
+              )
+            : fake.retryApproval,
+      };
+      if (recovering) {
+        const reservation = await Effect.runPromise(admission.admit(1, 0, new Set(), { slot: 1 }));
+        if (typeof reservation === "boolean") throw new Error("Missing reservation");
+      }
+      const options = {
+        apply: true,
+        config: baseConfig,
+        store,
+        tracker: {
+          ...tracker,
+          claim: (issue) => {
+            if (outcome === "claim" && issue === 1) return Effect.succeed(false);
+            return tracker.claim(issue).pipe(Effect.tap(() => Effect.sync(() => {
+              if (outcome === "expired claim" && issue === 1) now = 301_000;
+            })));
+          },
+        },
+        runner,
+        admission: outcome === "expired retry" ? {
+          ...admission,
+          admit: (...args: Parameters<AdmissionControlShape["admit"]>) => admission.admit(...args).pipe(Effect.tap(() => Effect.sync(() => {
+            if (args[3]?.slot === -101) now = 301_000;
+          }))),
+        } : admission,
+        fetchMain: () => Effect.void,
+      } satisfies Parameters<typeof runPass>[0];
+      const result = await Effect.runPromise(runPass(options));
+      expect(result.started).toEqual(outcome === "success" ? [1] : outcome === "retry success" || outcome === "unknown start" ? [] : [2]);
+      if (outcome === "unknown start") {
+        expect(result.failures.map(({ reason }) => reason)).toEqual(["Lost launch result"]);
+        const recovered = await Effect.runPromise(runPass(options));
+        expect(recovered.adopted).toEqual([1]);
+        expect(recovered.started).toEqual([]);
+        expect(decisions.at(-1)).toContain('"memoryMiB":6952');
+      }
+      if (unknownRetry) {
+        expect(result.failures.map(({ reason }) => reason)).toEqual(["Lost retry result"]);
+        expect(decisions.at(-1)).toContain('"active":1');
+        expect(decisions.at(-1)).toContain('"memoryMiB":27952');
+        expect(decisions.at(-1)).toContain('"loadPercent":15');
+      }
+      if (outcome === "retry success") expect(fake.retried).toHaveLength(1);
+      if (outcome === "expired retry") {
+        expect(fake.retried).toEqual([]);
+        expect(store.approvalRetriesExhausted(101, 1)).toBe(false);
+      }
+      if (outcome === "expired claim") {
+        expect(tracker.releasedClaims).toEqual([1]);
+        expect(store.assignment(1)).toBeNull();
+      }
+      if (adopting) expect(result.adopted).toEqual([1]);
+      if (recovering) {
+        expect(decisions.at(-1)).toContain('"active":1');
+        expect(decisions.at(-1)).toContain('"memoryMiB":27952');
+        expect(decisions.at(-1)).toContain('"loadPercent":15');
+      }
+      if (outcome === "retry failure") {
+        const ledger = new Database(join(dir, "launches.sqlite"), { readonly: true });
+        try {
+          expect(ledger.query("SELECT threadId FROM launch_reservation").all()).toEqual([
+            { threadId: "thread-1" },
+          ]);
+        } finally {
+          ledger.close();
+        }
+      }
+      if (outcome === "start" || outcome === "retry failure") {
+        const reason = outcome === "start" ? "Failed to start worker" : "Failed to retry approval";
+        expect(result.failures.map(({ issue, reason }) => ({ issue, reason }))).toEqual([{ issue: 1, reason }]);
+      }
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 test("apply caps starts and approval retries with host admission disabled", async () => {
   const store = new PoolStore(":memory:", 1);

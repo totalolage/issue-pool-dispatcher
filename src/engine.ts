@@ -1,8 +1,12 @@
 import * as Arr from "effect/Array";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
 import * as Order from "effect/Order";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import { feedbackCommentIds, findCoveredIssues, groupIssues } from "./dedup";
 import { failureReason, PoolError } from "./errors";
 import { defaultSuppressionMarkers, sourceMarker } from "./protocol";
@@ -314,18 +318,71 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
   }
   const reclaimed = new Set<number>();
 
-  const admitLaunch = (number: number) => {
-    const unconfirmed = Arr.filter(
-      pending,
-      ({ number: slot, phase }) =>
-        phase === "starting" &&
-        !reclaimed.has(slot) &&
-        store.assignment(slot)?.phase === "starting",
-    ).length;
-    return attempts + unconfirmed >= maxWorkers
-      ? Effect.succeed(false)
-      : admission.admit(number, attempts + unconfirmed, startedThreads);
-  };
+  const withLaunch = (
+    number: number,
+    slot: number,
+    launch: (
+      prepareDispatch: Effect.Effect<boolean, PoolError, Scope.Scope>,
+    ) => Effect.Effect<string | null, PoolError, Scope.Scope>,
+    { record, retryThreadId }: {
+      readonly record?: (threadId: string) => void;
+      readonly retryThreadId?: string;
+    } = {},
+  ) =>
+    Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const unconfirmed = new Set(
+          pending
+            .filter(({ number: slot, phase }) =>
+              phase === "starting" &&
+              !reclaimed.has(slot) &&
+              store.assignment(slot)?.phase === "starting",
+            )
+            .map(({ number }) => number),
+        );
+        const priorAttempts = attempts;
+        const occupied = priorAttempts + unconfirmed.size;
+        if (occupied >= maxWorkers) return;
+        const admissionResult = yield* admission.admit(number, occupied, startedThreads, {
+          slot,
+          unconfirmedSlots: unconfirmed,
+          recordedThread: (slot) => store.assignment(slot)?.threadId,
+        });
+        if (admissionResult === false) return;
+        const reservation = admissionResult === true ? null : admissionResult;
+        const started = yield* restore(launch(reservation?.prepareDispatch ?? Effect.succeed(true))).pipe(
+          Effect.onExit((exit) => {
+            if (Exit.isFailure(exit)) {
+              const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
+              // The transport can lose the result after T3 accepted the launch.
+              if (attempts > priorAttempts &&
+                (error?.outcomeUnknown || Cause.hasInterrupts(exit.cause))) {
+                if (retryThreadId !== undefined) startedThreads.add(retryThreadId);
+                return reservation?.retain(retryThreadId) ?? Effect.void;
+              }
+              return reservation?.release ?? Effect.void;
+            }
+            const threadId = exit.value;
+            if (threadId === null) return reservation?.release ?? Effect.void;
+            startedThreads.add(threadId);
+            return reservation === null ? Effect.void : reservation.confirm(threadId).pipe(
+              Effect.onExit((confirmation) => Exit.isFailure(confirmation) ? reservation.retain(threadId) : Effect.void),
+            );
+          }),
+        );
+        if (started !== null) record?.(started);
+      }),
+    ).pipe(Effect.scoped);
+
+  const adopt = Effect.fn("IssuePool.adopt")(function* (
+    slot: number,
+    threadId: string,
+    number: number,
+  ) {
+    yield* (admission.bindRecovered?.(slot, threadId) ?? Effect.void);
+    store.recordThread(slot, threadId, number);
+    result.adopted.push(number);
+  });
 
   const numbers = new Set([
     ...Arr.map(
@@ -376,8 +433,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
         if (!thread) continue;
         owned = true;
         if (apply) {
-          store.recordThread(slot, thread, sibling.number);
-          result.adopted.push(sibling.number);
+          yield* adopt(slot, thread, sibling.number);
         }
       }
       if (
@@ -449,10 +505,12 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
       return;
     }
     if (yield* hasOtherOwner(number, event)) return;
-    if (!((yield* admitLaunch(number)) && store.reserveApprovalRetry(event, maxRetries))) return;
-    attempts += 1;
-    yield* runner.retryApproval(threadId, number, event);
-    startedThreads.add(threadId);
+    yield* withLaunch(number, -event, (prepareDispatch) => Effect.gen(function* () {
+      if (!(yield* prepareDispatch) || !store.reserveApprovalRetry(event, maxRetries)) return null;
+      attempts += 1;
+      yield* runner.retryApproval(threadId, number, event);
+      return threadId;
+    }), { retryThreadId: threadId });
   });
 
   const releaseHumanApproval = Effect.fn("IssuePool.releaseHumanApproval")(function* (
@@ -490,8 +548,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
     const threadId = yield* runner.find(number, slot < 0 ? -slot : null, true);
     if (threadId !== null) {
       if (apply) {
-        store.recordThread(slot, threadId, number);
-        result.adopted.push(number);
+        yield* adopt(slot, threadId, number);
       }
       return;
     }
@@ -579,8 +636,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
     const threadId = yield* runner.find(number, approval, assignment?.phase === "starting");
     if (threadId !== null && threadId !== "") {
       if (apply) {
-        store.recordThread(slot, threadId, number);
-        result.adopted.push(number);
+        yield* adopt(slot, threadId, number);
       }
       return;
     }
@@ -621,22 +677,41 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
       }
       return;
     }
-    if (!(yield* admitLaunch(number))) return;
+    yield* withLaunch(
+      number,
+      slot,
+      (prepareDispatch) => Effect.gen(function* () {
+        result.plannedAssignments.push(number);
+        if (!(assignment !== null || store.reserveAssignment(slot))) return null;
+        if (approval === null && !(yield* tracker.claim(number))) {
+          store.requireClaimCleanup(number);
+          yield* cleanClaim(number);
+          return null;
+        }
+        const prepare = prepareDispatch.pipe(
+          Effect.onError(() => approval === null
+            ? Effect.sync(() => store.requireClaimCleanup(number))
+            : Effect.void),
+        );
+        if (!(yield* prepare)) {
+          if (approval === null) {
+            store.requireClaimCleanup(number);
+            yield* cleanClaim(number);
+          }
+          return null;
+        }
+        if (!store.reserveStart(slot)) return null;
 
-    result.plannedAssignments.push(number);
-    if (!(assignment !== null || store.reserveAssignment(slot))) return;
-    if (approval === null && !(yield* tracker.claim(number))) {
-      store.requireClaimCleanup(number);
-      yield* cleanClaim(number);
-      return;
-    }
-    if (!store.reserveStart(slot)) return;
-
-    attempts += 1;
-    const started = yield* runner.start(number, approval);
-    startedThreads.add(started);
-    store.recordThread(slot, started, number);
-    result.started.push(number);
+        attempts += 1;
+        return yield* runner.start(number, approval);
+      }),
+      {
+        record: (started) => {
+          store.recordThread(slot, started, number);
+          result.started.push(number);
+        },
+      },
+    );
   });
 
   for (const number of numbers) {

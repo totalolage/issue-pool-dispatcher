@@ -41,6 +41,7 @@ export {
 export {
   AdmissionControl,
   type AdmissionControlShape,
+  type LaunchReservation,
   type ApprovalEvidence,
   CommandRunner,
   IssueTracker,

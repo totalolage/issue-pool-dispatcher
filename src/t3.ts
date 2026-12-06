@@ -423,10 +423,10 @@ export const createT3Runner = Effect.fn("IssuePool.createT3Runner")(function* ({
         input,
       });
       const { threadId } = yield* decodeStarted(response).pipe(
-        Effect.mapError(() => PoolError.make({ message: "T3 worker start returned no thread ID" })),
+        Effect.mapError(() => PoolError.make({ message: "T3 worker start returned no thread ID", outcomeUnknown: true })),
       );
       if (Str.trim(threadId) === "") {
-        return yield* PoolError.make({ message: "T3 worker start returned no thread ID" });
+        return yield* PoolError.make({ message: "T3 worker start returned no thread ID", outcomeUnknown: true });
       }
       return threadId;
     }),
