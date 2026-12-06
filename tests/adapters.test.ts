@@ -402,6 +402,10 @@ test("GitHub availability uses open dependency counts from issue responses", asy
   const listed = await Effect.runPromise(tracker.list);
   expect(listed.map(({ number, blockedBy }) => [number, blockedBy])).toEqual([[42, 1], [44, 0]]);
   expect(await Effect.runPromise(tracker.isAvailable(42, false))).toBe("blocked");
+  expect(await Effect.runPromise(tracker.hasOpenBlockers(42))).toBe(true);
+  issue = { ...issue, state: "closed" };
+  expect(await Effect.runPromise(tracker.hasOpenBlockers(42))).toBe(false);
+  issue = { ...issue, state: "open" };
 
   issue = { ...issue, labels: [...base.labels, { name: "pool:claimed" }] };
   expect(await Effect.runPromise(tracker.isAvailable(42, false, false, true))).toBe("blocked");

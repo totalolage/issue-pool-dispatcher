@@ -99,6 +99,10 @@ function makeFakeTracker(initial: TrackedIssue[]): IssueTrackerShape & {
         if (i.approval !== approval) return false;
         return i.blockedBy > 0 ? "blocked" as const : true;
       }),
+    hasOpenBlockers: (num: number) => Effect.sync(() => {
+      const issue = issues.get(num);
+      return issue?.state === "open" && issue.blockedBy > 0;
+    }),
     claim: (num: number) =>
       Effect.sync(() => {
         claimed.push(num);
@@ -1104,17 +1108,20 @@ test.each([false, true])("a live blocker defers an interrupted claim with approv
   }
 });
 
-test("releases a claim if a blocker appears while GitHub applies the label", async () => {
+test.each([1, 3])("releases the claim if issue #%i gains a blocker while claiming", async (blocked) => {
   const store = new PoolStore(":memory:", 1);
   try {
-    const issue = makeIssue({ number: 1 });
-    const tracker = makeFakeTracker([issue, makeIssue({ number: 2 })]);
+    const body = sourceMarker("vercel:comment:shared");
+    const tracker = makeFakeTracker([
+      makeIssue({ number: 1, body }), makeIssue({ number: 2 }), makeIssue({ number: 3, body }),
+    ]);
     const result = await Effect.runPromise(runPass({
       apply: true, config: baseConfig, store, maxWorkers: 1,
       tracker: {
         ...tracker,
         claim: (number) => tracker.claim(number).pipe(Effect.tap(() => Effect.sync(() => {
-          if (number === 1) tracker.issues.set(1, { ...issue, claimed: true, blockedBy: 1 });
+          const issue = tracker.issues.get(blocked);
+          if (number === 1 && issue) tracker.issues.set(blocked, { ...issue, blockedBy: 1 });
         }))),
       },
       runner: makeFakeRunner(), admission: alwaysAdmit, fetchMain: () => Effect.void,
@@ -1150,6 +1157,41 @@ test("holds an approval retry until its last blocker closes", async () => {
 
     tracker.issues.set(1, issue);
     expect((await pass()).failures).toEqual([]);
+    expect(runner.retried).toEqual([{ issue: 1, event: 101, thread: "approval" }]);
+  } finally {
+    store.close();
+  }
+});
+
+test("a sibling blocked during retry admission leaves the retry budget intact", async () => {
+  const store = new PoolStore(":memory:", 1);
+  try {
+    const body = sourceMarker("vercel:comment:shared");
+    const sibling = makeIssue({ number: 2, body, approval: true });
+    const tracker = makeFakeTracker([makeIssue({ number: 1, body, approval: true }), sibling]);
+    const runner = makeFakeRunner();
+    tracker.approvalEvents.set(1, 101);
+    tracker.approvalEvents.set(2, 102);
+    store.recordThread(-101, "approval", 1);
+    runner.finishedThreads.add("approval");
+    const pass = (admission: AdmissionControlShape) => Effect.runPromise(runPass({
+      apply: true, config: baseConfig, store, tracker, runner, admission,
+      fetchMain: () => Effect.void,
+    }));
+
+    const deferred = await pass({
+      admit: () => Effect.sync(() => {
+        tracker.issues.set(2, { ...sibling, blockedBy: 1 });
+        return true;
+      }),
+    });
+    expect(deferred.failures).toEqual([]);
+    expect(deferred.blockedIssues).toEqual([1]);
+    expect(runner.retried).toEqual([]);
+    expect(store.approvalRetriesExhausted(101, 1)).toBe(false);
+
+    tracker.issues.set(2, sibling);
+    expect((await pass(alwaysAdmit)).failures).toEqual([]);
     expect(runner.retried).toEqual([{ issue: 1, event: 101, thread: "approval" }]);
   } finally {
     store.close();

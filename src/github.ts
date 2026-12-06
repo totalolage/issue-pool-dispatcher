@@ -360,6 +360,9 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
     return false;
   };
 
+  const getIssue = (number: number) =>
+    api(run, [`${base}/issues/${number}`]).pipe(Effect.flatMap(decodeIssue));
+
   return {
     list: Effect.gen(function* () {
       if (hasIntake) {
@@ -395,7 +398,7 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
       enrolled = false,
       claimed = false,
     ) {
-      const issue = yield* api(run, [`${base}/issues/${number}`]).pipe(Effect.flatMap(decodeIssue));
+      const issue = yield* getIssue(number);
       if (
         !isEligiblePoolIssue(issue, enrolled) ||
         (labels.awaitingApproval !== null && hasLabel(issue, labels.awaitingApproval)) ||
@@ -433,6 +436,12 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
       );
       return branchPRs.length === 0;
     }),
+
+    hasOpenBlockers: (number: number) =>
+      getIssue(number).pipe(
+        Effect.map((issue) =>
+          issue.state === "open" && (issue.issue_dependencies_summary?.blocked_by ?? 0) > 0),
+      ),
 
     claim: Effect.fn("IssuePool.claimIssue")(function* (number: number) {
       const updated = yield* addLabel(number, labels.claim);

@@ -339,6 +339,15 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
     return status;
   });
 
+  const hasBlockedSibling = Effect.fn("IssuePool.hasBlockedSibling")(function* (number: number) {
+    for (const sibling of openSiblings.get(number) ?? []) {
+      if (sibling.number === number || !(yield* tracker.hasOpenBlockers(sibling.number))) continue;
+      markBlocked(number);
+      return true;
+    }
+    return false;
+  });
+
   const withLaunch = (
     number: number,
     slot: number,
@@ -528,8 +537,9 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
     }
     if (yield* hasOtherOwner(number, event)) return;
     yield* withLaunch(number, -event, (prepareDispatch) => Effect.gen(function* () {
+      if (!(yield* prepareDispatch) || (yield* hasBlockedSibling(number))) return null;
       if ((yield* checkAvailability(number, true)) !== true) return null;
-      if (!(yield* prepareDispatch) || !store.reserveApprovalRetry(event, maxRetries)) return null;
+      if (!store.reserveApprovalRetry(event, maxRetries)) return null;
       attempts += 1;
       yield* runner.retryApproval(threadId, number, event);
       return threadId;
@@ -717,10 +727,8 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
           return null;
         }
         const prepare = Effect.gen(function* () {
-          if ((yield* checkAvailability(number, approval !== null, approval === null)) !== true) {
-            return false;
-          }
-          return yield* prepareDispatch;
+          if (!(yield* prepareDispatch) || (yield* hasBlockedSibling(number))) return false;
+          return (yield* checkAvailability(number, approval !== null, approval === null)) === true;
         }).pipe(
           Effect.onError(() => approval === null
             ? Effect.sync(() => store.requireClaimCleanup(number))

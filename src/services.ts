@@ -13,6 +13,7 @@ export interface IssueTrackerShape {
     enrolled?: boolean,
     claimed?: boolean,
   ): Effect.Effect<boolean | "blocked", PoolError>;
+  hasOpenBlockers(number: number): Effect.Effect<boolean, PoolError>;
   claim(number: number): Effect.Effect<boolean, PoolError>;
   releaseClaim(number: number): Effect.Effect<void, PoolError>;
   comment(number: number, body: string): Effect.Effect<void, PoolError>;
