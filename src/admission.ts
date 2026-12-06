@@ -89,6 +89,7 @@ function withLedger<A>(path: string, operation: (db: Database) => A): Effect.Eff
             loadPercent INTEGER NOT NULL,
             expiresAt INTEGER NOT NULL,
             threadId TEXT,
+            confirmed INTEGER NOT NULL DEFAULT 0,
             observed INTEGER NOT NULL DEFAULT 0
           ) STRICT
         `);
@@ -227,13 +228,16 @@ export function createAdmissionControl({
       return {
         confirm: (threadId) => withLedger(path, (db) => {
           db.run(`
-            INSERT INTO launch_reservation (id, pool, assignmentState, slot, memoryMiB, loadPercent, expiresAt, threadId)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET expiresAt = excluded.expiresAt, threadId = excluded.threadId
+            INSERT INTO launch_reservation (
+              id, pool, assignmentState, slot, memoryMiB, loadPercent, expiresAt, threadId, confirmed
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+            ON CONFLICT(id) DO UPDATE SET expiresAt = excluded.expiresAt,
+              threadId = excluded.threadId, confirmed = excluded.confirmed
           `, [...identity, probes.now() + ttlMs, threadId]);
         }),
         release: withLedger(path, (db) => {
-          db.run("DELETE FROM launch_reservation WHERE id = ? AND threadId IS NULL", [id]);
+          db.run("DELETE FROM launch_reservation WHERE id = ? AND confirmed = 0", [id]);
         }),
       } satisfies LaunchReservation;
     }),

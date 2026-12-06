@@ -65,11 +65,25 @@ test("releases a failed attempt and keeps confirmed reservations for a full ramp
 
   host.now = 10_000;
   await Effect.runPromise(second.confirm("thread-a"));
+  await Effect.runPromise(second.release);
   host.now = 19_999;
   host.workers = ["thread-a"];
   expect(await Effect.runPromise(control().admit(3, 0, noThreads))).toBe(false);
   host.now = 20_000;
   expect(typeof await Effect.runPromise(control().admit(3, 0, noThreads))).toBe("object");
+});
+
+test("binding a recovered launch preserves its original expiry", async () => {
+  const { control, host } = fixture({ reservationTtlSeconds: 10 });
+  const first = await Effect.runPromise(control().admit(1, 0, noThreads, { slot: 1 }));
+  if (typeof first === "boolean") throw new Error("Missing reservation");
+  host.now = 10_000;
+  const admission = control();
+  if (admission.bindRecovered === undefined) throw new Error("Missing recovery hook");
+  await Effect.runPromise(admission.bindRecovered(1, "thread-a"));
+  expect(await Effect.runPromise(control("project-b").admit(2, 0, noThreads))).toBe(false);
+  host.now = 11_000;
+  expect(typeof await Effect.runPromise(control("project-b").admit(2, 0, noThreads))).toBe("object");
 });
 
 test("counts an unprojected launch across passes and deduplicates it once T3 reports it", async () => {

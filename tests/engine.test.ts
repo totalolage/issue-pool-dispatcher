@@ -555,15 +555,6 @@ test.each(["success", "claim", "reserve start", "start", "retry success", "retry
         const reserveStart = store.reserveStart.bind(store);
         store.reserveStart = (slot) => slot !== 1 && reserveStart(slot);
       }
-      const runner: WorkerRunnerShape = {
-        ...fake,
-        start: (issue, approval) => outcome === "start" && issue === 1
-          ? Effect.fail(PoolError.make({ message: "Failed to start worker" }))
-          : fake.start(issue, approval),
-        retryApproval: outcome === "retry failure"
-          ? () => Effect.fail(PoolError.make({ message: "Failed to retry approval" }))
-          : fake.retryApproval,
-      };
       const decisions: string[] = [];
       const admission = createAdmissionControl({
         worktrees: dir,
@@ -580,6 +571,30 @@ test.each(["success", "claim", "reserve start", "start", "retry success", "retry
         probes: { now: () => 1_000, loadavg: () => [0], availableParallelism: () => 4 },
         log: (line) => decisions.push(line),
       });
+      const runner: WorkerRunnerShape = {
+        ...fake,
+        start: (issue, approval) => outcome === "start" && issue === 1
+          ? Effect.fail(PoolError.make({ message: "Failed to start worker" }))
+          : fake.start(issue, approval),
+        retryApproval: outcome === "retry failure"
+          ? () => Effect.gen(function* () {
+              const overlapping = yield* admission.admit(2, 0, new Set(), {
+                slot: 2,
+                recordedThread: (slot) => store.assignment(slot)?.threadId,
+              });
+              expect(overlapping).toBe(false);
+              const ledger = new Database(join(dir, "launches.sqlite"), { readonly: true });
+              try {
+                expect(ledger.query("SELECT threadId FROM launch_reservation").all()).toEqual([
+                  { threadId: "approval" },
+                ]);
+              } finally {
+                ledger.close();
+              }
+              return yield* PoolError.make({ message: "Failed to retry approval" });
+            })
+          : fake.retryApproval,
+      };
       if (recovering) {
         const reservation = await Effect.runPromise(admission.admit(1, 0, new Set(), { slot: 1 }));
         if (typeof reservation === "boolean") throw new Error("Missing reservation");
@@ -603,6 +618,16 @@ test.each(["success", "claim", "reserve start", "start", "retry success", "retry
         expect(decisions.at(-1)).toContain('"active":1');
         expect(decisions.at(-1)).toContain('"memoryMiB":27952');
         expect(decisions.at(-1)).toContain('"loadPercent":15');
+      }
+      if (outcome === "retry failure") {
+        const ledger = new Database(join(dir, "launches.sqlite"), { readonly: true });
+        try {
+          expect(ledger.query("SELECT threadId FROM launch_reservation").all()).toEqual([
+            { threadId: "thread-1" },
+          ]);
+        } finally {
+          ledger.close();
+        }
       }
       if (outcome === "start" || outcome === "retry failure") {
         expect(result.failures.map(({ issue }) => issue)).toEqual([1]);
