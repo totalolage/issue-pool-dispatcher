@@ -2,12 +2,14 @@ import * as Effect from "effect/Effect";
 import { PoolError } from "./errors";
 import type { Command } from "./types";
 
+export const defaultCommandTimeoutMs = 90_000;
+
 export const runCommand: Command = Effect.fn("IssuePool.runCommand")(function* ({
   executable,
   args,
   input,
   env,
-  timeoutMs = 90_000,
+  timeoutMs = defaultCommandTimeoutMs,
 }) {
   const failed = () => PoolError.make({ message: `${executable} failed to run` });
   const child = yield* Effect.try({

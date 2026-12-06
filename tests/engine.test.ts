@@ -525,7 +525,7 @@ describe("runPass", () => {
   });
 });
 
-test.each(["success", "claim", "reserve start", "start", "retry success", "retry failure", "adoption", "saved assignment"] as const)(
+test.each(["success", "claim", "expired claim", "reserve start", "start", "retry success", "retry failure", "adoption", "saved assignment"] as const)(
   "admission and cleanup before the next issue (%s)",
   async (outcome) => {
     const dir = mkdtempSync(join(tmpdir(), "issue-pool-launch-"));
@@ -555,6 +555,7 @@ test.each(["success", "claim", "reserve start", "start", "retry success", "retry
         const reserveStart = store.reserveStart.bind(store);
         store.reserveStart = (slot) => slot !== 1 && reserveStart(slot);
       }
+      let now = 1_000;
       const decisions: string[] = [];
       const admission = createAdmissionControl({
         worktrees: dir,
@@ -568,7 +569,7 @@ test.each(["success", "claim", "reserve start", "start", "retry success", "retry
           ),
           makeDirectory: () => Effect.void,
         }),
-        probes: { now: () => 1_000, loadavg: () => [0], availableParallelism: () => 4 },
+        probes: { now: () => now, loadavg: () => [0], availableParallelism: () => 4 },
         log: (line) => decisions.push(line),
       });
       const runner: WorkerRunnerShape = {
@@ -605,7 +606,12 @@ test.each(["success", "claim", "reserve start", "start", "retry success", "retry
         store,
         tracker: {
           ...tracker,
-          claim: (issue) => outcome === "claim" && issue === 1 ? Effect.succeed(false) : tracker.claim(issue),
+          claim: (issue) => {
+            if (outcome === "claim" && issue === 1) return Effect.succeed(false);
+            return tracker.claim(issue).pipe(Effect.tap(() => Effect.sync(() => {
+              if (outcome === "expired claim" && issue === 1) now = 301_000;
+            })));
+          },
         },
         runner,
         admission,
@@ -613,6 +619,10 @@ test.each(["success", "claim", "reserve start", "start", "retry success", "retry
       }));
       expect(result.started).toEqual(outcome === "success" ? [1] : outcome === "retry success" ? [] : [2]);
       if (outcome === "retry success") expect(fake.retried).toHaveLength(1);
+      if (outcome === "expired claim") {
+        expect(tracker.releasedClaims).toEqual([1]);
+        expect(store.assignment(1)).toBeNull();
+      }
       if (adopting) expect(result.adopted).toEqual([1]);
       if (recovering) {
         expect(decisions.at(-1)).toContain('"active":1');
@@ -630,7 +640,8 @@ test.each(["success", "claim", "reserve start", "start", "retry success", "retry
         }
       }
       if (outcome === "start" || outcome === "retry failure") {
-        expect(result.failures.map(({ issue }) => issue)).toEqual([1]);
+        const reason = outcome === "start" ? "Failed to start worker" : "Failed to retry approval";
+        expect(result.failures.map(({ issue, reason }) => ({ issue, reason }))).toEqual([{ issue: 1, reason }]);
       }
     } finally {
       store.close();

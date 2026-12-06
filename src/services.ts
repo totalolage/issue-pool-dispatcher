@@ -67,6 +67,7 @@ export class WorkerRunner extends Context.Service<WorkerRunner, WorkerRunnerShap
 ) {}
 
 export interface LaunchReservation {
+  readonly prepareDispatch: Effect.Effect<boolean, PoolError>;
   confirm(threadId: string): Effect.Effect<void, PoolError>;
   readonly release: Effect.Effect<void, PoolError>;
 }

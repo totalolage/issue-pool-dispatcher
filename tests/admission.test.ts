@@ -77,12 +77,25 @@ test("binding a recovered launch preserves its original expiry", async () => {
   const { control, host } = fixture({ reservationTtlSeconds: 10 });
   const first = await Effect.runPromise(control().admit(1, 0, noThreads, { slot: 1 }));
   if (typeof first === "boolean") throw new Error("Missing reservation");
-  host.now = 10_000;
+  host.now = 180_999;
   const admission = control();
   if (admission.bindRecovered === undefined) throw new Error("Missing recovery hook");
   await Effect.runPromise(admission.bindRecovered(1, "thread-a"));
   expect(await Effect.runPromise(control("project-b").admit(2, 0, noThreads))).toBe(false);
-  host.now = 11_000;
+  host.now = 181_000;
+  expect(typeof await Effect.runPromise(control("project-b").admit(2, 0, noThreads))).toBe("object");
+});
+
+test("a short ramp-up TTL covers pending dispatch and an expired lease cannot be renewed", async () => {
+  const { control, host } = fixture({ reservationTtlSeconds: 10 });
+  const first = await Effect.runPromise(control().admit(1, 0, noThreads, { slot: 1 }));
+  if (typeof first === "boolean") throw new Error("Missing reservation");
+  host.now = 180_000;
+  expect(await Effect.runPromise(first.prepareDispatch)).toBe(true);
+  host.now = 269_999;
+  expect(await Effect.runPromise(control("project-b").admit(2, 0, noThreads))).toBe(false);
+  host.now = 270_000;
+  expect(await Effect.runPromise(first.prepareDispatch)).toBe(false);
   expect(typeof await Effect.runPromise(control("project-b").admit(2, 0, noThreads))).toBe("object");
 });
 

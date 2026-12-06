@@ -318,7 +318,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
   const withLaunch = (
     number: number,
     slot: number,
-    launch: Effect.Effect<string | null, PoolError>,
+    launch: (prepareDispatch: Effect.Effect<boolean, PoolError>) => Effect.Effect<string | null, PoolError>,
     record: (threadId: string) => void = () => {},
   ) =>
     Effect.uninterruptibleMask((restore) =>
@@ -341,7 +341,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
         });
         if (admissionResult === false) return;
         const reservation = admissionResult === true ? null : admissionResult;
-        const started = yield* restore(launch).pipe(
+        const started = yield* restore(launch(reservation?.prepareDispatch ?? Effect.succeed(true))).pipe(
           Effect.onExit((exit) => {
             if (!Exit.isSuccess(exit) || exit.value === null) return reservation?.release ?? Effect.void;
             startedThreads.add(exit.value);
@@ -483,8 +483,8 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
       return;
     }
     if (yield* hasOtherOwner(number, event)) return;
-    yield* withLaunch(number, -event, Effect.gen(function* () {
-      if (!store.reserveApprovalRetry(event, maxRetries)) return null;
+    yield* withLaunch(number, -event, (prepareDispatch) => Effect.gen(function* () {
+      if (!(yield* prepareDispatch) || !store.reserveApprovalRetry(event, maxRetries)) return null;
       attempts += 1;
       yield* runner.retryApproval(threadId, number, event);
       return threadId;
@@ -658,12 +658,24 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
     yield* withLaunch(
       number,
       slot,
-      Effect.gen(function* () {
+      (prepareDispatch) => Effect.gen(function* () {
         result.plannedAssignments.push(number);
         if (!(assignment !== null || store.reserveAssignment(slot))) return null;
         if (approval === null && !(yield* tracker.claim(number))) {
           store.requireClaimCleanup(number);
           yield* cleanClaim(number);
+          return null;
+        }
+        const prepare = prepareDispatch.pipe(
+          Effect.onError(() => approval === null
+            ? Effect.sync(() => store.requireClaimCleanup(number))
+            : Effect.void),
+        );
+        if (!(yield* prepare)) {
+          if (approval === null) {
+            store.requireClaimCleanup(number);
+            yield* cleanClaim(number);
+          }
           return null;
         }
         if (!store.reserveStart(slot)) return null;

@@ -5,9 +5,13 @@ import { availableParallelism, homedir, loadavg } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import { defaultCommandTimeoutMs } from "./command";
 import { PoolError } from "./errors";
 import type { AdmissionControlShape, LaunchContext, LaunchReservation } from "./services";
 import { defaultAdmissionLimits, type AdmissionLimits, type Command } from "./types";
+
+// Budget one command to claim and one to launch.
+const pendingLeaseMs = 2 * defaultCommandTimeoutMs;
 
 const positiveInteger = /^[1-9][0-9]*$/;
 const availableMemory = /^MemAvailable:\s+(\d+) kB$/m;
@@ -218,7 +222,7 @@ export function createAdmissionControl({
           db.run(`
             INSERT INTO launch_reservation (id, pool, assignmentState, slot, memoryMiB, loadPercent, expiresAt)
             VALUES (?, ?, ?, ?, ?, ?, ?)
-          `, [...identity, now + ttlMs]);
+          `, [...identity, now + Math.max(ttlMs, pendingLeaseMs)]);
         }
         return { issue, active, host, effective, limits, reservations: reservations.length, blocked };
       });
@@ -226,6 +230,17 @@ export function createAdmissionControl({
       if (decision.blocked.length > 0) return false;
 
       return {
+        prepareDispatch: withLedger(path, (db) => {
+          const now = probes.now();
+          return db.run(`
+            UPDATE launch_reservation SET expiresAt = max(expiresAt, ?)
+            WHERE id = ? AND confirmed = 0 AND expiresAt > ?
+          `, [now + defaultCommandTimeoutMs, id, now]).changes > 0;
+        }).pipe(Effect.tap((ready) =>
+          Effect.sync(() => {
+            if (!ready) log(`issue-pool reservation expired before dispatch for issue ${issue}`);
+          }),
+        )),
         confirm: (threadId) => withLedger(path, (db) => {
           db.run(`
             INSERT INTO launch_reservation (

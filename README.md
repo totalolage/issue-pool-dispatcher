@@ -82,7 +82,7 @@ A failed launch releases its reservation. A confirmed launch holds its resource 
 | `reservationTtlSeconds` | `--reservation-ttl-seconds` | 300 seconds |
 | `reservationPath` | `--reservation-path` | `~/.local/state/issue-pool-dispatcher/launches.sqlite` |
 
-The default path is shared by CLI and systemd user services running under the same account. If you override it, use the same absolute path on a local filesystem for pools that should share host capacity. The TTL also limits how long an abandoned attempt holds its reservation when the dispatcher exits before reporting a launch outcome. Set `admission: false` to disable host admission and reservations.
+The default path is shared by CLI and systemd user services running under the same account. If you override it, use the same absolute path on a local filesystem for pools that should share host capacity. Pending attempts reserve capacity for at least 180 seconds to cover claim and launch commands. Immediately before dispatch, the dispatcher checks that the reservation is still live and keeps it for at least another 90 seconds. Confirmation starts the configured ramp-up window. Set `admission: false` to disable host admission and reservations.
 
 ## Built-in signal collectors
 
