@@ -69,6 +69,21 @@ bunx issue-pool status --state ~/.local/state/repo-issue-pool/pool.sqlite
 bunx issue-pool systemd --write ~/.config/systemd/user
 ```
 
+## Launch admission
+
+Before starting a worker or retrying an approval, the dispatcher checks available memory, load per CPU, disk space on the worktree volume, and the pool's active worker count. Each admitted attempt reserves memory and load in a shared SQLite ledger. Later passes and other pools use the same ledger even before a worker appears in T3 or its resource use shows up in host metrics. The disk threshold still uses the measured free space on the pool's own worktree volume.
+
+A failed launch releases its reservation. A confirmed launch holds its resource reservation for the ramp-up window, including after T3 reports the thread. While the thread is missing from T3, its reservation also counts toward the pool's worker limit. The admission log shows measured and adjusted resources, the active reservation count, and any thresholds that blocked the launch.
+
+| `admission` option | CLI flag | Default |
+| --- | --- | --- |
+| `reservationMemoryMiB` | `--reservation-memory-mib` | 2048 MiB per launch |
+| `reservationLoadPercent` | `--reservation-load-percent` | 15 percentage points of load per CPU per launch |
+| `reservationTtlSeconds` | `--reservation-ttl-seconds` | 300 seconds |
+| `reservationPath` | `--reservation-path` | `~/.local/state/issue-pool-dispatcher/launches.sqlite` |
+
+The default path is shared by CLI and systemd user services running under the same account. If you override it, use the same absolute path on a local filesystem for pools that should share host capacity. The TTL also limits how long an abandoned attempt holds its reservation when the dispatcher exits before reporting a launch outcome. Set `admission: false` to disable host admission and reservations.
+
 ## Built-in signal collectors
 
 Enable signal intake by setting `intake.collectors` in `definePool`:

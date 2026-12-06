@@ -314,18 +314,41 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
   }
   const reclaimed = new Set<number>();
 
-  const admitLaunch = (number: number) => {
-    const unconfirmed = Arr.filter(
-      pending,
-      ({ number: slot, phase }) =>
-        phase === "starting" &&
-        !reclaimed.has(slot) &&
-        store.assignment(slot)?.phase === "starting",
-    ).length;
-    return attempts + unconfirmed >= maxWorkers
-      ? Effect.succeed(false)
-      : admission.admit(number, attempts + unconfirmed, startedThreads);
-  };
+  const withLaunch = (
+    number: number,
+    slot: number,
+    launch: Effect.Effect<string | null, PoolError>,
+    record: (threadId: string) => void = () => {},
+  ) =>
+    Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const unconfirmed = new Set(
+          pending
+            .filter(({ number: slot, phase }) =>
+              phase === "starting" &&
+              !reclaimed.has(slot) &&
+              store.assignment(slot)?.phase === "starting",
+            )
+            .map(({ number }) => number),
+        );
+        const occupied = attempts + unconfirmed.size;
+        if (occupied >= maxWorkers) return;
+        const admissionResult = yield* admission.admit(number, occupied, startedThreads, slot, unconfirmed);
+        if (admissionResult === false) return;
+        const reservation = admissionResult === true ? null : admissionResult;
+        let started: string | null = null;
+        yield* Effect.gen(function* () {
+          started = yield* restore(launch);
+          if (started === null) return;
+          startedThreads.add(started);
+          record(started);
+        }).pipe(
+          Effect.onExit(() => reservation === null
+            ? Effect.void
+            : started === null ? reservation.release : reservation.confirm(started)),
+        );
+      }),
+    );
 
   const numbers = new Set([
     ...Arr.map(
@@ -449,10 +472,12 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
       return;
     }
     if (yield* hasOtherOwner(number, event)) return;
-    if (!((yield* admitLaunch(number)) && store.reserveApprovalRetry(event, maxRetries))) return;
-    attempts += 1;
-    yield* runner.retryApproval(threadId, number, event);
-    startedThreads.add(threadId);
+    yield* withLaunch(number, -event, Effect.gen(function* () {
+      if (!store.reserveApprovalRetry(event, maxRetries)) return null;
+      attempts += 1;
+      yield* runner.retryApproval(threadId, number, event);
+      return threadId;
+    }));
   });
 
   const releaseHumanApproval = Effect.fn("IssuePool.releaseHumanApproval")(function* (
@@ -621,22 +646,27 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
       }
       return;
     }
-    if (!(yield* admitLaunch(number))) return;
+    yield* withLaunch(
+      number,
+      slot,
+      Effect.gen(function* () {
+        result.plannedAssignments.push(number);
+        if (!(assignment !== null || store.reserveAssignment(slot))) return null;
+        if (approval === null && !(yield* tracker.claim(number))) {
+          store.requireClaimCleanup(number);
+          yield* cleanClaim(number);
+          return null;
+        }
+        if (!store.reserveStart(slot)) return null;
 
-    result.plannedAssignments.push(number);
-    if (!(assignment !== null || store.reserveAssignment(slot))) return;
-    if (approval === null && !(yield* tracker.claim(number))) {
-      store.requireClaimCleanup(number);
-      yield* cleanClaim(number);
-      return;
-    }
-    if (!store.reserveStart(slot)) return;
-
-    attempts += 1;
-    const started = yield* runner.start(number, approval);
-    startedThreads.add(started);
-    store.recordThread(slot, started, number);
-    result.started.push(number);
+        attempts += 1;
+        return yield* runner.start(number, approval);
+      }),
+      (started) => {
+        store.recordThread(slot, started, number);
+        result.started.push(number);
+      },
+    );
   });
 
   for (const number of numbers) {

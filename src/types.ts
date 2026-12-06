@@ -104,6 +104,10 @@ export interface AdmissionLimits {
   readonly minMemoryMiB: number;
   readonly maxLoadPercent: number;
   readonly minDiskMiB: number;
+  readonly reservationMemoryMiB: number;
+  readonly reservationLoadPercent: number;
+  readonly reservationTtlSeconds: number;
+  readonly reservationPath?: string | undefined;
 }
 
 export interface AdmissionConfig {
@@ -111,6 +115,10 @@ export interface AdmissionConfig {
   readonly minMemoryMiB?: number | undefined;
   readonly maxLoadPercent?: number | undefined;
   readonly minDiskMiB?: number | undefined;
+  readonly reservationMemoryMiB?: number | undefined;
+  readonly reservationLoadPercent?: number | undefined;
+  readonly reservationTtlSeconds?: number | undefined;
+  readonly reservationPath?: string | undefined;
 }
 
 export interface SystemdConfig {
@@ -206,6 +214,9 @@ export const defaultAdmissionLimits: AdmissionLimits = {
   minMemoryMiB: 8192,
   maxLoadPercent: 75,
   minDiskMiB: 30720,
+  reservationMemoryMiB: 2048,
+  reservationLoadPercent: 15,
+  reservationTtlSeconds: 300,
 };
 
 export function resolveLabels(config: PoolConfig): ResolvedLabels {
@@ -234,12 +245,23 @@ export function resolveLabels(config: PoolConfig): ResolvedLabels {
   };
 }
 
-export function resolveAdmissionLimits(config: PoolConfig): AdmissionLimits | null {
-  if (config.admission === false) return null;
+export function resolveAdmissionLimits(
+  config: PoolConfig,
+  overrides?: AdmissionConfig,
+): AdmissionLimits | null {
+  const admission = config.admission;
+  if (admission === false) return null;
   return {
-    maxWorkers: config.admission?.maxWorkers ?? defaultAdmissionLimits.maxWorkers,
-    minMemoryMiB: config.admission?.minMemoryMiB ?? defaultAdmissionLimits.minMemoryMiB,
-    maxLoadPercent: config.admission?.maxLoadPercent ?? defaultAdmissionLimits.maxLoadPercent,
-    minDiskMiB: config.admission?.minDiskMiB ?? defaultAdmissionLimits.minDiskMiB,
+    maxWorkers: overrides?.maxWorkers ?? admission?.maxWorkers ?? defaultAdmissionLimits.maxWorkers,
+    minMemoryMiB: overrides?.minMemoryMiB ?? admission?.minMemoryMiB ?? defaultAdmissionLimits.minMemoryMiB,
+    maxLoadPercent: overrides?.maxLoadPercent ?? admission?.maxLoadPercent ?? defaultAdmissionLimits.maxLoadPercent,
+    minDiskMiB: overrides?.minDiskMiB ?? admission?.minDiskMiB ?? defaultAdmissionLimits.minDiskMiB,
+    reservationMemoryMiB:
+      overrides?.reservationMemoryMiB ?? admission?.reservationMemoryMiB ?? defaultAdmissionLimits.reservationMemoryMiB,
+    reservationLoadPercent:
+      overrides?.reservationLoadPercent ?? admission?.reservationLoadPercent ?? defaultAdmissionLimits.reservationLoadPercent,
+    reservationTtlSeconds:
+      overrides?.reservationTtlSeconds ?? admission?.reservationTtlSeconds ?? defaultAdmissionLimits.reservationTtlSeconds,
+    reservationPath: overrides?.reservationPath ?? admission?.reservationPath,
   };
 }

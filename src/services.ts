@@ -66,12 +66,19 @@ export class WorkerRunner extends Context.Service<WorkerRunner, WorkerRunnerShap
   "IssuePool/WorkerRunner",
 ) {}
 
+export interface LaunchReservation {
+  confirm(threadId: string): Effect.Effect<void, PoolError>;
+  readonly release: Effect.Effect<void, PoolError>;
+}
+
 export interface AdmissionControlShape {
   admit(
     issue: number,
     attempts: number,
     startedThreads: ReadonlySet<string>,
-  ): Effect.Effect<boolean, PoolError>;
+    slot?: number,
+    unconfirmedSlots?: ReadonlySet<number>,
+  ): Effect.Effect<boolean | LaunchReservation, PoolError>;
 }
 
 export class AdmissionControl extends Context.Service<AdmissionControl, AdmissionControlShape>()(

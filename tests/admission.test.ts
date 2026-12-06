@@ -1,0 +1,185 @@
+import * as BunServices from "@effect/platform-bun/BunServices";
+import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import { createAdmissionControl, readThreshold } from "../src/admission";
+import { runCli } from "../src/cli";
+import { defaultAdmissionLimits, resolveAdmissionLimits, type AdmissionLimits } from "../src/types";
+
+const dirs: string[] = [];
+const noThreads = new Set<string>();
+
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function fixture(overrides: Partial<AdmissionLimits> = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "issue-pool-admission-"));
+  dirs.push(dir);
+  const host = { now: 1_000, memMiB: 9_000, load: 2, workers: [] as string[] };
+  const log: string[] = [];
+  const control = (pool = "project-a", assignmentState = "state-a") => createAdmissionControl({
+    worktrees: dir,
+    pool,
+    assignmentState,
+    limits: { ...defaultAdmissionLimits, reservationPath: join(dir, "launches.sqlite"), ...overrides },
+    existingWorkers: Effect.sync(() => host.workers.map((id) => ({ id }))),
+    run: () => Effect.succeed("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/test 70000000 10000000 60000000 20% /\n"),
+    fs: FileSystem.makeNoop({
+      readFileString: () => Effect.sync(() => `MemAvailable: ${host.memMiB * 1024} kB\n`),
+      makeDirectory: () => Effect.void,
+    }),
+    probes: { now: () => host.now, loadavg: () => [host.load], availableParallelism: () => 4 },
+    log: (line) => log.push(line),
+  });
+  return { host, control, log };
+}
+
+test("subtracts host headroom within one pass and from a second pool sharing the ledger", async () => {
+  const { control, log } = fixture();
+  const firstPool = control();
+  const first = await Effect.runPromise(firstPool.admit(1, 0, noThreads));
+  expect(typeof first).toBe("object");
+  if (typeof first === "boolean") throw new Error("Missing reservation");
+  await Effect.runPromise(first.confirm("thread-a"));
+  expect(await Effect.runPromise(firstPool.admit(2, 1, new Set(["thread-a"])))).toBe(false);
+  expect(await Effect.runPromise(control("project-b").admit(3, 0, noThreads))).toBe(false);
+  expect(log.at(-1)).toContain('"active":0');
+  expect(log.at(-1)).toContain('"memoryMiB":6952');
+  expect(log.at(-1)).toContain('"loadPercent":65');
+  expect(log.at(-1)).toContain('"reservations":1');
+});
+
+test("releases a failed attempt and keeps confirmed reservations for a full ramp-up TTL", async () => {
+  const { control, host } = fixture({ reservationTtlSeconds: 10 });
+  const first = await Effect.runPromise(control().admit(1, 0, noThreads));
+  if (typeof first === "boolean") throw new Error("Missing reservation");
+  await Effect.runPromise(first.release);
+  const second = await Effect.runPromise(control().admit(2, 0, noThreads));
+  if (typeof second === "boolean") throw new Error("Missing reservation");
+
+  host.now = 10_000;
+  await Effect.runPromise(second.confirm("thread-a"));
+  host.now = 19_999;
+  host.workers = ["thread-a"];
+  expect(await Effect.runPromise(control().admit(3, 0, noThreads))).toBe(false);
+  host.now = 20_000;
+  expect(typeof await Effect.runPromise(control().admit(3, 0, noThreads))).toBe("object");
+});
+
+test("counts an unprojected launch across passes and deduplicates it once T3 reports it", async () => {
+  const { control, host } = fixture({ maxWorkers: 2 });
+  host.memMiB = 30_000;
+  host.load = 0;
+  host.workers = ["other"];
+  const first = await Effect.runPromise(control().admit(1, 0, noThreads));
+  if (typeof first === "boolean") throw new Error("Missing reservation");
+  await Effect.runPromise(first.confirm("thread-a"));
+
+  expect(await Effect.runPromise(control().admit(2, 0, noThreads))).toBe(false);
+  host.workers = ["thread-a"];
+  const next = await Effect.runPromise(control().admit(2, 0, noThreads));
+  if (typeof next === "boolean") throw new Error("Projected thread counted twice");
+  await Effect.runPromise(next.release);
+  host.workers = ["other"];
+  expect(typeof await Effect.runPromise(control().admit(3, 0, noThreads))).toBe("object");
+});
+
+test("deduplicates a reservation against local attempts and starting assignments", async () => {
+  const { control, host } = fixture();
+  host.memMiB = 30_000;
+  host.load = 0;
+  const first = await Effect.runPromise(control().admit(1, 0, noThreads, -123));
+  if (typeof first === "boolean") throw new Error("Missing reservation");
+  expect(await Effect.runPromise(
+    control("project-a", "other-state").admit(2, 1, noThreads, 2, new Set([-123])),
+  )).toBe(false);
+  const whileStarting = await Effect.runPromise(control().admit(2, 1, noThreads, 2, new Set([-123])));
+  if (typeof whileStarting === "boolean") throw new Error("Starting slot counted twice");
+  await Effect.runPromise(whileStarting.release);
+  await Effect.runPromise(first.confirm("thread-a"));
+  host.workers = ["thread-a"];
+  expect(typeof await Effect.runPromise(
+    control().admit(2, 1, new Set(["thread-a"])),
+  )).toBe("object");
+});
+
+test("concurrent dispatcher processes cannot both reserve identical measured load", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-pool-concurrent-"));
+  dirs.push(dir);
+  const admissionUrl = new URL("../src/admission.ts", import.meta.url).href;
+  const typesUrl = new URL("../src/types.ts", import.meta.url).href;
+  const script = `
+    import * as Effect from "effect/Effect";
+    import * as FileSystem from "effect/FileSystem";
+    import { createAdmissionControl } from ${JSON.stringify(admissionUrl)};
+    import { defaultAdmissionLimits } from ${JSON.stringify(typesUrl)};
+    const [path, pool] = Bun.argv.slice(-2);
+    const control = createAdmissionControl({
+      worktrees: "/tmp",
+      pool,
+      limits: { ...defaultAdmissionLimits, reservationPath: path },
+      existingWorkers: Effect.succeed([]),
+      run: () => Effect.succeed("/dev/test 70000000 10000000 60000000 20% /"),
+      fs: FileSystem.makeNoop({
+        readFileString: () => Effect.succeed("MemAvailable: 30720000 kB"),
+        makeDirectory: () => Effect.void,
+      }),
+      probes: { now: () => 1_000, loadavg: () => [2.4], availableParallelism: () => 4 },
+      log: () => {},
+    });
+    const admitted = await Effect.runPromise(control.admit(1, 0, new Set()));
+    console.log(admitted === false ? "blocked" : "admitted");
+  `;
+  const decisions = await Promise.all(["project-a", "project-b"].map(async (pool) => {
+    const child = Bun.spawn([process.execPath, "-e", script, join(dir, "launches.sqlite"), pool], {
+      stdout: "pipe",
+    });
+    const [decision, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+    expect(code).toBe(0);
+    return decision.trim();
+  }));
+  expect(decisions.sort()).toEqual(["admitted", "blocked"]);
+}, 20_000);
+
+test("resolves reservation defaults, config and CLI overrides", async () => {
+  const config = { repo: "Acme/App", labels: [], worker: { title: () => "", brief: () => "" } };
+  expect(resolveAdmissionLimits(config)).toEqual(defaultAdmissionLimits);
+  const flag = await Effect.runPromise(readThreshold("reservation-ttl-seconds", "42"));
+  expect(resolveAdmissionLimits({
+    ...config,
+    admission: { reservationTtlSeconds: 90, reservationMemoryMiB: 4096 },
+  }, { reservationTtlSeconds: flag })).toMatchObject({
+    reservationTtlSeconds: 42, reservationMemoryMiB: 4096, reservationLoadPercent: 15,
+  });
+  expect(resolveAdmissionLimits({ ...config, admission: false }, { reservationTtlSeconds: flag })).toBeNull();
+  for (const value of ["0", "-1", "1.5", "1e2", "99999999999999999"]) {
+    await expect(Effect.runPromise(readThreshold("reservation-ttl-seconds", value))).rejects.toThrow(
+      "--reservation-ttl-seconds must be a positive integer",
+    );
+  }
+});
+
+test("the run CLI accepts reservation flags and validates numeric values", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "issue-pool-cli-"));
+  dirs.push(dir);
+  const config = join(dir, "issue-pool.config.ts");
+  writeFileSync(config, 'export default { repo: "Acme/App", labels: [], worker: { title: () => "", brief: () => "" } };');
+  const args = ["run", "--apply", "--config", config];
+  const run = (flags: string[]) => Effect.runPromise(runCli([...args, ...flags]).pipe(
+    Effect.scoped,
+    Effect.provide(BunServices.layer),
+  ));
+  await expect(run(["--reservation-ttl-seconds", "0"])).rejects.toThrow(
+    "--reservation-ttl-seconds must be a positive integer",
+  );
+  await expect(run([
+    "--reservation-ttl-seconds", "60",
+    "--reservation-memory-mib", "2048",
+    "--reservation-load-percent", "15",
+    "--reservation-path", join(dir, "launches.sqlite"),
+  ])).rejects.toThrow("--apply requires --state");
+});

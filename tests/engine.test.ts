@@ -8,14 +8,15 @@ import { runPool } from "../src/runner";
 import { AdmissionControl, CommandRunner, IssueTracker, WorkerRunner } from "../src/services";
 import { describe, expect, test } from "bun:test";
 import * as Effect from "effect/Effect";
-import { alwaysAdmit } from "../src/admission";
+import * as FileSystem from "effect/FileSystem";
+import { alwaysAdmit, createAdmissionControl } from "../src/admission";
 import { feedbackCommentIds } from "../src/dedup";
 import { runPass } from "../src/engine";
 import { PoolError } from "../src/errors";
 import { sourceMarker } from "../src/protocol";
 import type { AdmissionControlShape, ApprovalEvidence, IssueTrackerShape, WorkerRunnerShape } from "../src/services";
 import { PoolStore } from "../src/store";
-import { definePool, type Signal, type TrackedIssue } from "../src/types";
+import { defaultAdmissionLimits, definePool, type Signal, type TrackedIssue } from "../src/types";
 
 const baseConfig = definePool({
   repo: "Acme/App",
@@ -523,6 +524,69 @@ describe("runPass", () => {
     store.close();
   });
 });
+
+test.each(["success", "claim", "start", "retry success", "retry failure"] as const)(
+  "a %s attempt accounts for host headroom before the next issue",
+  async (outcome) => {
+    const dir = mkdtempSync(join(tmpdir(), "issue-pool-launch-"));
+    const store = new PoolStore(":memory:", 1);
+    try {
+      const isRetry = outcome === "retry success" || outcome === "retry failure";
+      const tracker = makeFakeTracker([
+        makeIssue({ number: 1, approval: isRetry }),
+        makeIssue({ number: 2 }),
+      ]);
+      if (isRetry) {
+        tracker.approvalEvents.set(1, 101);
+        store.saveApprovalRequest(101, 1);
+        store.recordThread(-101, "approval", 1);
+      }
+      const fake = makeFakeRunner();
+      if (isRetry) fake.finishedThreads.add("approval");
+      const runner: WorkerRunnerShape = {
+        ...fake,
+        start: (issue, approval) => outcome === "start" && issue === 1
+          ? Effect.fail(PoolError.make({ message: "Failed to start worker" }))
+          : fake.start(issue, approval),
+        retryApproval: outcome === "retry failure"
+          ? () => Effect.fail(PoolError.make({ message: "Failed to retry approval" }))
+          : fake.retryApproval,
+      };
+      const admission = createAdmissionControl({
+        worktrees: dir,
+        limits: { ...defaultAdmissionLimits, reservationPath: join(dir, "launches.sqlite") },
+        existingWorkers: Effect.succeed([]),
+        run: () => Effect.succeed("/dev/test 70000000 10000000 60000000 20% /\n"),
+        fs: FileSystem.makeNoop({
+          readFileString: () => Effect.succeed("MemAvailable: 9216000 kB\n"),
+          makeDirectory: () => Effect.void,
+        }),
+        probes: { now: () => 1_000, loadavg: () => [0], availableParallelism: () => 4 },
+        log: () => {},
+      });
+      const result = await Effect.runPromise(runPass({
+        apply: true,
+        config: baseConfig,
+        store,
+        tracker: {
+          ...tracker,
+          claim: (issue) => outcome === "claim" && issue === 1 ? Effect.succeed(false) : tracker.claim(issue),
+        },
+        runner,
+        admission,
+        fetchMain: () => Effect.void,
+      }));
+      expect(result.started).toEqual(outcome === "success" ? [1] : outcome === "retry success" ? [] : [2]);
+      if (outcome === "retry success") expect(fake.retried).toHaveLength(1);
+      if (outcome === "start" || outcome === "retry failure") {
+        expect(result.failures.map(({ issue }) => issue)).toEqual([1]);
+      }
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 test("apply caps starts and approval retries with host admission disabled", async () => {
   const store = new PoolStore(":memory:", 1);

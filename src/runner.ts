@@ -162,29 +162,25 @@ export const runPool = Effect.fn("IssuePool.runPool")(function* ({
         hasWorkerBinding: (issue, threadId) => store.hasWorkerBinding(issue, threadId),
       });
 
-  const baseLimits = resolveAdmissionLimits(config);
-  const limits =
-    baseLimits === null
-      ? null
-      : {
-          maxWorkers: maxWorkersOverride ?? admissionOverrides?.maxWorkers ?? baseLimits.maxWorkers,
-          minMemoryMiB: admissionOverrides?.minMemoryMiB ?? baseLimits.minMemoryMiB,
-          maxLoadPercent: admissionOverrides?.maxLoadPercent ?? baseLimits.maxLoadPercent,
-          minDiskMiB: admissionOverrides?.minDiskMiB ?? baseLimits.minDiskMiB,
-        };
-
+  const limits = resolveAdmissionLimits(config, {
+    ...admissionOverrides,
+    maxWorkers: maxWorkersOverride ?? admissionOverrides?.maxWorkers,
+  });
   const providedAdmission = yield* Effect.serviceOption(AdmissionControl);
-  const admission = Option.getOrElse(providedAdmission, () =>
-    limits === null
-      ? alwaysAdmit
-      : createAdmissionControl({
-          worktrees: project.worktrees,
-          limits,
-          existingWorkers: activePoolWorkers(project, config.branchPrefix ?? "issue-pool"),
-          run,
-          fs,
-        }),
-  );
+  let admission = Option.getOrElse(providedAdmission, () => alwaysAdmit);
+  if (Option.isNone(providedAdmission) && limits !== null && apply && statePath !== undefined) {
+    const registry = yield* fs.realPath(project.registry);
+    const assignmentState = yield* fs.realPath(statePath);
+    admission = createAdmissionControl({
+      worktrees: project.worktrees,
+      pool: JSON.stringify([registry, project.id, config.branchPrefix ?? "issue-pool"]),
+      assignmentState,
+      limits,
+      existingWorkers: activePoolWorkers(project, config.branchPrefix ?? "issue-pool"),
+      run,
+      fs,
+    });
+  }
 
   const baseBranch = config.baseBranch ?? "main";
   const result = yield* runPass({

@@ -1,16 +1,18 @@
-import { availableParallelism, loadavg } from "node:os";
-import * as Arr from "effect/Array";
+import { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
+import { closeSync, openSync } from "node:fs";
+import { availableParallelism, homedir, loadavg } from "node:os";
+import { dirname, isAbsolute, join } from "node:path";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-import * as Schema from "effect/Schema";
 import { PoolError } from "./errors";
-import type { AdmissionControlShape } from "./services";
+import type { AdmissionControlShape, LaunchReservation } from "./services";
 import type { AdmissionLimits, Command } from "./types";
 
 const positiveInteger = /^[1-9][0-9]*$/;
 const availableMemory = /^MemAvailable:\s+(\d+) kB$/m;
 const freeDisk = /^\S+\s+\d+\s+\d+\s+(\d+)\s+\d+%\s/m;
-const encodeLog = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+
 
 export const readThreshold = Effect.fn("IssuePool.readThreshold")(function* (
   flag: string,
@@ -23,10 +25,19 @@ export const readThreshold = Effect.fn("IssuePool.readThreshold")(function* (
   return number;
 });
 
+interface HostProbes {
+  readonly loadavg: () => readonly number[];
+  readonly availableParallelism: () => number;
+  readonly now: () => number;
+}
+
+const systemProbes: HostProbes = { loadavg, availableParallelism, now: Date.now };
+
 const measureHost = Effect.fn("IssuePool.measureHost")(function* (
   worktrees: string,
   run: Command,
   fs: FileSystem.FileSystem,
+  probes: HostProbes,
 ) {
   const meminfo = yield* fs.readFileString("/proc/meminfo");
   const memoryMiB = Number(availableMemory.exec(meminfo)?.[1]) / 1024;
@@ -38,56 +49,167 @@ const measureHost = Effect.fn("IssuePool.measureHost")(function* (
   if (!Number.isFinite(diskMiB)) {
     return yield* PoolError.make({ message: "Missing available space on the T3 worktree volume" });
   }
+  const loadPercent = (100 * (probes.loadavg()[0] ?? Number.POSITIVE_INFINITY)) /
+    probes.availableParallelism();
+  if (!Number.isFinite(loadPercent) || loadPercent < 0) {
+    return yield* PoolError.make({ message: "Invalid host load" });
+  }
   return {
     memoryMiB,
     diskMiB,
-    loadPercent: (100 * (loadavg()[0] ?? Number.POSITIVE_INFINITY)) / availableParallelism(),
+    loadPercent,
   };
 });
 
+interface ReservationRow {
+  id: string;
+  pool: string;
+  assignmentState: string | null;
+  slot: number | null;
+  memoryMiB: number;
+  loadPercent: number;
+  threadId: string | null;
+  observed: number;
+}
+
+function withLedger<A>(path: string, operation: (db: Database) => A): Effect.Effect<A, PoolError> {
+  return Effect.try({
+    try: () => {
+      closeSync(openSync(path, "a", 0o600));
+      const db = new Database(path, { strict: true });
+      try {
+        db.exec("PRAGMA busy_timeout = 5000");
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS launch_reservation (
+            id TEXT PRIMARY KEY NOT NULL,
+            pool TEXT NOT NULL,
+            assignmentState TEXT,
+            slot INTEGER,
+            memoryMiB INTEGER NOT NULL,
+            loadPercent INTEGER NOT NULL,
+            expiresAt INTEGER NOT NULL,
+            threadId TEXT,
+            observed INTEGER NOT NULL DEFAULT 0
+          ) STRICT
+        `);
+        return db.transaction(() => operation(db)).immediate();
+      } finally {
+        db.close();
+      }
+    },
+    catch: () => PoolError.make({ message: `Unable to update launch reservations at ${path}` }),
+  });
+}
+
 export function createAdmissionControl({
   worktrees,
+  pool = worktrees,
+  assignmentState = null,
   limits,
   existingWorkers,
   run,
   fs,
+  probes = systemProbes,
   log = (line) => {
     process.stderr.write(`${line}\n`);
   },
 }: {
   readonly worktrees: string;
+  readonly pool?: string;
+  readonly assignmentState?: string | null;
   readonly limits: AdmissionLimits;
   readonly existingWorkers: Effect.Effect<ReadonlyArray<{ readonly id: string }>, PoolError>;
   readonly run: Command;
   readonly fs: FileSystem.FileSystem;
+  readonly probes?: HostProbes;
   readonly log?: (line: string) => void;
 }): AdmissionControlShape {
+  const path = limits.reservationPath ?? join(homedir(), ".local", "state", "issue-pool-dispatcher", "launches.sqlite");
+  const ttlMs = limits.reservationTtlSeconds * 1000;
+
   return {
     admit: Effect.fn("IssuePool.admission")(function* (
       issue: number,
       attempts: number,
       startedThreads: ReadonlySet<string>,
+      slot?: number,
+      unconfirmedSlots?: ReadonlySet<number>,
     ) {
-      const workers = yield* existingWorkers;
-      const active = Arr.filter(workers, ({ id }) => !startedThreads.has(id)).length + attempts;
-      const host = yield* measureHost(worktrees, run, fs).pipe(
+      if (!isAbsolute(path)) {
+        return yield* PoolError.make({ message: "The launch reservation path must be absolute" });
+      }
+      if (![limits.reservationMemoryMiB, limits.reservationLoadPercent, ttlMs].every(
+        (value) => Number.isSafeInteger(value) && value > 0,
+      )) {
+        return yield* PoolError.make({ message: "Launch reservation estimates and TTL must be positive integers" });
+      }
+      yield* fs.makeDirectory(dirname(path), { recursive: true, mode: 0o700 }).pipe(
+        Effect.mapError(() => PoolError.make({ message: `Unable to create the launch reservation directory for ${path}` })),
+      );
+      const workers = new Set((yield* existingWorkers).map(({ id }) => id));
+      const host = yield* measureHost(worktrees, run, fs, probes).pipe(
         Effect.mapError(() => PoolError.make({ message: "Unable to measure host resources" })),
       );
-      const checks = [
-        { reason: "worker limit", crossed: active >= limits.maxWorkers },
-        { reason: "memory", crossed: host.memoryMiB < limits.minMemoryMiB },
-        { reason: "load", crossed: host.loadPercent >= limits.maxLoadPercent },
-        { reason: "disk", crossed: host.diskMiB < limits.minDiskMiB },
-      ];
-      const blocked = Arr.map(
-        Arr.filter(checks, ({ crossed }) => crossed),
-        ({ reason }) => reason,
-      );
-      const encoded = yield* encodeLog({ issue, active, host, limits, blocked }).pipe(
-        Effect.mapError(() => PoolError.make({ message: "Unable to encode admission decision" })),
-      );
-      log(`issue-pool admission ${encoded}`);
-      return blocked.length === 0;
+      const id = randomUUID();
+      const identity = [id, pool, assignmentState, slot ?? null, limits.reservationMemoryMiB, limits.reservationLoadPercent] as const;
+      const decision = yield* withLedger(path, (db) => {
+        const now = probes.now();
+        db.run("DELETE FROM launch_reservation WHERE expiresAt <= ?", [now]);
+        const reservations = db.query<ReservationRow, []>("SELECT * FROM launch_reservation").all();
+        const effective = { ...host };
+        const projected = new Set(workers);
+        for (const threadId of startedThreads) projected.delete(threadId);
+        const unprojected = new Set<string>();
+        for (const reservation of reservations) {
+          effective.memoryMiB -= reservation.memoryMiB;
+          effective.loadPercent += reservation.loadPercent;
+          if (reservation.pool !== pool) continue;
+          const { threadId } = reservation;
+          const countedByAssignment = assignmentState !== null &&
+            reservation.assignmentState === assignmentState &&
+            reservation.slot !== null && unconfirmedSlots?.has(reservation.slot);
+          if (threadId !== null && workers.has(threadId) && reservation.observed === 0) {
+            db.run("UPDATE launch_reservation SET observed = 1 WHERE id = ?", [reservation.id]);
+          }
+          if (countedByAssignment) {
+            if (threadId !== null) projected.delete(threadId);
+          } else if (threadId === null) {
+            unprojected.add(reservation.id);
+          } else if (reservation.observed === 0 && !workers.has(threadId) && !startedThreads.has(threadId)) {
+            unprojected.add(threadId);
+          }
+        }
+        effective.memoryMiB = Math.max(0, effective.memoryMiB);
+        const active = projected.size + attempts + unprojected.size;
+        const blocked = [
+          { reason: "worker limit", crossed: active >= limits.maxWorkers },
+          { reason: "memory", crossed: effective.memoryMiB < limits.minMemoryMiB },
+          { reason: "load", crossed: effective.loadPercent >= limits.maxLoadPercent },
+          { reason: "disk", crossed: effective.diskMiB < limits.minDiskMiB },
+        ].filter(({ crossed }) => crossed).map(({ reason }) => reason);
+        if (blocked.length === 0) {
+          db.run(`
+            INSERT INTO launch_reservation (id, pool, assignmentState, slot, memoryMiB, loadPercent, expiresAt)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+          `, [...identity, now + ttlMs]);
+        }
+        return { issue, active, host, effective, limits, reservations: reservations.length, blocked };
+      });
+      log(`issue-pool admission ${JSON.stringify(decision)}`);
+      if (decision.blocked.length > 0) return false;
+
+      return {
+        confirm: (threadId) => withLedger(path, (db) => {
+          db.run(`
+            INSERT INTO launch_reservation (id, pool, assignmentState, slot, memoryMiB, loadPercent, expiresAt, threadId)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET expiresAt = excluded.expiresAt, threadId = excluded.threadId
+          `, [...identity, probes.now() + ttlMs, threadId]);
+        }),
+        release: withLedger(path, (db) => {
+          db.run("DELETE FROM launch_reservation WHERE id = ? AND threadId IS NULL", [id]);
+        }),
+      } satisfies LaunchReservation;
     }),
   };
 }
