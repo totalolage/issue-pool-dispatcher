@@ -94,12 +94,12 @@ test("deduplicates a reservation against local attempts and starting assignments
   const { control, host } = fixture();
   host.memMiB = 30_000;
   host.load = 0;
-  const first = await Effect.runPromise(control().admit(1, 0, noThreads, -123));
+  const first = await Effect.runPromise(control().admit(1, 0, noThreads, { slot: -123 }));
   if (typeof first === "boolean") throw new Error("Missing reservation");
   expect(await Effect.runPromise(
-    control("project-a", "other-state").admit(2, 1, noThreads, 2, new Set([-123])),
+    control("project-a", "other-state").admit(2, 1, noThreads, { slot: 2, unconfirmedSlots: new Set([-123]) }),
   )).toBe(false);
-  const whileStarting = await Effect.runPromise(control().admit(2, 1, noThreads, 2, new Set([-123])));
+  const whileStarting = await Effect.runPromise(control().admit(2, 1, noThreads, { slot: 2, unconfirmedSlots: new Set([-123]) }));
   if (typeof whileStarting === "boolean") throw new Error("Starting slot counted twice");
   await Effect.runPromise(whileStarting.release);
   await Effect.runPromise(first.confirm("thread-a"));

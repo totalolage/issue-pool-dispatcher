@@ -71,6 +71,12 @@ export interface LaunchReservation {
   readonly release: Effect.Effect<void, PoolError>;
 }
 
+export interface LaunchContext {
+  readonly slot: number;
+  readonly unconfirmedSlots?: ReadonlySet<number>;
+  readonly recordedThread?: (slot: number) => string | null | undefined;
+}
+
 export interface AdmissionControlShape {
   bindRecovered?(slot: number, threadId: string): Effect.Effect<void, PoolError>;
 
@@ -78,8 +84,7 @@ export interface AdmissionControlShape {
     issue: number,
     attempts: number,
     startedThreads: ReadonlySet<string>,
-    slot?: number,
-    unconfirmedSlots?: ReadonlySet<number>,
+    launch?: LaunchContext,
   ): Effect.Effect<boolean | LaunchReservation, PoolError>;
 }
 

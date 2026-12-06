@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { PoolError } from "./errors";
-import type { AdmissionControlShape, LaunchReservation } from "./services";
+import type { AdmissionControlShape, LaunchContext, LaunchReservation } from "./services";
 import { defaultAdmissionLimits, type AdmissionLimits, type Command } from "./types";
 
 const positiveInteger = /^[1-9][0-9]*$/;
@@ -151,8 +151,7 @@ export function createAdmissionControl({
       issue: number,
       attempts: number,
       startedThreads: ReadonlySet<string>,
-      slot?: number,
-      unconfirmedSlots?: ReadonlySet<number>,
+      launch?: LaunchContext,
     ) {
       if (![memoryMiB, loadPercent, ttlMs].every(
         (value) => Number.isSafeInteger(value) && value > 0,
@@ -171,7 +170,7 @@ export function createAdmissionControl({
         Effect.mapError(() => PoolError.make({ message: "Unable to measure host resources" })),
       );
       const id = randomUUID();
-      const identity = [id, pool, assignmentState, slot ?? null, memoryMiB, loadPercent] as const;
+      const identity = [id, pool, assignmentState, launch?.slot ?? null, memoryMiB, loadPercent] as const;
       const decision = yield* withLedger(path, (db) => {
         const now = probes.now();
         db.run("DELETE FROM launch_reservation WHERE expiresAt <= ?", [now]);
@@ -184,10 +183,17 @@ export function createAdmissionControl({
           effective.memoryMiB -= reservation.memoryMiB;
           effective.loadPercent += reservation.loadPercent;
           if (reservation.pool !== pool) continue;
-          const { threadId } = reservation;
-          const countedByAssignment = assignmentState !== null &&
-            reservation.assignmentState === assignmentState &&
-            reservation.slot !== null && unconfirmedSlots?.has(reservation.slot);
+          const localSlot = assignmentState !== null && reservation.assignmentState === assignmentState
+            ? reservation.slot
+            : null;
+          let { threadId } = reservation;
+          if (threadId === null && localSlot !== null) {
+            threadId = launch?.recordedThread?.(localSlot) || null;
+            if (threadId !== null) {
+              db.run("UPDATE launch_reservation SET threadId = ? WHERE id = ?", [threadId, reservation.id]);
+            }
+          }
+          const countedByAssignment = localSlot !== null && launch?.unconfirmedSlots?.has(localSlot);
           if (threadId !== null && workers.has(threadId) && reservation.observed === 0) {
             db.run("UPDATE launch_reservation SET observed = 1 WHERE id = ?", [reservation.id]);
           }

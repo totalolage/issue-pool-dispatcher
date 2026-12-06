@@ -525,7 +525,7 @@ describe("runPass", () => {
   });
 });
 
-test.each(["success", "claim", "reserve start", "start", "retry success", "retry failure", "adoption"] as const)(
+test.each(["success", "claim", "reserve start", "start", "retry success", "retry failure", "adoption", "saved assignment"] as const)(
   "admission and cleanup before the next issue (%s)",
   async (outcome) => {
     const dir = mkdtempSync(join(tmpdir(), "issue-pool-launch-"));
@@ -533,8 +533,9 @@ test.each(["success", "claim", "reserve start", "start", "retry success", "retry
     try {
       const isRetry = outcome === "retry success" || outcome === "retry failure";
       const adopting = outcome === "adoption";
+      const recovering = adopting || outcome === "saved assignment";
       const tracker = makeFakeTracker([
-        makeIssue({ number: 1, approval: isRetry }),
+        ...(outcome === "saved assignment" ? [] : [makeIssue({ number: 1, approval: isRetry })]),
         makeIssue({ number: 2 }),
       ]);
       if (isRetry) {
@@ -549,6 +550,7 @@ test.each(["success", "claim", "reserve start", "start", "retry success", "retry
         store.reserveStart(1);
         fake.existingThreads.set("1:work", "recovered");
       }
+      if (outcome === "saved assignment") store.recordThread(1, "recovered", 1);
       if (outcome === "reserve start") {
         const reserveStart = store.reserveStart.bind(store);
         store.reserveStart = (slot) => slot !== 1 && reserveStart(slot);
@@ -562,23 +564,24 @@ test.each(["success", "claim", "reserve start", "start", "retry success", "retry
           ? () => Effect.fail(PoolError.make({ message: "Failed to retry approval" }))
           : fake.retryApproval,
       };
+      const decisions: string[] = [];
       const admission = createAdmissionControl({
         worktrees: dir,
         limits: { ...defaultAdmissionLimits, reservationPath: join(dir, "launches.sqlite") },
         assignmentState: "pool-state",
-        existingWorkers: Effect.succeed(adopting ? [{ id: "recovered" }] : []),
+        existingWorkers: Effect.succeed(recovering ? [{ id: "recovered" }] : []),
         run: () => Effect.succeed("/dev/test 70000000 10000000 60000000 20% /\n"),
         fs: FileSystem.makeNoop({
           readFileString: () => Effect.succeed(
-            adopting ? "MemAvailable: 30720000 kB\n" : "MemAvailable: 9216000 kB\n",
+            recovering ? "MemAvailable: 30720000 kB\n" : "MemAvailable: 9216000 kB\n",
           ),
           makeDirectory: () => Effect.void,
         }),
         probes: { now: () => 1_000, loadavg: () => [0], availableParallelism: () => 4 },
-        log: () => {},
+        log: (line) => decisions.push(line),
       });
-      if (adopting) {
-        const reservation = await Effect.runPromise(admission.admit(1, 0, new Set(), 1));
+      if (recovering) {
+        const reservation = await Effect.runPromise(admission.admit(1, 0, new Set(), { slot: 1 }));
         if (typeof reservation === "boolean") throw new Error("Missing reservation");
       }
       const result = await Effect.runPromise(runPass({
@@ -596,6 +599,11 @@ test.each(["success", "claim", "reserve start", "start", "retry success", "retry
       expect(result.started).toEqual(outcome === "success" ? [1] : outcome === "retry success" ? [] : [2]);
       if (outcome === "retry success") expect(fake.retried).toHaveLength(1);
       if (adopting) expect(result.adopted).toEqual([1]);
+      if (recovering) {
+        expect(decisions.at(-1)).toContain('"active":1');
+        expect(decisions.at(-1)).toContain('"memoryMiB":27952');
+        expect(decisions.at(-1)).toContain('"loadPercent":15');
+      }
       if (outcome === "start" || outcome === "retry failure") {
         expect(result.failures.map(({ issue }) => issue)).toEqual([1]);
       }

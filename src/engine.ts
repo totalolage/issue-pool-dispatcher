@@ -1,6 +1,7 @@
 import * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Order from "effect/Order";
 import * as Schema from "effect/Schema";
 import { feedbackCommentIds, findCoveredIssues, groupIssues } from "./dedup";
@@ -333,20 +334,21 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
         );
         const occupied = attempts + unconfirmed.size;
         if (occupied >= maxWorkers) return;
-        const admissionResult = yield* admission.admit(number, occupied, startedThreads, slot, unconfirmed);
+        const admissionResult = yield* admission.admit(number, occupied, startedThreads, {
+          slot,
+          unconfirmedSlots: unconfirmed,
+          recordedThread: (slot) => store.assignment(slot)?.threadId,
+        });
         if (admissionResult === false) return;
         const reservation = admissionResult === true ? null : admissionResult;
-        let started: string | null = null;
-        yield* Effect.gen(function* () {
-          started = yield* restore(launch);
-          if (started === null) return;
-          startedThreads.add(started);
-          record(started);
-        }).pipe(
-          Effect.onExit(() => reservation === null
-            ? Effect.void
-            : started === null ? reservation.release : reservation.confirm(started)),
+        const started = yield* restore(launch).pipe(
+          Effect.onExit((exit) => {
+            if (!Exit.isSuccess(exit) || exit.value === null) return reservation?.release ?? Effect.void;
+            startedThreads.add(exit.value);
+            return reservation?.confirm(exit.value) ?? Effect.void;
+          }),
         );
+        if (started !== null) record(started);
       }),
     );
 
