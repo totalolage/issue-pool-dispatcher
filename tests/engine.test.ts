@@ -525,7 +525,7 @@ describe("runPass", () => {
   });
 });
 
-test.each(["success", "claim", "expired claim", "reserve start", "start", "retry success", "retry failure", "expired retry", "adoption", "saved assignment"] as const)(
+test.each(["success", "claim", "expired claim", "reserve start", "start", "unknown start", "retry success", "retry failure", "expired retry", "adoption", "saved assignment"] as const)(
   "admission and cleanup before the next issue (%s)",
   async (outcome) => {
     const dir = mkdtempSync(join(tmpdir(), "issue-pool-launch-"));
@@ -574,9 +574,15 @@ test.each(["success", "claim", "expired claim", "reserve start", "start", "retry
       });
       const runner: WorkerRunnerShape = {
         ...fake,
-        start: (issue, approval) => outcome === "start" && issue === 1
-          ? Effect.fail(PoolError.make({ message: "Failed to start worker" }))
-          : fake.start(issue, approval),
+        start: (issue, approval) => {
+          if (issue === 1 && outcome === "unknown start") {
+            return fake.start(issue, approval).pipe(
+              Effect.andThen(Effect.fail(PoolError.make({ message: "Lost launch result", outcomeUnknown: true }))),
+            );
+          }
+          if (issue === 1 && outcome === "start") return Effect.fail(PoolError.make({ message: "Failed to start worker" }));
+          return fake.start(issue, approval);
+        },
         retryApproval: outcome === "retry failure"
           ? () => Effect.gen(function* () {
               const overlapping = yield* admission.admit(2, 0, new Set(), {
@@ -600,7 +606,7 @@ test.each(["success", "claim", "expired claim", "reserve start", "start", "retry
         const reservation = await Effect.runPromise(admission.admit(1, 0, new Set(), { slot: 1 }));
         if (typeof reservation === "boolean") throw new Error("Missing reservation");
       }
-      const result = await Effect.runPromise(runPass({
+      const options = {
         apply: true,
         config: baseConfig,
         store,
@@ -616,13 +622,21 @@ test.each(["success", "claim", "expired claim", "reserve start", "start", "retry
         runner,
         admission: outcome === "expired retry" ? {
           ...admission,
-          admit: (...args) => admission.admit(...args).pipe(Effect.tap(() => Effect.sync(() => {
+          admit: (...args: Parameters<AdmissionControlShape["admit"]>) => admission.admit(...args).pipe(Effect.tap(() => Effect.sync(() => {
             if (args[3]?.slot === -101) now = 301_000;
           }))),
         } : admission,
         fetchMain: () => Effect.void,
-      }));
-      expect(result.started).toEqual(outcome === "success" ? [1] : outcome === "retry success" ? [] : [2]);
+      } satisfies Parameters<typeof runPass>[0];
+      const result = await Effect.runPromise(runPass(options));
+      expect(result.started).toEqual(outcome === "success" ? [1] : outcome === "retry success" || outcome === "unknown start" ? [] : [2]);
+      if (outcome === "unknown start") {
+        expect(result.failures.map(({ reason }) => reason)).toEqual(["Lost launch result"]);
+        const recovered = await Effect.runPromise(runPass(options));
+        expect(recovered.adopted).toEqual([1]);
+        expect(recovered.started).toEqual([]);
+        expect(decisions.at(-1)).toContain('"memoryMiB":6952');
+      }
       if (outcome === "retry success") expect(fake.retried).toHaveLength(1);
       if (outcome === "expired retry") {
         expect(fake.retried).toEqual([]);

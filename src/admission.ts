@@ -74,7 +74,6 @@ interface ReservationRow {
   memoryMiB: number;
   loadPercent: number;
   threadId: string | null;
-  observed: number;
 }
 
 function withLedger<A>(path: string, operation: (db: Database) => A): Effect.Effect<A, PoolError> {
@@ -167,10 +166,10 @@ export function createAdmissionControl({
       }
       yield* prepareLedger;
       // Only observations recorded before this worker snapshot can explain a missing thread.
-      const previouslyObserved = yield* withLedger(path, (db) =>
-        new Set(db.query<{ id: string }, [string]>(
-          "SELECT id FROM launch_reservation WHERE pool = ? AND observed = 1",
-        ).all(pool).map(({ id }) => id)),
+      const confirmedSnapshot = yield* withLedger(path, (db) =>
+        new Map(db.query<{ id: string; observed: number }, [string]>(
+          "SELECT id, observed FROM launch_reservation WHERE pool = ? AND confirmed = 1",
+        ).all(pool).map(({ id, observed }) => [id, observed])),
       );
       const workers = new Set((yield* existingWorkers).map(({ id }) => id));
       const host = yield* measureHost(worktrees, run, fs, probes).pipe(
@@ -209,14 +208,14 @@ export function createAdmissionControl({
             }
           }
           const countedByAssignment = localSlot !== null && launch?.unconfirmedSlots?.has(localSlot);
-          if (threadId !== null && workers.has(threadId) && reservation.observed === 0) {
+          if (threadId !== null && workers.has(threadId) && confirmedSnapshot.get(reservation.id) === 0) {
             db.run("UPDATE launch_reservation SET observed = 1 WHERE id = ?", [reservation.id]);
           }
           if (countedByAssignment) {
             if (threadId !== null) projected.delete(threadId);
           } else if (threadId === null) {
             unprojected.add(reservation.id);
-          } else if (!previouslyObserved.has(reservation.id) && !workers.has(threadId) && !startedThreads.has(threadId)) {
+          } else if (confirmedSnapshot.get(reservation.id) !== 1 && !workers.has(threadId) && !startedThreads.has(threadId)) {
             unprojected.add(threadId);
           }
         }
@@ -264,6 +263,11 @@ export function createAdmissionControl({
             ON CONFLICT(id) DO UPDATE SET expiresAt = excluded.expiresAt,
               threadId = excluded.threadId, confirmed = excluded.confirmed
           `, [...identity, probes.now() + ttlMs, threadId]);
+        }),
+        retain: withLedger(path, (db) => {
+          db.run("UPDATE launch_reservation SET expiresAt = max(expiresAt, ?) WHERE id = ?", [
+            probes.now() + ttlMs, id,
+          ]);
         }),
         release: withLedger(path, (db) => {
           db.run("DELETE FROM launch_reservation WHERE id = ? AND confirmed = 0", [id]);

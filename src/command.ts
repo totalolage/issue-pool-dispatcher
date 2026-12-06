@@ -24,17 +24,22 @@ export const runCommand: Command = Effect.fn("IssuePool.runCommand")(function* (
       }),
     catch: failed,
   });
+  const unconfirmed = () => PoolError.make({
+    message: `${executable} failed while awaiting its result`,
+    outcomeUnknown: true,
+  });
   return yield* Effect.gen(function* () {
     const [output, status] = yield* Effect.all(
       [
-        Effect.tryPromise({ try: () => new Response(child.stdout).text(), catch: failed }),
-        Effect.tryPromise({ try: () => child.exited, catch: failed }),
+        Effect.tryPromise({ try: () => new Response(child.stdout).text(), catch: unconfirmed }),
+        Effect.tryPromise({ try: () => child.exited, catch: unconfirmed }),
       ],
       { concurrency: 2 },
     );
     if (status !== 0) {
       return yield* PoolError.make({
         message: `${executable} failed with exit status ${status}`,
+        outcomeUnknown: true,
       });
     }
     return output;

@@ -71,6 +71,7 @@ export interface LaunchReservation {
   readonly prepareDispatch: Effect.Effect<boolean, PoolError, Scope.Scope>;
   confirm(threadId: string): Effect.Effect<void, PoolError>;
   readonly release: Effect.Effect<void, PoolError>;
+  readonly retain: Effect.Effect<void, PoolError>;
 }
 
 export interface LaunchContext {

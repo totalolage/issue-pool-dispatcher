@@ -1,7 +1,9 @@
 import * as Arr from "effect/Array";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
 import * as Order from "effect/Order";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
@@ -335,7 +337,8 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
             )
             .map(({ number }) => number),
         );
-        const occupied = attempts + unconfirmed.size;
+        const priorAttempts = attempts;
+        const occupied = priorAttempts + unconfirmed.size;
         if (occupied >= maxWorkers) return;
         const admissionResult = yield* admission.admit(number, occupied, startedThreads, {
           slot,
@@ -346,9 +349,20 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
         const reservation = admissionResult === true ? null : admissionResult;
         const started = yield* restore(launch(reservation?.prepareDispatch ?? Effect.succeed(true))).pipe(
           Effect.onExit((exit) => {
-            if (!Exit.isSuccess(exit) || exit.value === null) return reservation?.release ?? Effect.void;
+            if (Exit.isFailure(exit)) {
+              const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
+              // The transport can lose the result after T3 accepted the launch.
+              if (attempts > priorAttempts &&
+                (error?.outcomeUnknown || Cause.hasInterrupts(exit.cause))) {
+                return reservation?.retain ?? Effect.void;
+              }
+              return reservation?.release ?? Effect.void;
+            }
+            if (exit.value === null) return reservation?.release ?? Effect.void;
             startedThreads.add(exit.value);
-            return reservation?.confirm(exit.value) ?? Effect.void;
+            return reservation === null ? Effect.void : reservation.confirm(exit.value).pipe(
+              Effect.onExit((confirmation) => Exit.isFailure(confirmation) ? reservation.retain : Effect.void),
+            );
           }),
         );
         if (started !== null) record(started);

@@ -212,6 +212,31 @@ test("a newer ledger observation cannot erase a worker missing from an older pro
   expect(await decision).toBe(false);
 });
 
+test("a snapshot of an earlier run cannot observe a newer retry in the same thread", async () => {
+  const { control, host, disk } = fixture({ maxWorkers: 1 });
+  host.memMiB = 30_000;
+  host.workers = ["approval"];
+  const paused = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const stale = control("project-a", "state-a", () => Effect.promise(async () => {
+    paused.resolve();
+    await resume.promise;
+    return disk;
+  }));
+  const decision = Effect.runPromise(stale.admit(2, 0, noThreads));
+  await paused.promise;
+  try {
+    host.workers = [];
+    const retry = await Effect.runPromise(control("project-a", "state-b").admit(1, 0, noThreads));
+    if (typeof retry === "boolean") throw new Error("Missing retry reservation");
+    await Effect.runPromise(retry.confirm("approval"));
+  } finally {
+    resume.resolve();
+  }
+  expect(await decision).toBe(false);
+  expect(await Effect.runPromise(control().admit(2, 0, noThreads))).toBe(false);
+});
+
 test("the public constructor applies reservation defaults to the original four-field limits", async () => {
   const { dir, disk } = fixture();
   const limits: AdmissionLimits = {
