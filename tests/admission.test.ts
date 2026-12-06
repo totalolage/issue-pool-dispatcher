@@ -7,7 +7,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { createAdmissionControl, readThreshold } from "../src/admission";
 import { runCli } from "../src/cli";
-import { defaultAdmissionLimits, resolveAdmissionLimits, type AdmissionLimits } from "../src/types";
+import { defaultAdmissionLimits, resolveAdmissionLimits, type AdmissionLimits, type Command } from "../src/types";
 
 const dirs: string[] = [];
 const noThreads = new Set<string>();
@@ -21,13 +21,15 @@ function fixture(overrides: Partial<AdmissionLimits> = {}) {
   dirs.push(dir);
   const host = { now: 1_000, memMiB: 9_000, load: 2, workers: [] as string[] };
   const log: string[] = [];
-  const control = (pool = "project-a", assignmentState = "state-a") => createAdmissionControl({
+  const disk = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/test 70000000 10000000 60000000 20% /\n";
+  const control = (pool = "project-a", assignmentState = "state-a", run: Command = () => Effect.succeed(disk)) =>
+    createAdmissionControl({
     worktrees: dir,
     pool,
     assignmentState,
     limits: { ...defaultAdmissionLimits, reservationPath: join(dir, "launches.sqlite"), ...overrides },
     existingWorkers: Effect.sync(() => host.workers.map((id) => ({ id }))),
-    run: () => Effect.succeed("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/test 70000000 10000000 60000000 20% /\n"),
+    run,
     fs: FileSystem.makeNoop({
       readFileString: () => Effect.sync(() => `MemAvailable: ${host.memMiB * 1024} kB\n`),
       makeDirectory: () => Effect.void,
@@ -35,7 +37,7 @@ function fixture(overrides: Partial<AdmissionLimits> = {}) {
     probes: { now: () => host.now, loadavg: () => [host.load], availableParallelism: () => 4 },
     log: (line) => log.push(line),
   });
-  return { host, control, log };
+  return { host, control, log, disk, dir };
 }
 
 test("subtracts host headroom within one pass and from a second pool sharing the ledger", async () => {
@@ -105,6 +107,55 @@ test("deduplicates a reservation against local attempts and starting assignments
   expect(typeof await Effect.runPromise(
     control().admit(2, 1, new Set(["thread-a"])),
   )).toBe("object");
+});
+
+test("a newer ledger observation cannot erase a worker missing from an older projection snapshot", async () => {
+  const { control, host, disk } = fixture({ maxWorkers: 1 });
+  host.memMiB = 30_000;
+  host.load = 0;
+  const first = await Effect.runPromise(control().admit(1, 0, noThreads));
+  if (typeof first === "boolean") throw new Error("Missing reservation");
+  await Effect.runPromise(first.confirm("thread-a"));
+
+  const paused = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const stale = control("project-a", "state-a", () => Effect.promise(async () => {
+    paused.resolve();
+    await resume.promise;
+    return disk;
+  }));
+  const decision = Effect.runPromise(stale.admit(2, 0, noThreads));
+  await paused.promise;
+  try {
+    host.workers = ["thread-a"];
+    expect(await Effect.runPromise(control("project-a", "state-b").admit(3, 0, noThreads))).toBe(false);
+  } finally {
+    resume.resolve();
+  }
+  expect(await decision).toBe(false);
+});
+
+test("the public constructor applies reservation defaults to the original four-field limits", async () => {
+  const { dir, disk } = fixture();
+  const limits: AdmissionLimits = {
+    maxWorkers: 2, minMemoryMiB: 8192, maxLoadPercent: 75, minDiskMiB: 30720,
+  };
+  const admission = createAdmissionControl({
+    worktrees: dir,
+    limits: { ...limits, reservationPath: join(dir, "launches.sqlite") },
+    run: () => Effect.succeed(disk),
+    existingWorkers: Effect.succeed([]),
+    fs: FileSystem.makeNoop({
+      readFileString: () => Effect.succeed("MemAvailable: 9216000 kB"),
+      makeDirectory: () => Effect.void,
+    }),
+    probes: { now: () => 1_000, loadavg: () => [0], availableParallelism: () => 4 },
+    log: () => {},
+  });
+  const first = await Effect.runPromise(admission.admit(1, 0, noThreads));
+  if (typeof first === "boolean") throw new Error("Missing reservation");
+  await Effect.runPromise(first.confirm("thread-a"));
+  expect(await Effect.runPromise(admission.admit(2, 1, new Set(["thread-a"])))).toBe(false);
 });
 
 test("concurrent dispatcher processes cannot both reserve identical measured load", async () => {

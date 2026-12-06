@@ -73,7 +73,7 @@ bunx issue-pool systemd --write ~/.config/systemd/user
 
 Before starting a worker or retrying an approval, the dispatcher checks available memory, load per CPU, disk space on the worktree volume, and the pool's active worker count. Each admitted attempt reserves memory and load in a shared SQLite ledger. Later passes and other pools use the same ledger even before a worker appears in T3 or its resource use shows up in host metrics. The disk threshold still uses the measured free space on the pool's own worktree volume.
 
-A failed launch releases its reservation. A confirmed launch holds its resource reservation for the ramp-up window, including after T3 reports the thread. While the thread is missing from T3, its reservation also counts toward the pool's worker limit. The admission log shows measured and adjusted resources, the active reservation count, and any thresholds that blocked the launch.
+A failed launch releases its reservation. A confirmed launch holds its resource reservation for the ramp-up window, including after T3 reports the thread. The reservation also counts toward the pool's worker limit until T3 first reports the worker. The admission log shows measured and adjusted resources, the active reservation count, and any thresholds that blocked the launch.
 
 | `admission` option | CLI flag | Default |
 | --- | --- | --- |

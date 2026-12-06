@@ -350,6 +350,16 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
       }),
     );
 
+  const adopt = Effect.fn("IssuePool.adopt")(function* (
+    slot: number,
+    threadId: string,
+    number: number,
+  ) {
+    yield* (admission.bindRecovered?.(slot, threadId) ?? Effect.void);
+    store.recordThread(slot, threadId, number);
+    result.adopted.push(number);
+  });
+
   const numbers = new Set([
     ...Arr.map(
       Arr.filter(pending, ({ number }) => number > 0),
@@ -399,8 +409,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
         if (!thread) continue;
         owned = true;
         if (apply) {
-          store.recordThread(slot, thread, sibling.number);
-          result.adopted.push(sibling.number);
+          yield* adopt(slot, thread, sibling.number);
         }
       }
       if (
@@ -515,8 +524,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
     const threadId = yield* runner.find(number, slot < 0 ? -slot : null, true);
     if (threadId !== null) {
       if (apply) {
-        store.recordThread(slot, threadId, number);
-        result.adopted.push(number);
+        yield* adopt(slot, threadId, number);
       }
       return;
     }
@@ -604,8 +612,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
     const threadId = yield* runner.find(number, approval, assignment?.phase === "starting");
     if (threadId !== null && threadId !== "") {
       if (apply) {
-        store.recordThread(slot, threadId, number);
-        result.adopted.push(number);
+        yield* adopt(slot, threadId, number);
       }
       return;
     }

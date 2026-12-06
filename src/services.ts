@@ -72,6 +72,8 @@ export interface LaunchReservation {
 }
 
 export interface AdmissionControlShape {
+  bindRecovered?(slot: number, threadId: string): Effect.Effect<void, PoolError>;
+
   admit(
     issue: number,
     attempts: number,

@@ -525,13 +525,14 @@ describe("runPass", () => {
   });
 });
 
-test.each(["success", "claim", "start", "retry success", "retry failure"] as const)(
-  "a %s attempt accounts for host headroom before the next issue",
+test.each(["success", "claim", "reserve start", "start", "retry success", "retry failure", "adoption"] as const)(
+  "admission and cleanup before the next issue (%s)",
   async (outcome) => {
     const dir = mkdtempSync(join(tmpdir(), "issue-pool-launch-"));
     const store = new PoolStore(":memory:", 1);
     try {
       const isRetry = outcome === "retry success" || outcome === "retry failure";
+      const adopting = outcome === "adoption";
       const tracker = makeFakeTracker([
         makeIssue({ number: 1, approval: isRetry }),
         makeIssue({ number: 2 }),
@@ -543,6 +544,15 @@ test.each(["success", "claim", "start", "retry success", "retry failure"] as con
       }
       const fake = makeFakeRunner();
       if (isRetry) fake.finishedThreads.add("approval");
+      if (adopting) {
+        store.reserveAssignment(1);
+        store.reserveStart(1);
+        fake.existingThreads.set("1:work", "recovered");
+      }
+      if (outcome === "reserve start") {
+        const reserveStart = store.reserveStart.bind(store);
+        store.reserveStart = (slot) => slot !== 1 && reserveStart(slot);
+      }
       const runner: WorkerRunnerShape = {
         ...fake,
         start: (issue, approval) => outcome === "start" && issue === 1
@@ -555,15 +565,22 @@ test.each(["success", "claim", "start", "retry success", "retry failure"] as con
       const admission = createAdmissionControl({
         worktrees: dir,
         limits: { ...defaultAdmissionLimits, reservationPath: join(dir, "launches.sqlite") },
-        existingWorkers: Effect.succeed([]),
+        assignmentState: "pool-state",
+        existingWorkers: Effect.succeed(adopting ? [{ id: "recovered" }] : []),
         run: () => Effect.succeed("/dev/test 70000000 10000000 60000000 20% /\n"),
         fs: FileSystem.makeNoop({
-          readFileString: () => Effect.succeed("MemAvailable: 9216000 kB\n"),
+          readFileString: () => Effect.succeed(
+            adopting ? "MemAvailable: 30720000 kB\n" : "MemAvailable: 9216000 kB\n",
+          ),
           makeDirectory: () => Effect.void,
         }),
         probes: { now: () => 1_000, loadavg: () => [0], availableParallelism: () => 4 },
         log: () => {},
       });
+      if (adopting) {
+        const reservation = await Effect.runPromise(admission.admit(1, 0, new Set(), 1));
+        if (typeof reservation === "boolean") throw new Error("Missing reservation");
+      }
       const result = await Effect.runPromise(runPass({
         apply: true,
         config: baseConfig,
@@ -578,6 +595,7 @@ test.each(["success", "claim", "start", "retry success", "retry failure"] as con
       }));
       expect(result.started).toEqual(outcome === "success" ? [1] : outcome === "retry success" ? [] : [2]);
       if (outcome === "retry success") expect(fake.retried).toHaveLength(1);
+      if (adopting) expect(result.adopted).toEqual([1]);
       if (outcome === "start" || outcome === "retry failure") {
         expect(result.failures.map(({ issue }) => issue)).toEqual([1]);
       }

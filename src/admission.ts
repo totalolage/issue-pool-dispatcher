@@ -7,7 +7,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { PoolError } from "./errors";
 import type { AdmissionControlShape, LaunchReservation } from "./services";
-import type { AdmissionLimits, Command } from "./types";
+import { defaultAdmissionLimits, type AdmissionLimits, type Command } from "./types";
 
 const positiveInteger = /^[1-9][0-9]*$/;
 const availableMemory = /^MemAvailable:\s+(\d+) kB$/m;
@@ -125,9 +125,28 @@ export function createAdmissionControl({
   readonly log?: (line: string) => void;
 }): AdmissionControlShape {
   const path = limits.reservationPath ?? join(homedir(), ".local", "state", "issue-pool-dispatcher", "launches.sqlite");
-  const ttlMs = limits.reservationTtlSeconds * 1000;
+  const memoryMiB = limits.reservationMemoryMiB ?? defaultAdmissionLimits.reservationMemoryMiB;
+  const loadPercent = limits.reservationLoadPercent ?? defaultAdmissionLimits.reservationLoadPercent;
+  const ttlMs = (limits.reservationTtlSeconds ?? defaultAdmissionLimits.reservationTtlSeconds) * 1000;
+  const prepareLedger = Effect.gen(function* () {
+    if (!isAbsolute(path)) {
+      return yield* PoolError.make({ message: "The launch reservation path must be absolute" });
+    }
+    yield* fs.makeDirectory(dirname(path), { recursive: true, mode: 0o700 }).pipe(
+      Effect.mapError(() => PoolError.make({ message: `Unable to create the launch reservation directory for ${path}` })),
+    );
+  });
 
   return {
+    bindRecovered: (slot, threadId) =>
+      assignmentState === null ? Effect.void : prepareLedger.pipe(
+        Effect.andThen(withLedger(path, (db) => {
+          db.run(`
+            UPDATE launch_reservation SET threadId = ?
+            WHERE pool = ? AND assignmentState = ? AND slot = ? AND threadId IS NULL AND expiresAt > ?
+          `, [threadId, pool, assignmentState, slot, probes.now()]);
+        })),
+      ),
     admit: Effect.fn("IssuePool.admission")(function* (
       issue: number,
       attempts: number,
@@ -135,23 +154,24 @@ export function createAdmissionControl({
       slot?: number,
       unconfirmedSlots?: ReadonlySet<number>,
     ) {
-      if (!isAbsolute(path)) {
-        return yield* PoolError.make({ message: "The launch reservation path must be absolute" });
-      }
-      if (![limits.reservationMemoryMiB, limits.reservationLoadPercent, ttlMs].every(
+      if (![memoryMiB, loadPercent, ttlMs].every(
         (value) => Number.isSafeInteger(value) && value > 0,
       )) {
         return yield* PoolError.make({ message: "Launch reservation estimates and TTL must be positive integers" });
       }
-      yield* fs.makeDirectory(dirname(path), { recursive: true, mode: 0o700 }).pipe(
-        Effect.mapError(() => PoolError.make({ message: `Unable to create the launch reservation directory for ${path}` })),
+      yield* prepareLedger;
+      // Only observations recorded before this worker snapshot can explain a missing thread.
+      const previouslyObserved = yield* withLedger(path, (db) =>
+        new Set(db.query<{ id: string }, [string]>(
+          "SELECT id FROM launch_reservation WHERE pool = ? AND observed = 1",
+        ).all(pool).map(({ id }) => id)),
       );
       const workers = new Set((yield* existingWorkers).map(({ id }) => id));
       const host = yield* measureHost(worktrees, run, fs, probes).pipe(
         Effect.mapError(() => PoolError.make({ message: "Unable to measure host resources" })),
       );
       const id = randomUUID();
-      const identity = [id, pool, assignmentState, slot ?? null, limits.reservationMemoryMiB, limits.reservationLoadPercent] as const;
+      const identity = [id, pool, assignmentState, slot ?? null, memoryMiB, loadPercent] as const;
       const decision = yield* withLedger(path, (db) => {
         const now = probes.now();
         db.run("DELETE FROM launch_reservation WHERE expiresAt <= ?", [now]);
@@ -175,7 +195,7 @@ export function createAdmissionControl({
             if (threadId !== null) projected.delete(threadId);
           } else if (threadId === null) {
             unprojected.add(reservation.id);
-          } else if (reservation.observed === 0 && !workers.has(threadId) && !startedThreads.has(threadId)) {
+          } else if (!previouslyObserved.has(reservation.id) && !workers.has(threadId) && !startedThreads.has(threadId)) {
             unprojected.add(threadId);
           }
         }

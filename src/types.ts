@@ -104,9 +104,9 @@ export interface AdmissionLimits {
   readonly minMemoryMiB: number;
   readonly maxLoadPercent: number;
   readonly minDiskMiB: number;
-  readonly reservationMemoryMiB: number;
-  readonly reservationLoadPercent: number;
-  readonly reservationTtlSeconds: number;
+  readonly reservationMemoryMiB?: number | undefined;
+  readonly reservationLoadPercent?: number | undefined;
+  readonly reservationTtlSeconds?: number | undefined;
   readonly reservationPath?: string | undefined;
 }
 
@@ -209,7 +209,7 @@ export function definePool(config: PoolConfig): PoolConfig {
   return config;
 }
 
-export const defaultAdmissionLimits: AdmissionLimits = {
+export const defaultAdmissionLimits = {
   maxWorkers: 2,
   minMemoryMiB: 8192,
   maxLoadPercent: 75,
@@ -217,7 +217,7 @@ export const defaultAdmissionLimits: AdmissionLimits = {
   reservationMemoryMiB: 2048,
   reservationLoadPercent: 15,
   reservationTtlSeconds: 300,
-};
+} satisfies AdmissionLimits;
 
 export function resolveLabels(config: PoolConfig): ResolvedLabels {
   const approvalNeeded = config.approval ? (config.approval.label ?? "approval-needed") : null;
