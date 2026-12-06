@@ -7,7 +7,8 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { createAdmissionControl, readThreshold } from "../src/admission";
 import { runCli } from "../src/cli";
-import { defaultAdmissionLimits, resolveAdmissionLimits, type AdmissionLimits, type Command } from "../src/types";
+import { createT3Runner } from "../src/t3";
+import { defaultAdmissionLimits, definePool, resolveAdmissionLimits, type AdmissionLimits, type Command } from "../src/types";
 
 const dirs: string[] = [];
 const noThreads = new Set<string>();
@@ -86,17 +87,56 @@ test("binding a recovered launch preserves its original expiry", async () => {
   expect(typeof await Effect.runPromise(control("project-b").admit(2, 0, noThreads))).toBe("object");
 });
 
-test("a short ramp-up TTL covers pending dispatch and an expired lease cannot be renewed", async () => {
+test("a dispatch reservation stays live until its owner finishes and an abandoned lease expires", async () => {
   const { control, host } = fixture({ reservationTtlSeconds: 10 });
   const first = await Effect.runPromise(control().admit(1, 0, noThreads, { slot: 1 }));
   if (typeof first === "boolean") throw new Error("Missing reservation");
   host.now = 180_000;
-  expect(await Effect.runPromise(first.prepareDispatch)).toBe(true);
-  host.now = 269_999;
-  expect(await Effect.runPromise(control("project-b").admit(2, 0, noThreads))).toBe(false);
-  host.now = 270_000;
-  expect(await Effect.runPromise(first.prepareDispatch)).toBe(false);
+  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    expect(yield* first.prepareDispatch).toBe(true);
+    host.now = 275_000;
+    expect(yield* control("project-b").admit(2, 0, noThreads)).toBe(false);
+  })));
+  expect(await Effect.runPromise(first.prepareDispatch.pipe(Effect.scoped))).toBe(false);
   expect(typeof await Effect.runPromise(control("project-b").admit(2, 0, noThreads))).toBe("object");
+});
+
+test("another pool stays blocked through T3 brief rendering, launch, and confirmation", async () => {
+  const { control, host, dir } = fixture({ reservationTtlSeconds: 10 });
+  const first = await Effect.runPromise(control().admit(1, 0, noThreads));
+  if (typeof first === "boolean") throw new Error("Missing reservation");
+  const competingPool = control("project-b");
+  const runner = await Effect.runPromise(createT3Runner({
+    repo: { id: 99, full_name: "Acme/App", owner: { id: 1 } },
+    config: definePool({
+      repo: "Acme/App",
+      labels: ["planned"],
+      worker: {
+        title: () => "Work",
+        brief: () => {
+          host.now += 2_000;
+          return "brief";
+        },
+      },
+    }),
+    project: { id: "p", root: dir, registry: "", worktrees: dir },
+    hasWorkerBinding: () => false,
+    run: ({ executable }) => executable === "git" ? Effect.succeed("") : Effect.gen(function* () {
+      host.now += 89_500;
+      expect(yield* competingPool.admit(2, 0, noThreads)).toBe(false);
+      return '{"threadId":"thread-a"}';
+    }),
+  }));
+  host.now += 89_500;
+  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    expect(yield* first.prepareDispatch).toBe(true);
+    const threadId = yield* runner.start(1, null);
+    expect(yield* competingPool.admit(2, 0, noThreads)).toBe(false);
+    yield* first.confirm(threadId);
+  })));
+  expect(await Effect.runPromise(competingPool.admit(2, 0, noThreads))).toBe(false);
+  host.now += 10_000;
+  expect(typeof await Effect.runPromise(competingPool.admit(2, 0, noThreads))).toBe("object");
 });
 
 test("counts an unprojected launch across passes and deduplicates it once T3 reports it", async () => {

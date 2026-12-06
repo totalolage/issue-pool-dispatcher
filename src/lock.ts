@@ -23,6 +23,25 @@ function loadFlock(): ((fd: number, operation: number) => number) | null {
   return flockFn;
 }
 
+export function hasStateLock(lockPath: string): boolean {
+  const flock = loadFlock();
+  if (flock === null) {
+    throw PoolError.make({ message: "Advisory file locking (flock) is unavailable" });
+  }
+  let fd: number;
+  try {
+    fd = openSync(lockPath, "r+");
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return false;
+    throw error;
+  }
+  try {
+    return flock(fd, LOCK_EX | LOCK_NB) !== 0;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export const acquireStateLock = (lockPath: string) =>
   Effect.acquireRelease(
     Effect.try({

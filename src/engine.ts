@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Order from "effect/Order";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import { feedbackCommentIds, findCoveredIssues, groupIssues } from "./dedup";
 import { failureReason, PoolError } from "./errors";
 import { defaultSuppressionMarkers, sourceMarker } from "./protocol";
@@ -318,7 +319,9 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
   const withLaunch = (
     number: number,
     slot: number,
-    launch: (prepareDispatch: Effect.Effect<boolean, PoolError>) => Effect.Effect<string | null, PoolError>,
+    launch: (
+      prepareDispatch: Effect.Effect<boolean, PoolError, Scope.Scope>,
+    ) => Effect.Effect<string | null, PoolError, Scope.Scope>,
     record: (threadId: string) => void = () => {},
   ) =>
     Effect.uninterruptibleMask((restore) =>
@@ -350,7 +353,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
         );
         if (started !== null) record(started);
       }),
-    );
+    ).pipe(Effect.scoped);
 
   const adopt = Effect.fn("IssuePool.adopt")(function* (
     slot: number,

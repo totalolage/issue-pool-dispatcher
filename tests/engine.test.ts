@@ -525,13 +525,13 @@ describe("runPass", () => {
   });
 });
 
-test.each(["success", "claim", "expired claim", "reserve start", "start", "retry success", "retry failure", "adoption", "saved assignment"] as const)(
+test.each(["success", "claim", "expired claim", "reserve start", "start", "retry success", "retry failure", "expired retry", "adoption", "saved assignment"] as const)(
   "admission and cleanup before the next issue (%s)",
   async (outcome) => {
     const dir = mkdtempSync(join(tmpdir(), "issue-pool-launch-"));
     const store = new PoolStore(":memory:", 1);
     try {
-      const isRetry = outcome === "retry success" || outcome === "retry failure";
+      const isRetry = outcome === "retry success" || outcome === "retry failure" || outcome === "expired retry";
       const adopting = outcome === "adoption";
       const recovering = adopting || outcome === "saved assignment";
       const tracker = makeFakeTracker([
@@ -614,11 +614,20 @@ test.each(["success", "claim", "expired claim", "reserve start", "start", "retry
           },
         },
         runner,
-        admission,
+        admission: outcome === "expired retry" ? {
+          ...admission,
+          admit: (...args) => admission.admit(...args).pipe(Effect.tap(() => Effect.sync(() => {
+            if (args[3]?.slot === -101) now = 301_000;
+          }))),
+        } : admission,
         fetchMain: () => Effect.void,
       }));
       expect(result.started).toEqual(outcome === "success" ? [1] : outcome === "retry success" ? [] : [2]);
       if (outcome === "retry success") expect(fake.retried).toHaveLength(1);
+      if (outcome === "expired retry") {
+        expect(fake.retried).toEqual([]);
+        expect(store.approvalRetriesExhausted(101, 1)).toBe(false);
+      }
       if (outcome === "expired claim") {
         expect(tracker.releasedClaims).toEqual([1]);
         expect(store.assignment(1)).toBeNull();

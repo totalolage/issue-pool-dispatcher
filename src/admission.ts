@@ -1,12 +1,13 @@
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { closeSync, openSync } from "node:fs";
+import { closeSync, openSync, rmSync } from "node:fs";
 import { availableParallelism, homedir, loadavg } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { defaultCommandTimeoutMs } from "./command";
 import { PoolError } from "./errors";
+import { acquireStateLock, hasStateLock } from "./lock";
 import type { AdmissionControlShape, LaunchContext, LaunchReservation } from "./services";
 import { defaultAdmissionLimits, type AdmissionLimits, type Command } from "./types";
 
@@ -133,6 +134,7 @@ export function createAdmissionControl({
   const memoryMiB = limits.reservationMemoryMiB ?? defaultAdmissionLimits.reservationMemoryMiB;
   const loadPercent = limits.reservationLoadPercent ?? defaultAdmissionLimits.reservationLoadPercent;
   const ttlMs = (limits.reservationTtlSeconds ?? defaultAdmissionLimits.reservationTtlSeconds) * 1000;
+  const dispatchLockPath = (id: string) => `${path}.${id}.dispatch.lock`;
   const prepareLedger = Effect.gen(function* () {
     if (!isAbsolute(path)) {
       return yield* PoolError.make({ message: "The launch reservation path must be absolute" });
@@ -178,7 +180,15 @@ export function createAdmissionControl({
       const identity = [id, pool, assignmentState, launch?.slot ?? null, memoryMiB, loadPercent] as const;
       const decision = yield* withLedger(path, (db) => {
         const now = probes.now();
-        db.run("DELETE FROM launch_reservation WHERE expiresAt <= ?", [now]);
+        const expired = db.query<{ id: string }, [number]>(
+          "SELECT id FROM launch_reservation WHERE expiresAt <= ?",
+        ).all(now);
+        for (const { id } of expired) {
+          const lockPath = dispatchLockPath(id);
+          if (hasStateLock(lockPath)) continue;
+          db.run("DELETE FROM launch_reservation WHERE id = ?", [id]);
+          rmSync(lockPath, { force: true });
+        }
         const reservations = db.query<ReservationRow, []>("SELECT * FROM launch_reservation").all();
         const effective = { ...host };
         const projected = new Set(workers);
@@ -230,17 +240,21 @@ export function createAdmissionControl({
       if (decision.blocked.length > 0) return false;
 
       return {
-        prepareDispatch: withLedger(path, (db) => {
-          const now = probes.now();
-          return db.run(`
-            UPDATE launch_reservation SET expiresAt = max(expiresAt, ?)
-            WHERE id = ? AND confirmed = 0 AND expiresAt > ?
-          `, [now + defaultCommandTimeoutMs, id, now]).changes > 0;
-        }).pipe(Effect.tap((ready) =>
-          Effect.sync(() => {
-            if (!ready) log(`issue-pool reservation expired before dispatch for issue ${issue}`);
-          }),
-        )),
+        prepareDispatch: Effect.gen(function* () {
+          const lockPath = dispatchLockPath(id);
+          // Keep the reservation live through runner setup, execution, and confirmation.
+          yield* acquireStateLock(lockPath);
+          yield* Effect.addFinalizer(() => Effect.sync(() => rmSync(lockPath, { force: true })));
+          const ready = yield* withLedger(path, (db) => {
+            const now = probes.now();
+            return db.run(`
+              UPDATE launch_reservation SET expiresAt = max(expiresAt, ?)
+              WHERE id = ? AND confirmed = 0 AND expiresAt > ?
+            `, [now + defaultCommandTimeoutMs, id, now]).changes > 0;
+          });
+          if (!ready) log(`issue-pool reservation expired before dispatch for issue ${issue}`);
+          return ready;
+        }),
         confirm: (threadId) => withLedger(path, (db) => {
           db.run(`
             INSERT INTO launch_reservation (

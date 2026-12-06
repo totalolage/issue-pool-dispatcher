@@ -1,5 +1,6 @@
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
+import type * as Scope from "effect/Scope";
 import type { PoolError } from "./errors";
 import type { AppendEvidence, Command, TrackedIssue } from "./types";
 
@@ -67,7 +68,7 @@ export class WorkerRunner extends Context.Service<WorkerRunner, WorkerRunnerShap
 ) {}
 
 export interface LaunchReservation {
-  readonly prepareDispatch: Effect.Effect<boolean, PoolError>;
+  readonly prepareDispatch: Effect.Effect<boolean, PoolError, Scope.Scope>;
   confirm(threadId: string): Effect.Effect<void, PoolError>;
   readonly release: Effect.Effect<void, PoolError>;
 }
