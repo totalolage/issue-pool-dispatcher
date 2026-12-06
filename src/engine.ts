@@ -324,7 +324,10 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
     launch: (
       prepareDispatch: Effect.Effect<boolean, PoolError, Scope.Scope>,
     ) => Effect.Effect<string | null, PoolError, Scope.Scope>,
-    record: (threadId: string) => void = () => {},
+    { record, retryThreadId }: {
+      readonly record?: (threadId: string) => void;
+      readonly retryThreadId?: string;
+    } = {},
   ) =>
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
@@ -354,18 +357,20 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
               // The transport can lose the result after T3 accepted the launch.
               if (attempts > priorAttempts &&
                 (error?.outcomeUnknown || Cause.hasInterrupts(exit.cause))) {
-                return reservation?.retain ?? Effect.void;
+                if (retryThreadId !== undefined) startedThreads.add(retryThreadId);
+                return reservation?.retain(retryThreadId) ?? Effect.void;
               }
               return reservation?.release ?? Effect.void;
             }
-            if (exit.value === null) return reservation?.release ?? Effect.void;
-            startedThreads.add(exit.value);
-            return reservation === null ? Effect.void : reservation.confirm(exit.value).pipe(
-              Effect.onExit((confirmation) => Exit.isFailure(confirmation) ? reservation.retain : Effect.void),
+            const threadId = exit.value;
+            if (threadId === null) return reservation?.release ?? Effect.void;
+            startedThreads.add(threadId);
+            return reservation === null ? Effect.void : reservation.confirm(threadId).pipe(
+              Effect.onExit((confirmation) => Exit.isFailure(confirmation) ? reservation.retain(threadId) : Effect.void),
             );
           }),
         );
-        if (started !== null) record(started);
+        if (started !== null) record?.(started);
       }),
     ).pipe(Effect.scoped);
 
@@ -505,7 +510,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
       attempts += 1;
       yield* runner.retryApproval(threadId, number, event);
       return threadId;
-    }));
+    }), { retryThreadId: threadId });
   });
 
   const releaseHumanApproval = Effect.fn("IssuePool.releaseHumanApproval")(function* (
@@ -700,9 +705,11 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
         attempts += 1;
         return yield* runner.start(number, approval);
       }),
-      (started) => {
-        store.recordThread(slot, started, number);
-        result.started.push(number);
+      {
+        record: (started) => {
+          store.recordThread(slot, started, number);
+          result.started.push(number);
+        },
       },
     );
   });

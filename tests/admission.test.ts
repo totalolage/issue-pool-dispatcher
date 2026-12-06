@@ -87,6 +87,23 @@ test("binding a recovered launch preserves its original expiry", async () => {
   expect(typeof await Effect.runPromise(control("project-b").admit(2, 0, noThreads))).toBe("object");
 });
 
+test("an observed, adopted worker stops occupying a slot when it finishes", async () => {
+  const { control, host, log } = fixture({ maxWorkers: 1 });
+  host.memMiB = 30_000;
+  const admission = control();
+  const first = await Effect.runPromise(admission.admit(1, 0, noThreads, { slot: 1 }));
+  if (typeof first === "boolean" || admission.bindRecovered === undefined) {
+    throw new Error("Missing reservation or recovery hook");
+  }
+  await Effect.runPromise(admission.bindRecovered(1, "thread-a"));
+  host.workers = ["thread-a"];
+  expect(await Effect.runPromise(admission.admit(2, 0, noThreads))).toBe(false);
+  host.workers = [];
+  expect(typeof await Effect.runPromise(admission.admit(2, 0, noThreads))).toBe("object");
+  expect(log.at(-1)).toContain('"memoryMiB":27952');
+  expect(log.at(-1)).toContain('"loadPercent":65');
+});
+
 test("a dispatch reservation stays live until its owner finishes and an abandoned lease expires", async () => {
   const { control, host } = fixture({ reservationTtlSeconds: 10 });
   const first = await Effect.runPromise(control().admit(1, 0, noThreads, { slot: 1 }));

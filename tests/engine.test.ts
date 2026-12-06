@@ -525,13 +525,14 @@ describe("runPass", () => {
   });
 });
 
-test.each(["success", "claim", "expired claim", "reserve start", "start", "unknown start", "retry success", "retry failure", "expired retry", "adoption", "saved assignment"] as const)(
+test.each(["success", "claim", "expired claim", "reserve start", "start", "unknown start", "retry success", "retry failure", "unknown retry with worker", "unknown retry without worker", "expired retry", "adoption", "saved assignment"] as const)(
   "admission and cleanup before the next issue (%s)",
   async (outcome) => {
     const dir = mkdtempSync(join(tmpdir(), "issue-pool-launch-"));
     const store = new PoolStore(":memory:", 1);
     try {
-      const isRetry = outcome === "retry success" || outcome === "retry failure" || outcome === "expired retry";
+      const unknownRetry = outcome === "unknown retry with worker" || outcome === "unknown retry without worker";
+      const isRetry = unknownRetry || outcome === "retry success" || outcome === "retry failure" || outcome === "expired retry";
       const adopting = outcome === "adoption";
       const recovering = adopting || outcome === "saved assignment";
       const tracker = makeFakeTracker([
@@ -556,16 +557,20 @@ test.each(["success", "claim", "expired claim", "reserve start", "start", "unkno
         store.reserveStart = (slot) => slot !== 1 && reserveStart(slot);
       }
       let now = 1_000;
+      let retryDispatched = false;
       const decisions: string[] = [];
       const admission = createAdmissionControl({
         worktrees: dir,
         limits: { ...defaultAdmissionLimits, reservationPath: join(dir, "launches.sqlite") },
         assignmentState: "pool-state",
-        existingWorkers: Effect.succeed(recovering ? [{ id: "recovered" }] : []),
+        existingWorkers: Effect.sync(() => {
+          if (recovering) return [{ id: "recovered" }];
+          return retryDispatched && outcome === "unknown retry with worker" ? [{ id: "approval" }] : [];
+        }),
         run: () => Effect.succeed("/dev/test 70000000 10000000 60000000 20% /\n"),
         fs: FileSystem.makeNoop({
           readFileString: () => Effect.succeed(
-            recovering ? "MemAvailable: 30720000 kB\n" : "MemAvailable: 9216000 kB\n",
+            recovering || unknownRetry ? "MemAvailable: 30720000 kB\n" : "MemAvailable: 9216000 kB\n",
           ),
           makeDirectory: () => Effect.void,
         }),
@@ -600,7 +605,11 @@ test.each(["success", "claim", "expired claim", "reserve start", "start", "unkno
               }
               return yield* PoolError.make({ message: "Failed to retry approval" });
             })
-          : fake.retryApproval,
+          : unknownRetry
+            ? () => Effect.sync(() => { retryDispatched = true; }).pipe(
+                Effect.andThen(Effect.fail(PoolError.make({ message: "Lost retry result", outcomeUnknown: true }))),
+              )
+            : fake.retryApproval,
       };
       if (recovering) {
         const reservation = await Effect.runPromise(admission.admit(1, 0, new Set(), { slot: 1 }));
@@ -636,6 +645,12 @@ test.each(["success", "claim", "expired claim", "reserve start", "start", "unkno
         expect(recovered.adopted).toEqual([1]);
         expect(recovered.started).toEqual([]);
         expect(decisions.at(-1)).toContain('"memoryMiB":6952');
+      }
+      if (unknownRetry) {
+        expect(result.failures.map(({ reason }) => reason)).toEqual(["Lost retry result"]);
+        expect(decisions.at(-1)).toContain('"active":1');
+        expect(decisions.at(-1)).toContain('"memoryMiB":27952');
+        expect(decisions.at(-1)).toContain('"loadPercent":15');
       }
       if (outcome === "retry success") expect(fake.retried).toHaveLength(1);
       if (outcome === "expired retry") {

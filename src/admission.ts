@@ -148,9 +148,10 @@ export function createAdmissionControl({
       assignmentState === null ? Effect.void : prepareLedger.pipe(
         Effect.andThen(withLedger(path, (db) => {
           db.run(`
-            UPDATE launch_reservation SET threadId = ?
-            WHERE pool = ? AND assignmentState = ? AND slot = ? AND threadId IS NULL AND expiresAt > ?
-          `, [threadId, pool, assignmentState, slot, probes.now()]);
+            UPDATE launch_reservation SET threadId = ?, confirmed = 1
+            WHERE pool = ? AND assignmentState = ? AND slot = ? AND (threadId IS NULL OR threadId = ?)
+              AND expiresAt > ?
+          `, [threadId, pool, assignmentState, slot, threadId, probes.now()]);
         })),
       ),
     admit: Effect.fn("IssuePool.admission")(function* (
@@ -264,10 +265,11 @@ export function createAdmissionControl({
               threadId = excluded.threadId, confirmed = excluded.confirmed
           `, [...identity, probes.now() + ttlMs, threadId]);
         }),
-        retain: withLedger(path, (db) => {
-          db.run("UPDATE launch_reservation SET expiresAt = max(expiresAt, ?) WHERE id = ?", [
-            probes.now() + ttlMs, id,
-          ]);
+        retain: (threadId) => withLedger(path, (db) => {
+          db.run(`
+            UPDATE launch_reservation SET expiresAt = max(expiresAt, ?), threadId = coalesce(threadId, ?)
+            WHERE id = ?
+          `, [probes.now() + ttlMs, threadId ?? null, id]);
         }),
         release: withLedger(path, (db) => {
           db.run("DELETE FROM launch_reservation WHERE id = ? AND confirmed = 0", [id]);
