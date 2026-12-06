@@ -370,3 +370,44 @@ test("default orphan notice reports the configured grace period", async () => {
   await Effect.runPromise(runner.notifyOrphan(42, -101));
   expect(message).toBe("The dispatcher could not confirm the launch for https://github.com/Acme/App/issues/42 (reservation -101) after 12.5 seconds.");
 });
+
+test("GitHub availability uses open dependency counts from issue responses", async () => {
+  const repository: RepositoryInfo = { id: 99, full_name: "Acme/App", owner: { id: 1 } };
+  const config = definePool({
+    repo: "Acme/App",
+    labels: ["planned"],
+    trustedAuthors: [1],
+    approval: { brief: () => "Approve" },
+    worker: { title: () => "Work", brief: () => "Go" },
+  });
+  const base = {
+    number: 42, state: "open", created_at: "", closed_at: null,
+    body: "", labels: [{ name: "planned" }], assignees: [], user: { id: 1 },
+  };
+  const summary = { blocked_by: 1, total_blocked_by: 2, blocking: 0, total_blocking: 0 };
+  const pr = { ...base, number: 43, pull_request: {}, issue_dependencies_summary: null };
+  let issue = { ...base, issue_dependencies_summary: summary };
+  const tracker = await Effect.runPromise(createGitHubTracker({
+    repository, config,
+    run: ({ args }) => {
+      if (args.some((arg) => arg.includes("/issues?"))) {
+        return Effect.succeed(JSON.stringify([[issue, pr, { ...base, number: 44 }]]));
+      }
+      if (args.includes("graphql") || args.some((arg) => arg.includes("/pulls?"))) {
+        throw new Error("Blocked and approval paths should skip PR lookups");
+      }
+      return Effect.succeed(JSON.stringify(issue));
+    },
+  }));
+  const listed = await Effect.runPromise(tracker.list);
+  expect(listed.map(({ number, blockedBy }) => [number, blockedBy])).toEqual([[42, 1], [44, 0]]);
+  expect(await Effect.runPromise(tracker.isAvailable(42, false))).toBe("blocked");
+
+  issue = { ...issue, labels: [...base.labels, { name: "pool:claimed" }] };
+  expect(await Effect.runPromise(tracker.isAvailable(42, false, false, true))).toBe("blocked");
+
+  issue = { ...issue, labels: [...base.labels, { name: "approval-needed" }] };
+  expect(await Effect.runPromise(tracker.isAvailable(42, true))).toBe("blocked");
+  issue = { ...issue, issue_dependencies_summary: { ...summary, blocked_by: 0 } };
+  expect(await Effect.runPromise(tracker.isAvailable(42, true))).toBe(true);
+});

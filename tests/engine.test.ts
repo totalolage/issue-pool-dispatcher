@@ -46,6 +46,7 @@ function makeIssue(overrides: Partial<TrackedIssue> & { number: number }): Track
     approval: false,
     parked: false,
     enrolledByLabel: true,
+    blockedBy: 0,
     ...overrides,
   };
 }
@@ -89,13 +90,14 @@ function makeFakeTracker(initial: TrackedIssue[]): IssueTrackerShape & {
     closedWork,
     list: Effect.sync(() => [...issues.values()]),
     ensureClaimLabel: Effect.void,
-    isAvailable: (num: number, approval: boolean) =>
+    isAvailable: (num: number, approval: boolean, _enrolled = false, claimed = false) =>
       Effect.sync(() => {
         const i = issues.get(num);
-        if (!i || i.state !== "open" || i.claimed || i.parked || i.assignees.length > 0) {
+        if (!i || i.state !== "open" || i.claimed !== claimed || i.parked || i.assignees.length > 0) {
           return false;
         }
-        return i.approval === approval;
+        if (i.approval !== approval) return false;
+        return i.blockedBy > 0 ? "blocked" as const : true;
       }),
     claim: (num: number) =>
       Effect.sync(() => {
@@ -1040,3 +1042,116 @@ test.each([
     }
   },
 );
+
+test.each([1, 2])("a blocker on duplicate #%i defers the canonical issue", async (blocked) => {
+  const store = new PoolStore(":memory:", 1);
+  try {
+    const body = sourceMarker("vercel:comment:shared");
+    const tracker = makeFakeTracker([
+      makeIssue({ number: 1, body, priority: true, blockedBy: blocked === 1 ? 1 : 0 }),
+      makeIssue({ number: 2, body, blockedBy: blocked === 2 ? 1 : 0 }),
+      makeIssue({ number: 3 }),
+    ]);
+    const runner = makeFakeRunner();
+    const admitted: number[] = [];
+    const pass = () => Effect.runPromise(runPass({
+      apply: true, config: baseConfig, store, tracker, runner, maxWorkers: 1,
+      admission: { admit: (number) => Effect.sync(() => { admitted.push(number); return true; }) },
+      fetchMain: () => Effect.void,
+    }));
+
+    const deferred = await pass();
+    expect(deferred.started).toEqual([3]);
+    expect(deferred.blockedIssues).toEqual([1]);
+    expect(admitted).toEqual([3]);
+    expect(store.assignment(1)).toBeNull();
+
+    tracker.issues.set(blocked, makeIssue({ number: blocked, body }));
+    expect((await pass()).started).toEqual([1]);
+  } finally {
+    store.close();
+  }
+});
+
+test.each([false, true])("a live blocker defers an interrupted claim with approval = %s", async (approval) => {
+  const store = new PoolStore(":memory:", 1);
+  try {
+    const issue = makeIssue({ number: 1, approval });
+    const tracker = makeFakeTracker([issue]);
+    const slot = approval ? -101 : 1;
+    if (approval) {
+      store.saveApprovalRequest(101, 1);
+      tracker.approvalEvents.set(1, 101);
+    }
+    expect(store.reserveAssignment(slot)).toBe(true);
+    tracker.issues.set(1, { ...issue, blockedBy: 1 });
+    const pass = () => Effect.runPromise(runPass({
+      apply: true, config: baseConfig, store,
+      tracker: { ...tracker, list: Effect.succeed([issue]) },
+      runner: makeFakeRunner(), admission: alwaysAdmit, fetchMain: () => Effect.void,
+    }));
+
+    const deferred = await pass();
+    expect(deferred.failures).toEqual([]);
+    expect(deferred.blockedIssues).toEqual([1]);
+    expect(deferred.started).toEqual([]);
+    expect(store.assignment(slot)?.phase).toBe("claiming");
+
+    tracker.issues.set(1, issue);
+    expect((await pass()).started).toEqual([1]);
+  } finally {
+    store.close();
+  }
+});
+
+test("releases a claim if a blocker appears while GitHub applies the label", async () => {
+  const store = new PoolStore(":memory:", 1);
+  try {
+    const issue = makeIssue({ number: 1 });
+    const tracker = makeFakeTracker([issue, makeIssue({ number: 2 })]);
+    const result = await Effect.runPromise(runPass({
+      apply: true, config: baseConfig, store, maxWorkers: 1,
+      tracker: {
+        ...tracker,
+        claim: (number) => tracker.claim(number).pipe(Effect.tap(() => Effect.sync(() => {
+          if (number === 1) tracker.issues.set(1, { ...issue, claimed: true, blockedBy: 1 });
+        }))),
+      },
+      runner: makeFakeRunner(), admission: alwaysAdmit, fetchMain: () => Effect.void,
+    }));
+
+    expect(result.failures).toEqual([]);
+    expect(result.blockedIssues).toEqual([1]);
+    expect(result.started).toEqual([2]);
+    expect(tracker.releasedClaims).toEqual([1]);
+    expect(store.assignment(1)).toBeNull();
+  } finally {
+    store.close();
+  }
+});
+
+test("holds an approval retry until its last blocker closes", async () => {
+  const store = new PoolStore(":memory:", 1);
+  try {
+    const issue = makeIssue({ number: 1, approval: true });
+    const tracker = makeFakeTracker([{ ...issue, blockedBy: 1 }]);
+    const runner = makeFakeRunner();
+    tracker.approvalEvents.set(1, 101);
+    store.recordThread(-101, "approval", 1);
+    runner.finishedThreads.add("approval");
+    const pass = () => Effect.runPromise(runPass({
+      apply: true, config: baseConfig, store, tracker, runner,
+      admission: alwaysAdmit, fetchMain: () => Effect.void,
+    }));
+
+    expect((await pass()).blockedIssues).toEqual([1]);
+    expect(runner.retried).toEqual([]);
+    expect(store.assignment(-101)?.threadId).toBe("approval");
+
+    tracker.issues.set(1, issue);
+    expect((await pass()).failures).toEqual([]);
+    expect(runner.retried).toEqual([{ issue: 1, event: 101, thread: "approval" }]);
+  } finally {
+    store.close();
+  }
+});

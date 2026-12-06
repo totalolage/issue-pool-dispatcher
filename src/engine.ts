@@ -98,6 +98,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
     plannedIntake: [],
     pendingIntake: [],
     duplicateGroups: [],
+    blockedIssues: [],
     orphanedLaunches: [],
     plannedAssignments: [],
     started: [],
@@ -318,6 +319,26 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
   }
   const reclaimed = new Set<number>();
 
+  const markBlocked = (number: number) => {
+    if (!result.blockedIssues.includes(number)) result.blockedIssues.push(number);
+  };
+
+  const hasListedBlocker = (number: number) => {
+    if (!openSiblings.get(number)?.some((issue) => issue.blockedBy > 0)) return false;
+    markBlocked(number);
+    return true;
+  };
+
+  const checkAvailability = Effect.fn("IssuePool.checkAvailability")(function* (
+    number: number,
+    approval: boolean,
+    claimed = false,
+  ) {
+    const status = yield* tracker.isAvailable(number, approval, enrolledBySource.has(number), claimed);
+    if (status === "blocked") markBlocked(number);
+    return status;
+  });
+
   const withLaunch = (
     number: number,
     slot: number,
@@ -436,15 +457,14 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
           yield* adopt(slot, thread, sibling.number);
         }
       }
-      if (
-        sibling.number !== number &&
-        !owned &&
-        (sibling.claimed ||
-          sibling.assignees.length > 0 ||
-          !(yield* tracker.isAvailable(sibling.number, approval !== null, true)))
-      ) {
+      if (sibling.number === number || owned) continue;
+      if (sibling.claimed || sibling.assignees.length > 0) {
         owned = true;
+        continue;
       }
+      const availability = yield* tracker.isAvailable(sibling.number, approval !== null, true);
+      if (availability === "blocked") markBlocked(number);
+      if (availability !== true) owned = true;
     }
     return owned;
   });
@@ -472,7 +492,8 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
     threadId: string,
   ) {
     if (!(yield* runner.approvalFinished(threadId))) return;
-    if (!(yield* tracker.isAvailable(number, true, enrolledBySource.has(number)))) return;
+    const availability = yield* checkAvailability(number, true);
+    if (availability === false) return;
     if ((yield* tracker.approvalRequest(number)) !== event) return;
     const evidence = yield* runner.approvalEvidence(threadId, number, event);
     if (evidence?.kind === "council") {
@@ -496,6 +517,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
       yield* parkApproval(number, event);
       return;
     }
+    if (availability === "blocked" || hasListedBlocker(number)) return;
     if (store.approvalRetriesExhausted(event, maxRetries)) {
       yield* tracker.comment(
         number,
@@ -506,6 +528,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
     }
     if (yield* hasOtherOwner(number, event)) return;
     yield* withLaunch(number, -event, (prepareDispatch) => Effect.gen(function* () {
+      if ((yield* checkAvailability(number, true)) !== true) return null;
       if (!(yield* prepareDispatch) || !store.reserveApprovalRetry(event, maxRetries)) return null;
       attempts += 1;
       yield* runner.retryApproval(threadId, number, event);
@@ -645,6 +668,8 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
       return yield* PoolError.make({ message: "T3 has not confirmed the reserved worker" });
     }
 
+    if (hasListedBlocker(number)) return;
+
     if (issue === undefined || issue.claimed) {
       if (assignment !== null) {
         return yield* PoolError.make({ message: "GitHub has not confirmed the reserved claim" });
@@ -656,7 +681,9 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
 
     if ((yield* hasOtherOwner(number, approval)) || attempts >= maxWorkers) return;
 
-    if (!(yield* tracker.isAvailable(number, approval !== null, enrolledBySource.has(number)))) {
+    const availability = yield* checkAvailability(number, approval !== null);
+    if (availability === "blocked") return;
+    if (availability === false) {
       if (assignment !== null) {
         return yield* PoolError.make({ message: "GitHub has not confirmed the reserved claim" });
       }
@@ -671,7 +698,9 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
 
     yield* fetched;
     if (approval === null) yield* tracker.ensureClaimLabel;
-    if (!(yield* tracker.isAvailable(number, approval !== null, enrolledBySource.has(number)))) {
+    const freshAvailability = yield* checkAvailability(number, approval !== null);
+    if (freshAvailability === "blocked") return;
+    if (freshAvailability === false) {
       if (assignment !== null) {
         return yield* PoolError.make({ message: "GitHub has not confirmed the reserved claim" });
       }
@@ -681,14 +710,18 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
       number,
       slot,
       (prepareDispatch) => Effect.gen(function* () {
-        result.plannedAssignments.push(number);
         if (!(assignment !== null || store.reserveAssignment(slot))) return null;
         if (approval === null && !(yield* tracker.claim(number))) {
           store.requireClaimCleanup(number);
           yield* cleanClaim(number);
           return null;
         }
-        const prepare = prepareDispatch.pipe(
+        const prepare = Effect.gen(function* () {
+          if ((yield* checkAvailability(number, approval !== null, approval === null)) !== true) {
+            return false;
+          }
+          return yield* prepareDispatch;
+        }).pipe(
           Effect.onError(() => approval === null
             ? Effect.sync(() => store.requireClaimCleanup(number))
             : Effect.void),
@@ -700,6 +733,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
           }
           return null;
         }
+        result.plannedAssignments.push(number);
         if (!store.reserveStart(slot)) return null;
 
         attempts += 1;

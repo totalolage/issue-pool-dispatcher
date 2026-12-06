@@ -176,6 +176,7 @@ export interface TrackedIssue {
   readonly approval: boolean;
   readonly parked: boolean;
   readonly enrolledByLabel: boolean;
+  readonly blockedBy: number;
 }
 
 export interface OrphanedLaunch {
@@ -198,6 +199,7 @@ export interface PassResult {
   readonly plannedIntake: string[];
   readonly pendingIntake: string[];
   readonly duplicateGroups: number[][];
+  readonly blockedIssues: number[];
   readonly orphanedLaunches: OrphanedLaunch[];
   readonly plannedAssignments: number[];
   readonly started: number[];
