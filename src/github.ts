@@ -49,6 +49,12 @@ const RestIssueSchema = Schema.Struct({
   assignees: Schema.Array(Schema.Struct({ login: Schema.String })),
   user: Schema.NullOr(Schema.Struct({ id: Schema.Int })),
   pull_request: Schema.optionalKey(Schema.JsonObject),
+  issue_dependencies_summary: Schema.optionalKey(Schema.NullOr(Schema.Struct({
+    blocked_by: Schema.Int,
+    blocking: Schema.Int,
+    total_blocked_by: Schema.Int,
+    total_blocking: Schema.Int,
+  }))),
 });
 type RestIssue = typeof RestIssueSchema.Type;
 
@@ -216,6 +222,7 @@ const toTrackedIssue = (issue: RestIssue, labels: ResolvedLabels): TrackedIssue 
     approval: labels.approvalNeeded !== null && labelNames.includes(labels.approvalNeeded),
     parked: labels.awaitingApproval !== null && labelNames.includes(labels.awaitingApproval),
     enrolledByLabel,
+    blockedBy: issue.issue_dependencies_summary?.blocked_by ?? 0,
   };
 };
 
@@ -353,6 +360,9 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
     return false;
   };
 
+  const getIssue = (number: number) =>
+    api(run, [`${base}/issues/${number}`]).pipe(Effect.flatMap(decodeIssue));
+
   return {
     list: Effect.gen(function* () {
       if (hasIntake) {
@@ -386,12 +396,13 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
       number: number,
       approval: boolean,
       enrolled = false,
+      claimed = false,
     ) {
-      const issue = yield* api(run, [`${base}/issues/${number}`]).pipe(Effect.flatMap(decodeIssue));
+      const issue = yield* getIssue(number);
       if (
         !isEligiblePoolIssue(issue, enrolled) ||
         (labels.awaitingApproval !== null && hasLabel(issue, labels.awaitingApproval)) ||
-        hasLabel(issue, labels.claim) ||
+        hasLabel(issue, labels.claim) !== claimed ||
         issue.assignees.length > 0
       ) {
         return false;
@@ -400,7 +411,8 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
       const hasApprovalLabel =
         labels.approvalNeeded !== null && hasLabel(issue, labels.approvalNeeded);
       if (hasApprovalLabel !== approval) return false;
-      if (approval) return true;
+      if ((issue.issue_dependencies_summary?.blocked_by ?? 0) > 0) return "blocked" as const;
+      if (approval || claimed) return true;
 
       const references = yield* api(run, [
         "graphql",
@@ -424,6 +436,12 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
       );
       return branchPRs.length === 0;
     }),
+
+    hasOpenBlockers: (number: number) =>
+      getIssue(number).pipe(
+        Effect.map((issue) =>
+          issue.state === "open" && (issue.issue_dependencies_summary?.blocked_by ?? 0) > 0),
+      ),
 
     claim: Effect.fn("IssuePool.claimIssue")(function* (number: number) {
       const updated = yield* addLabel(number, labels.claim);

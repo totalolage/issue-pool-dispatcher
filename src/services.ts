@@ -7,7 +7,13 @@ import type { AppendEvidence, Command, TrackedIssue } from "./types";
 export interface IssueTrackerShape {
   readonly list: Effect.Effect<ReadonlyArray<TrackedIssue>, PoolError>;
   readonly ensureClaimLabel: Effect.Effect<void, PoolError>;
-  isAvailable(number: number, approval: boolean, enrolled?: boolean): Effect.Effect<boolean, PoolError>;
+  isAvailable(
+    number: number,
+    approval: boolean,
+    enrolled?: boolean,
+    claimed?: boolean,
+  ): Effect.Effect<boolean | "blocked", PoolError>;
+  hasOpenBlockers(number: number): Effect.Effect<boolean, PoolError>;
   claim(number: number): Effect.Effect<boolean, PoolError>;
   releaseClaim(number: number): Effect.Effect<void, PoolError>;
   comment(number: number, body: string): Effect.Effect<void, PoolError>;

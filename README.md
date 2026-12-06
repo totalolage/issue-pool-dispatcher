@@ -69,6 +69,12 @@ bunx issue-pool status --state ~/.local/state/repo-issue-pool/pool.sqlite
 bunx issue-pool systemd --write ~/.config/systemd/user
 ```
 
+## GitHub issue dependencies
+
+The pool defers new workers and approval retries while a GitHub **Blocked by** dependency is open. An open blocker on any open issue in a duplicate group defers the group's canonical candidate. The pass output lists these candidates under `blockedIssues`.
+
+After the last blocker closes, the issue can dispatch on the next pass if it meets the other eligibility checks. Workers already running can finish, and the pool still recovers interrupted starts.
+
 ## Launch admission
 
 Before starting a worker or retrying an approval, the dispatcher checks available memory, load per CPU, disk space on the worktree volume, and the pool's active worker count. Each admitted attempt reserves memory and load in a shared SQLite ledger. Later passes and other pools use the same ledger even before a worker appears in T3 or its resource use shows up in host metrics. Admission checks the configured floors against current measurements adjusted for existing reservations before adding the incoming worker's estimate. The disk threshold still uses the measured free space on the pool's own worktree volume.
