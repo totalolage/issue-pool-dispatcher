@@ -14,7 +14,7 @@ import { feedbackCommentIds } from "../src/dedup";
 import { runPass } from "../src/engine";
 import { PoolError } from "../src/errors";
 import { sourceMarker } from "../src/protocol";
-import type { AdmissionControlShape, ApprovalEvidence, IssueTrackerShape, WorkerRunnerShape } from "../src/services";
+import type { AdmissionControlShape, ApprovalEvidence, ApprovalRemoval, IssueTrackerShape, WorkerRunnerShape } from "../src/services";
 import { PoolStore } from "../src/store";
 import { defaultAdmissionLimits, definePool, type Signal, type TrackedIssue } from "../src/types";
 
@@ -60,6 +60,7 @@ function makeFakeTracker(initial: TrackedIssue[]): IssueTrackerShape & {
   clearedParking: number[];
   appended: Array<{ issue: number; markers: string[] }>;
   approvalEvents: Map<number, number>;
+  approvalRemovals: Map<number, ApprovalRemoval>;
   claimReturns: boolean;
   suppressed: Set<number>;
   closedWork: Set<number>;
@@ -72,6 +73,7 @@ function makeFakeTracker(initial: TrackedIssue[]): IssueTrackerShape & {
   const clearedParking: number[] = [];
   const appended: Array<{ issue: number; markers: string[] }> = [];
   const approvalEvents = new Map<number, number>();
+  const approvalRemovals = new Map<number, ApprovalRemoval>();
   const suppressed = new Set<number>();
   const closedWork = new Set<number>();
   let nextNumber = Math.max(0, ...initial.map((i) => i.number)) + 1;
@@ -85,6 +87,7 @@ function makeFakeTracker(initial: TrackedIssue[]): IssueTrackerShape & {
     clearedParking,
     appended,
     approvalEvents,
+    approvalRemovals,
     claimReturns: true,
     suppressed,
     closedWork,
@@ -162,6 +165,11 @@ function makeFakeTracker(initial: TrackedIssue[]): IssueTrackerShape & {
         const i = issues.get(num);
         if (i) issues.set(num, { ...i, parked: false });
       }),
+    approvalRemoval: (num: number, requestEventId: number) =>
+      Effect.sync(() => {
+        const removal = approvalRemovals.get(num);
+        return removal !== undefined && removal.eventId > requestEventId ? removal : null;
+      }),
   };
   return tracker;
 }
@@ -169,6 +177,7 @@ function makeFakeTracker(initial: TrackedIssue[]): IssueTrackerShape & {
 function makeFakeRunner(): WorkerRunnerShape & {
   started: Array<{ issue: number; approval: number | null; threadId: string }>;
   retried: Array<{ thread: string; issue: number; event: number }>;
+  cancelled: Array<{ thread: string; reason: string }>;
   notifiedOrphans: Array<{ issue: number; slot: number }>;
   existingThreads: Map<string, string>;
   localBranches: Set<string>;
@@ -178,6 +187,7 @@ function makeFakeRunner(): WorkerRunnerShape & {
 } {
   const started: Array<{ issue: number; approval: number | null; threadId: string }> = [];
   const retried: Array<{ thread: string; issue: number; event: number }> = [];
+  const cancelled: Array<{ thread: string; reason: string }> = [];
   const notifiedOrphans: Array<{ issue: number; slot: number }> = [];
   const existingThreads = new Map<string, string>();
   const localBranches = new Set<string>();
@@ -191,6 +201,7 @@ function makeFakeRunner(): WorkerRunnerShape & {
   return {
     started,
     retried,
+    cancelled,
     notifiedOrphans,
     existingThreads,
     localBranches,
@@ -216,6 +227,10 @@ function makeFakeRunner(): WorkerRunnerShape & {
     retryApproval: (thread, issue, event) =>
       Effect.sync(() => {
         retried.push({ thread, issue, event });
+      }),
+    cancelApproval: (thread, reason) =>
+      Effect.sync(() => {
+        cancelled.push({ thread, reason });
       }),
   };
 }

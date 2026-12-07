@@ -4,7 +4,7 @@ import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import { PoolError } from "./errors";
 import { defaultSuppressionMarkers, workerBranchName } from "./protocol";
-import type { IssueTrackerShape } from "./services";
+import type { ApprovalRemoval, IssueTrackerShape } from "./services";
 import type {
   AppendEvidence,
   Command,
@@ -38,6 +38,15 @@ const LabelEventSchema = Schema.Struct({
   id: Schema.Int,
   event: Schema.String,
   label: Schema.optionalKey(LabelSchema),
+  actor: Schema.optionalKey(
+    Schema.NullOr(
+      Schema.Struct({
+        id: Schema.Int,
+        login: Schema.optionalKey(Schema.String),
+        type: Schema.optionalKey(Schema.String),
+      }),
+    ),
+  ),
 });
 const RestIssueSchema = Schema.Struct({
   number: Schema.Int,
@@ -317,6 +326,30 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
     return event.value.id;
   });
 
+  const approvalRemoval = Effect.fn("IssuePool.approvalRemoval")(function* (
+    number: number,
+    requestEventId: number,
+  ) {
+    if (labels.approvalNeeded === null) {
+      return yield* PoolError.make({ message: "Approval workflow is not enabled" });
+    }
+    const events = yield* pages(`${base}/issues/${number}/events?per_page=100`, LabelEventSchema);
+    const removal = Arr.findLast(
+      events,
+      (item) =>
+        item.id > requestEventId &&
+        item.event === "unlabeled" &&
+        item.label?.name === labels.approvalNeeded,
+    );
+    if (removal._tag === "None") return null;
+    const actor = removal.value.actor ?? null;
+    return {
+      eventId: removal.value.id,
+      actorId: actor?.id ?? null,
+      ...(actor?.login === undefined ? {} : { actorLogin: actor.login }),
+    } satisfies ApprovalRemoval;
+  });
+
   const currentApproval = Effect.fn("IssuePool.currentApproval")(function* (
     number: number,
     event: number,
@@ -539,6 +572,8 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
     }),
 
     approvalRequest,
+
+    approvalRemoval,
 
     parkApproval: Effect.fn("IssuePool.parkApproval")(function* (number: number, event: number) {
       if (labels.awaitingApproval === null) return "superseded" as const;

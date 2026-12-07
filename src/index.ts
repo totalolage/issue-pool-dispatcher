@@ -43,6 +43,7 @@ export {
   type AdmissionControlShape,
   type LaunchReservation,
   type ApprovalEvidence,
+  type ApprovalRemoval,
   CommandRunner,
   IssueTracker,
   type IssueTrackerShape,

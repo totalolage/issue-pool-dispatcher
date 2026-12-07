@@ -66,6 +66,12 @@ export interface PassOptions {
   readonly fetchMain: () => Effect.Effect<void, PoolError>;
   readonly signals?: ReadonlyArray<Signal>;
   readonly failedSources?: ReadonlyArray<string>;
+  /**
+   * GitHub user ID the dispatcher authenticates as. Required when
+   * `approval.trustedHumanActorIds` is non-empty, so the pass can prove the
+   * dispatcher is not one of the trusted humans.
+   */
+  readonly dispatcherActorId?: number | undefined;
 }
 
 export const runPass = Effect.fn("IssuePool.runPass")(function* ({

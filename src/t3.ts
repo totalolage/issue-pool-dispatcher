@@ -430,6 +430,8 @@ export const createT3Runner = Effect.fn("IssuePool.createT3Runner")(function* ({
       }
       return threadId;
     }),
+    // TODO(scaffold): replaced by the T3 cancel implementation.
+    cancelApproval: () => Effect.void,
   } satisfies WorkerRunnerShape;
 });
 

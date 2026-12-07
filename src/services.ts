@@ -35,6 +35,20 @@ export interface IssueTrackerShape {
   ): Effect.Effect<"parked" | "pending" | "superseded", PoolError>;
   releaseApproval(number: number, event: number, parked?: boolean): Effect.Effect<void, PoolError>;
   clearParking(number: number): Effect.Effect<void, PoolError>;
+  /**
+   * The latest `unlabeled` event for the approval label after `requestEventId`,
+   * or null when the label has not been removed since that request.
+   */
+  approvalRemoval(
+    number: number,
+    requestEventId: number,
+  ): Effect.Effect<ApprovalRemoval | null, PoolError>;
+}
+
+export interface ApprovalRemoval {
+  readonly eventId: number;
+  readonly actorId: number | null;
+  readonly actorLogin?: string | undefined;
 }
 
 export class IssueTracker extends Context.Service<IssueTracker, IssueTrackerShape>()(
@@ -67,6 +81,11 @@ export interface WorkerRunnerShape {
   ): Effect.Effect<{ readonly decision: string } | null, PoolError>;
   approvalFinished(thread: string): Effect.Effect<boolean, PoolError>;
   retryApproval(thread: string, issue: number, event: number): Effect.Effect<void, PoolError>;
+  /**
+   * Stop any active run on an approval thread and settle it with a note. Must be
+   * idempotent when the thread is already idle or settled.
+   */
+  cancelApproval(thread: string, reason: string): Effect.Effect<void, PoolError>;
 }
 
 export class WorkerRunner extends Context.Service<WorkerRunner, WorkerRunnerShape>()(
