@@ -17,6 +17,22 @@ export {
   resolveRepository,
   verifyProjectOrigin,
 } from "./github";
+export {
+  type GitHubActor,
+  type GitHubAppSettings,
+  type GitHubAuth,
+  type GitHubAuthEnv,
+  type GitHubFetch,
+  type GitHubPrivateKeySource,
+  githubAppEnv,
+  type ReadPrivateKeyFile,
+  readGitHubAppSettings,
+  readPrivateKeyFile,
+  resolveAmbientActor,
+  resolveGitHubAuth,
+  signGitHubAppJwt,
+  withGitHubAuth,
+} from "./github-auth";
 export { acquireStateLock } from "./lock";
 export {
   approvalBranchName,
@@ -32,6 +48,7 @@ export {
 } from "./protocol";
 export {
   approveEvent,
+  type GitHubAuthOptions,
   type PoolStatusReport,
   readPoolStatus,
   runPool,

@@ -126,6 +126,7 @@ export const resolveRepository = Effect.fn("IssuePool.resolveRepository")(functi
   expectedOwnerId,
   expectedOwnerType,
   reporterId,
+  authenticatedActorId,
 }: {
   readonly run: Command;
   readonly slug: string;
@@ -133,6 +134,8 @@ export const resolveRepository = Effect.fn("IssuePool.resolveRepository")(functi
   readonly expectedOwnerId?: number | undefined;
   readonly expectedOwnerType?: "Organization" | "User" | undefined;
   readonly reporterId?: number | undefined;
+  /** The dispatcher's resolved GitHub actor ID; required when `reporterId` is set. */
+  readonly authenticatedActorId?: number | undefined;
 }) {
   if (!isGitHubRepositorySlug(slug)) {
     return yield* PoolError.make({ message: "--repo must be a GitHub owner/name" });
@@ -157,8 +160,12 @@ export const resolveRepository = Effect.fn("IssuePool.resolveRepository")(functi
     });
   }
   if (reporterId !== undefined) {
-    const authUserId = yield* api(run, ["user", "--jq", ".id"]).pipe(Effect.map(Str.trim));
-    if (authUserId !== String(reporterId)) {
+    if (authenticatedActorId === undefined) {
+      return yield* PoolError.make({
+        message: "reporterId is configured but the authenticated GitHub actor was not resolved",
+      });
+    }
+    if (authenticatedActorId !== reporterId) {
       return yield* PoolError.make({
         message: "Authenticated GitHub account does not match the configured reporterId",
       });
