@@ -103,13 +103,15 @@ On the next `--apply` pass, the dispatcher reads the issue's label events. If th
 
 1. posts an audit comment on the issue with the request event, the removal event, and the actor ID (the comment carries a hidden marker, so a retry does not post it twice);
 2. removes `awaiting-approval` if the issue was parked;
-3. stops and settles the approval worker's T3 thread, if one exists;
+3. sends the approval worker's T3 thread a cancellation note, if a thread exists (see the limitation below);
 4. records the override in SQLite (`approval_manual_override`), which counts as an authorized handoff from then on;
 5. dispatches the issue in the same pass if it is otherwise eligible.
 
 This works whether no approval worker has started yet, the worker is still running, or the issue is parked. A duplicate sibling whose approval was overridden no longer blocks its group. Re-adding `approval-needed` creates a new label event, which goes through the approval gate again. A dry run lists planned overrides under `manualOverrides` and changes nothing.
 
 A removal by anyone else, by a deleted account, or by a bot still fails closed. So does any removal when `trustedHumanActorIds` is empty or unset.
+
+The installed `t3` CLI can start, message, list and show threads, but it cannot interrupt a run, archive a thread, or settle it. The dispatcher therefore cancels an approval worker by sending its thread a marked cancellation note with `t3 thread send`. If the worker is in the middle of a turn, that turn is not stopped: the note runs as its next turn, so the worker may finish its current step first. If the worker is idle, the note starts one short turn in which it is told to stop, cancel its subagents, and confirm. The note is sent once per approval brief. Missing, deleted, and archived threads are skipped, and the dispatcher never writes to T3's database. T3 settles the thread on its own once it goes idle. The override has already removed the worker's assignment, so a late result from that thread cannot release or park the issue.
 
 ### Actor separation
 

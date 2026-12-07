@@ -82,8 +82,10 @@ export interface WorkerRunnerShape {
   approvalFinished(thread: string): Effect.Effect<boolean, PoolError>;
   retryApproval(thread: string, issue: number, event: number): Effect.Effect<void, PoolError>;
   /**
-   * Stop any active run on an approval thread and settle it with a note. Must be
-   * idempotent when the thread is already idle or settled.
+   * Ask an approval thread to stop, with a note explaining why. Best effort: the
+   * T3 CLI cannot interrupt a running turn, so the note runs as the thread's
+   * next turn (or wakes an idle thread for one short turn). Must be idempotent,
+   * and a missing, deleted or archived thread is a no-op.
    */
   cancelApproval(thread: string, reason: string): Effect.Effect<void, PoolError>;
 }
