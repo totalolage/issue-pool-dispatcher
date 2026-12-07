@@ -531,30 +531,32 @@ export const createT3Runner = Effect.fn("IssuePool.createT3Runner")(function* ({
   } satisfies WorkerRunnerShape;
 });
 
+/** Root pool threads whose own run or any descendant subagent is still active; one entry per root. */
 export const activePoolWorkers = (project: T3Project, branchPrefix = "issue-pool") =>
   readRegistry(project.registry, (db) =>
     db
       .query<{ id: string }, [string, string]>(`
-        WITH RECURSIVE pool_threads(id) AS (
-          SELECT thread_id FROM orchestration_v2_projection_threads
+        WITH RECURSIVE pool_threads(root_id, id) AS (
+          SELECT thread_id, thread_id FROM orchestration_v2_projection_threads
           WHERE project_id = ? AND deleted_at IS NULL
             AND json_extract(payload_json, '$.branch') LIKE ?
             AND json_extract(payload_json, '$.lineage.parentThreadId') IS NULL
           UNION
-          SELECT subagent.child_thread_id FROM orchestration_v2_projection_subagents AS subagent
+          SELECT pool_threads.root_id, subagent.child_thread_id
+          FROM orchestration_v2_projection_subagents AS subagent
           JOIN pool_threads ON pool_threads.id = subagent.thread_id
           WHERE subagent.child_thread_id IS NOT NULL
         )
-        SELECT pool_threads.id FROM pool_threads
+        SELECT DISTINCT pool_threads.root_id AS id FROM pool_threads
         WHERE EXISTS (
           SELECT 1 FROM orchestration_v2_projection_runs AS run
           WHERE run.thread_id = pool_threads.id AND run.completed_at IS NULL
         )
-        UNION
-        SELECT coalesce(subagent.child_thread_id, subagent.subagent_id)
-        FROM orchestration_v2_projection_subagents AS subagent
-        JOIN pool_threads ON pool_threads.id = subagent.thread_id
-        WHERE subagent.completed_at IS NULL
+        OR EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_subagents AS subagent
+          WHERE subagent.thread_id = pool_threads.id AND subagent.completed_at IS NULL
+        )
+        ORDER BY id
       `)
       .all(project.id, `${branchPrefix}/%`),
   );

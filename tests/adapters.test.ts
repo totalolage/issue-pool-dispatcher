@@ -130,45 +130,98 @@ describe("github repository verification", () => {
   });
 });
 
+const REGISTRY_SCHEMA = `
+  CREATE TABLE orchestration_v2_projection_threads (
+    thread_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    deleted_at TEXT
+  );
+  CREATE TABLE orchestration_v2_projection_runs (
+    run_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    completed_at TEXT
+  );
+  CREATE TABLE orchestration_v2_projection_subagents (
+    subagent_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    child_thread_id TEXT,
+    origin TEXT NOT NULL,
+    status TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    completed_at TEXT,
+    payload_json TEXT NOT NULL
+  );
+  CREATE TABLE orchestration_v2_projection_messages (
+    message_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    run_id TEXT,
+    role TEXT NOT NULL,
+    streaming INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+  );
+`;
+
+function openRegistry() {
+  const dir = makeTempDir();
+  const registryPath = join(dir, "statev2.sqlite");
+  const db = new Database(registryPath);
+  db.exec(REGISTRY_SCHEMA);
+  const project = { id: "proj-1", root: dir, registry: registryPath, worktrees: dir };
+  return {
+    db,
+    project,
+    thread: (id: string, branch: string | null, parentThreadId: string | null) =>
+      db.query("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, NULL)").run(
+        id,
+        "proj-1",
+        JSON.stringify({ branch, lineage: { parentThreadId } }),
+      ),
+    run,
+    subagent: (id: string, threadId: string, childThreadId: string, done: boolean) => {
+      db.query("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, NULL)").run(
+        childThreadId,
+        "proj-1",
+        JSON.stringify({
+          branch: null,
+          lineage: { parentThreadId: threadId, relationshipToParent: "subagent" },
+        }),
+      );
+      db.query(
+        "INSERT INTO orchestration_v2_projection_subagents VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      ).run(
+        id,
+        threadId,
+        childThreadId,
+        "app_owned",
+        done ? "completed" : "running",
+        "2026-12-05T00:00:00Z",
+        done ? "2026-12-05T00:01:00Z" : null,
+        JSON.stringify({ prompt: "work" }),
+      );
+      run(`run-${childThreadId}`, childThreadId, done);
+    },
+  };
+  function run(id: string, threadId: string, done: boolean) {
+    db.query("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?)").run(
+      id,
+      threadId,
+      1,
+      done ? "completed" : "running",
+      done ? "2026-12-05T00:01:00Z" : null,
+    );
+  }
+}
+
 describe("T3 SQLite registry verification", () => {
   test("verifies council speaker lineage, member count, human approval, and active workers", async () => {
     const dir = makeTempDir();
     const registryPath = join(dir, "statev2.sqlite");
     const db = new Database(registryPath);
-    db.exec(`
-      CREATE TABLE orchestration_v2_projection_threads (
-        thread_id TEXT PRIMARY KEY,
-        project_id TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        deleted_at TEXT
-      );
-      CREATE TABLE orchestration_v2_projection_runs (
-        run_id TEXT PRIMARY KEY,
-        thread_id TEXT NOT NULL,
-        ordinal INTEGER NOT NULL,
-        status TEXT NOT NULL,
-        completed_at TEXT
-      );
-      CREATE TABLE orchestration_v2_projection_subagents (
-        subagent_id TEXT PRIMARY KEY,
-        thread_id TEXT NOT NULL,
-        child_thread_id TEXT,
-        origin TEXT NOT NULL,
-        status TEXT NOT NULL,
-        started_at TEXT NOT NULL,
-        completed_at TEXT,
-        payload_json TEXT NOT NULL
-      );
-      CREATE TABLE orchestration_v2_projection_messages (
-        message_id TEXT PRIMARY KEY,
-        thread_id TEXT NOT NULL,
-        run_id TEXT,
-        role TEXT NOT NULL,
-        streaming INTEGER NOT NULL,
-        created_at TEXT NOT NULL,
-        payload_json TEXT NOT NULL
-      );
-    `);
+    db.exec(REGISTRY_SCHEMA);
 
     const repo: RepositoryInfo = { id: 99, full_name: "Acme/App", owner: { id: 1 } };
     const tokens = approvalTokens(99, 10, 777);
@@ -310,6 +363,61 @@ describe("T3 SQLite registry verification", () => {
 
     const active = await Effect.runPromise(activePoolWorkers(project));
     expect(active).toEqual([{ id: "root-1" }]);
+  });
+});
+
+describe("activePoolWorkers", () => {
+  test("collapses active subagents, including nested ones, onto their root thread", async () => {
+    const registry = openRegistry();
+    registry.thread("root-1", "issue-pool/issue-1", null);
+    registry.run("run-root-1", "root-1", false);
+    for (let i = 0; i < 10; i++) registry.subagent(`sub-${i}`, "root-1", `child-${i}`, false);
+    registry.subagent("sub-grand", "child-0", "grandchild-0", false);
+    registry.db.close();
+
+    const active = await Effect.runPromise(activePoolWorkers(registry.project));
+    expect(active).toEqual([{ id: "root-1" }]);
+  });
+
+  test("counts a root whose own run finished while a subagent is still active", async () => {
+    const registry = openRegistry();
+    registry.thread("root-1", "issue-pool/issue-1", null);
+    registry.run("run-root-1", "root-1", true);
+    registry.subagent("sub-done", "root-1", "child-done", true);
+    registry.subagent("sub-live", "root-1", "child-live", false);
+    registry.db.close();
+
+    const active = await Effect.runPromise(activePoolWorkers(registry.project));
+    expect(active).toEqual([{ id: "root-1" }]);
+  });
+
+  test("counts each distinct active root once", async () => {
+    const registry = openRegistry();
+    registry.thread("root-a", "issue-pool/issue-1", null);
+    registry.run("run-root-a", "root-a", false);
+    registry.subagent("sub-a", "root-a", "child-a", false);
+    registry.thread("root-b", "issue-pool/issue-2", null);
+    registry.run("run-root-b", "root-b", true);
+    registry.subagent("sub-b", "root-b", "child-b", true);
+    registry.subagent("sub-b-grand", "child-b", "grandchild-b", false);
+    registry.thread("other", "feature/other", null);
+    registry.run("run-other", "other", false);
+    registry.db.close();
+
+    const active = await Effect.runPromise(activePoolWorkers(registry.project));
+    expect(active).toEqual([{ id: "root-a" }, { id: "root-b" }]);
+  });
+
+  test("returns nothing when the root and all subagents are completed", async () => {
+    const registry = openRegistry();
+    registry.thread("root-1", "issue-pool/issue-1", null);
+    registry.run("run-root-1", "root-1", true);
+    registry.subagent("sub-1", "root-1", "child-1", true);
+    registry.subagent("sub-grand", "child-1", "grandchild-1", true);
+    registry.db.close();
+
+    const active = await Effect.runPromise(activePoolWorkers(registry.project));
+    expect(active).toEqual([]);
   });
 });
 
