@@ -22,6 +22,20 @@ import type { Command, PoolConfig, RepositoryInfo } from "./types";
 const homePrefix = /^~(?=\/|$)/;
 const jsonFlags = ["--log-level", "none", "--json"] as const;
 
+/** First line of every approval cancellation note; marks the thread as already cancelled. */
+export const approvalCancelledMarker = "<!-- issue-pool-approval-cancelled -->";
+
+export const renderApprovalCancelNote = (reason: string) => {
+  const why = Str.trim(reason) === "" ? "A trusted human cancelled this approval." : Str.trim(reason);
+  return [
+    approvalCancelledMarker,
+    "",
+    `Approval cancelled. ${why}`,
+    "",
+    "Stop all work on this approval now. Do not post to GitHub, push, merge, or start new work for it. Cancel any subagents still running for it, then reply with one line confirming that you stopped.",
+  ].join("\n");
+};
+
 const ThreadSnapshot = Schema.Struct({
   thread: Schema.Struct({
     threadId: Schema.String,
@@ -430,8 +444,57 @@ export const createT3Runner = Effect.fn("IssuePool.createT3Runner")(function* ({
       }
       return threadId;
     }),
-    // TODO(scaffold): replaced by the T3 cancel implementation.
-    cancelApproval: () => Effect.void,
+    // The installed t3 CLI (v0.1.5) exposes only `thread list|start|send|show`: it cannot
+    // interrupt a run, archive a thread, or settle it. The best supported cancel is therefore a
+    // `thread send` note. On a busy thread T3 queues it as the next turn and does not interrupt the
+    // current one, so the worker may finish its in-flight turn before it reads the note. T3 settles
+    // threads on its own once they go idle.
+    //
+    // Idempotency: a missing, deleted or archived thread is a no-op. Otherwise the note is skipped
+    // when the latest dispatcher message on the thread (an approval brief envelope or a
+    // cancellation note) is already a cancellation note. T3 records a queued `thread send` message
+    // immediately, so a second call while the note is still queued is skipped too, and a later
+    // `retryApproval` brief re-arms the cancel. Settled state is not used as a skip signal because
+    // T3 auto-settles idle threads, including approval threads that are waiting for a human.
+    cancelApproval: Effect.fn("IssuePool.cancelApproval")(function* (
+      threadId: string,
+      reason: string,
+    ) {
+      const state = yield* readRegistry(project.registry, (db) => {
+        const thread = db
+          .query<{ project: string; archived: number }, [string]>(`
+            SELECT project_id AS project, archived_at IS NOT NULL AS archived
+            FROM orchestration_v2_projection_threads
+            WHERE thread_id = ? AND deleted_at IS NULL
+          `)
+          .get(threadId);
+        if (thread === null) return null;
+        const texts = db
+          .query<{ text: string | null }, [string]>(`
+            SELECT json_extract(payload_json, '$.text') AS text
+            FROM orchestration_v2_projection_messages
+            WHERE thread_id = ? AND role = 'user'
+            ORDER BY created_at, message_id
+          `)
+          .all(threadId)
+          .map(({ text }) => text ?? "");
+        return { ...thread, texts };
+      });
+      if (state === null || state.archived === 1) return;
+      if (state.project !== project.id) {
+        return yield* PoolError.make({ message: "Unexpected T3 thread" });
+      }
+      const latest = Arr.findLast(
+        state.texts,
+        (text) => text.startsWith(approvalCancelledMarker) || parseBriefEnvelope(text) !== null,
+      );
+      if (latest._tag === "Some" && latest.value.startsWith(approvalCancelledMarker)) return;
+      yield* run({
+        executable,
+        args: ["thread", "send", ...jsonFlags, threadId, "-"],
+        input: renderApprovalCancelNote(reason),
+      });
+    }),
   } satisfies WorkerRunnerShape;
 });
 
