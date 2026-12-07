@@ -66,8 +66,99 @@ bunx issue-pool approve 123456 --apply --state ~/.local/state/repo-issue-pool/po
 bunx issue-pool status --state ~/.local/state/repo-issue-pool/pool.sqlite
 
 # Render or write systemd user service and timer units
-bunx issue-pool systemd --write ~/.config/systemd/user
+bunx issue-pool systemd --write ~/.config/systemd/user [--environment-file /absolute/path]
 ```
+
+## GitHub authentication
+
+The dispatcher can act as a dedicated GitHub App. Set these variables:
+
+| Variable | Value |
+| --- | --- |
+| `ISSUE_POOL_GITHUB_APP_ID` | The App ID |
+| `ISSUE_POOL_GITHUB_INSTALLATION_ID` | The installation ID for the repository owner |
+| `ISSUE_POOL_GITHUB_APP_PRIVATE_KEY_FILE` | Path to the App's PEM key. The dispatcher refuses a key file that group or other users can read. |
+| `ISSUE_POOL_GITHUB_APP_PRIVATE_KEY` | The PEM itself, as an alternative to the file. Literal `\n` escapes are accepted. |
+
+Set exactly one of the two key variables. On each pass the dispatcher signs an App JWT, mints a short-lived installation token, gives it only to `gh`, and acts as the App's bot user (`<slug>[bot]`). If you set `reporterId`, set it to that bot's user ID. If only some of the variables are set, the pass fails and names the missing ones. The dispatcher never writes the token or the key to logs, errors, or GitHub comments.
+
+Keep the variables in a systemd environment file owned by the service user with mode 0600. Point the unit at it with `systemd.environmentFile` in the config or `issue-pool systemd --environment-file /absolute/path`. The unit fails to start if the file is missing. Never put these values in `issue-pool.config.ts`.
+
+When none of the App variables is set, the dispatcher falls back to `GH_TOKEN` or your existing `gh auth login`. Use this for local development.
+
+## Approval labels and trusted human overrides
+
+With `approval` configured, an issue labeled `approval-needed` gets an approval worker before any implementation worker. The worker either reaches council consensus, which releases the issue to `planned`, or asks for a human decision, which parks the issue under `awaiting-approval`. The dispatcher removes `approval-needed` itself only after it has a verified handoff. Any other removal fails closed with `Approval label removed without a verified handoff`.
+
+A trusted human can also approve directly in the GitHub UI by removing `approval-needed`. List their GitHub user IDs in `approval.trustedHumanActorIds`:
+
+```ts
+approval: {
+  trustedHumanActorIds: [41711263],
+  brief: ...,
+},
+```
+
+On the next `--apply` pass, the dispatcher reads the issue's label events. If the latest `approval-needed` request was removed afterwards by a listed ID, it:
+
+1. posts an audit comment on the issue with the request event, the removal event, and the actor ID (the comment carries a hidden marker, so a retry does not post it twice);
+2. removes `awaiting-approval` if the issue was parked;
+3. stops and settles the approval worker's T3 thread, if one exists;
+4. records the override in SQLite (`approval_manual_override`), which counts as an authorized handoff from then on;
+5. dispatches the issue in the same pass if it is otherwise eligible.
+
+This works whether no approval worker has started yet, the worker is still running, or the issue is parked. A duplicate sibling whose approval was overridden no longer blocks its group. Re-adding `approval-needed` creates a new label event, which goes through the approval gate again. A dry run lists planned overrides under `manualOverrides` and changes nothing.
+
+A removal by anyone else, by a deleted account, or by a bot still fails closed. So does any removal when `trustedHumanActorIds` is empty or unset.
+
+### Actor separation
+
+The override is only sound if the dispatcher and the trusted humans are different GitHub identities. The dispatcher also removes `approval-needed` when it releases an issue, and GitHub records the authenticated account as the actor. If the dispatcher used a trusted human's token, its own removals would look like that human's.
+
+For this reason the pass refuses to run when the dispatcher's authenticated actor ID is in `trustedHumanActorIds`, or when that ID cannot be resolved. Run the dispatcher as a GitHub App, as described above. The same rule applies to workers: any T3 worker or tool that can touch approval labels must not use a trusted human's token either.
+
+### Example: KvitBit
+
+`~/.t3/projects/invoicarr/issue-pool.config.ts`:
+
+```ts
+export default definePool({
+  repo: "KvitBit/KvitBit",
+  // ...labels, worker, intake
+  approval: {
+    trustedHumanActorIds: [41711263], // totalolage
+    brief: ...,
+  },
+  systemd: {
+    serviceName: "kvitbit-issue-pool",
+    environmentFile: "/home/dev/.config/issue-pool/kvitbit.env",
+  },
+});
+```
+
+`/home/dev/.config/issue-pool/kvitbit.env` (mode 0600):
+
+```ini
+ISSUE_POOL_GITHUB_APP_ID=<app id>
+ISSUE_POOL_GITHUB_INSTALLATION_ID=<installation id>
+ISSUE_POOL_GITHUB_APP_PRIVATE_KEY_FILE=/home/dev/.config/issue-pool/kvitbit-app.pem
+```
+
+`issue-pool systemd --write ~/.config/systemd/user` then writes `~/.config/systemd/user/kvitbit-issue-pool.service`:
+
+```ini
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.t3/projects/invoicarr
+Environment=PATH=%h/.local/bin:%h/.bun/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/home/dev/.config/issue-pool/kvitbit.env
+StateDirectory=kvitbit-issue-pool
+UMask=0077
+ExecStart=/usr/bin/flock -n "%S/kvitbit-issue-pool/pass.lock" %h/.bun/bin/bun x issue-pool run --apply --config "issue-pool.config.ts" --state "%S/kvitbit-issue-pool/pool.sqlite" --project "%h/.t3/projects/invoicarr"
+TimeoutStartSec=10min
+```
+
+Run `systemctl --user daemon-reload` after writing the unit. Issues #343, #344, and #345 had `approval-needed` removed by hand and currently fail closed. Once the dispatcher runs as the App with this config, the first apply pass reconciles each one whose latest removal was made by totalolage (41711263). One removed by anyone else keeps failing closed.
 
 ## GitHub issue dependencies
 
