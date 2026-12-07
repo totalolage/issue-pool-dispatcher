@@ -1,4 +1,5 @@
 import { homedir } from "node:os";
+import { PoolError } from "./errors";
 import type { PoolConfig } from "./types";
 
 export interface SystemdUnits {
@@ -25,12 +26,28 @@ function toSystemdHomePath(absPath: string): string {
   return escapeSpecifiers(absPath);
 }
 
+/**
+ * Validates an `EnvironmentFile=` path. It must be absolute (so it cannot carry
+ * systemd's optional `-` prefix, and a missing file fails the unit) and must
+ * not contain control characters that could inject unit directives.
+ */
+function environmentFileDirective(path: string): string {
+  if (!path.startsWith("/") || /[\x00-\x1f\x7f]/.test(path) || path.trimEnd() !== path) {
+    throw PoolError.make({
+      message: "systemd environment file must be an absolute path without control characters or trailing whitespace",
+    });
+  }
+  return `EnvironmentFile=${escapeSpecifiers(path)}`;
+}
+
 export function renderSystemdUnits(
   config: PoolConfig,
   options: {
     readonly projectRoot: string;
     readonly configPath?: string | undefined;
     readonly execBin?: string | undefined;
+    /** Overrides `config.systemd.environmentFile`. */
+    readonly environmentFile?: string | undefined;
   },
 ): SystemdUnits {
   const serviceName =
@@ -52,6 +69,7 @@ export function renderSystemdUnits(
     "/bin",
   ];
   const uniquePath = [...new Set(pathEntries)].join(":");
+  const environmentFile = options.environmentFile ?? config.systemd?.environmentFile;
 
   const serviceContent = [
     "[Unit]",
@@ -61,6 +79,7 @@ export function renderSystemdUnits(
     "Type=oneshot",
     `WorkingDirectory=${projectSpec}`,
     `Environment=PATH=${uniquePath}`,
+    ...(environmentFile === undefined ? [] : [environmentFileDirective(environmentFile)]),
     `StateDirectory=${serviceName}`,
     "UMask=0077",
     `ExecStart=/usr/bin/flock -n ${quoteArgument(`%S/${escapeSpecifiers(serviceName)}/pass.lock`)} ${execBin} run --apply --config ${quoteArgument(escapeSpecifiers(configPath))} --state ${quoteArgument(`%S/${escapeSpecifiers(serviceName)}/pool.sqlite`)} --project ${quoteArgument(projectSpec)}`,
