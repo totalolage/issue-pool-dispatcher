@@ -25,6 +25,10 @@ const jsonFlags = ["--log-level", "none", "--json"] as const;
 /** First line of every approval cancellation note; marks the thread as already cancelled. */
 export const approvalCancelledMarker = "<!-- issue-pool-approval-cancelled -->";
 
+const legacyApprovalBriefMarker = "<!-- issue-pool-approval-brief -->";
+
+const isCancelNote = (text: string) => Str.split(text, "\n")[0] === approvalCancelledMarker;
+
 export const renderApprovalCancelNote = (reason: string) => {
   const why = Str.trim(reason) === "" ? "A trusted human cancelled this approval." : Str.trim(reason);
   return [
@@ -32,7 +36,9 @@ export const renderApprovalCancelNote = (reason: string) => {
     "",
     `Approval cancelled. ${why}`,
     "",
-    "Stop all work on this approval now. Do not post to GitHub, push, merge, or start new work for it. Cancel any subagents still running for it, then reply with one line confirming that you stopped.",
+    "Stop all work on this approval now. Do not post to GitHub, push, merge, or start new work for it. Do not write any ISSUE_POOL_ marker lines. Cancel any subagents still running for it, then reply with one line confirming that you stopped.",
+    "",
+    "Later subagent or council results and later replies do not revive this approval. Only a new approval brief from the dispatcher can.",
   ].join("\n");
 };
 
@@ -130,6 +136,21 @@ export const createT3Runner = Effect.fn("IssuePool.createT3Runner")(function* ({
   const baseBranch = config.baseBranch ?? "main";
   const humanName = config.approval?.humanName ?? "Maintainer";
   const minCouncilMembers = config.approval?.minCouncilMembers ?? 2;
+
+  const isApprovalBrief = (text: string) => {
+    const envelope = parseBriefEnvelope(text);
+    return (
+      envelope !== null &&
+      (envelope.repoId === undefined || envelope.repoId === repo.id) &&
+      (envelope.eventId !== undefined || text.startsWith(legacyApprovalBriefMarker))
+    );
+  };
+  /** Whether the latest dispatcher message among user `texts` is a cancellation note. */
+  const cancelledSinceBrief = (texts: ReadonlyArray<string>) =>
+    Option.exists(
+      Arr.findLast(texts, (text) => isCancelNote(text) || isApprovalBrief(text)),
+      isCancelNote,
+    );
 
   const localBranches = yield* Effect.cached(
     run({
@@ -336,6 +357,8 @@ export const createT3Runner = Effect.fn("IssuePool.createT3Runner")(function* ({
         `)
         .all(threadId),
     );
+    const userTexts = messages.flatMap(({ role, text }) => (role === "user" ? [text ?? ""] : []));
+    if (cancelledSinceBrief(userTexts)) return null;
     const lines = (index: number) => Str.split(messages[index]?.text ?? "", "\n");
     const final = Arr.findLastIndex(messages, ({ role }) => role === "assistant");
     if (final._tag === "None") return null;
@@ -351,9 +374,15 @@ export const createT3Runner = Effect.fn("IssuePool.createT3Runner")(function* ({
         lines(index).includes(tokens.humanApproval),
     );
     if (brief._tag === "None") return null;
+    // `t3 thread send` stores dispatcher messages as createdBy "user" too, so briefs and
+    // cancellation notes are excluded by content.
     const replied = Arr.some(
       messages.slice(brief.value + 1, final.value),
-      ({ role, author }) => role === "user" && author === "user",
+      ({ role, author, text }) =>
+        role === "user" &&
+        author === "user" &&
+        !isCancelNote(text ?? "") &&
+        parseBriefEnvelope(text ?? "") === null,
     );
     return replied ? { decision } : null;
   });
@@ -444,31 +473,39 @@ export const createT3Runner = Effect.fn("IssuePool.createT3Runner")(function* ({
       }
       return threadId;
     }),
-    // The installed t3 CLI (v0.1.5) exposes only `thread list|start|send|show`: it cannot
-    // interrupt a run, archive a thread, or settle it. The best supported cancel is therefore a
-    // `thread send` note. On a busy thread T3 queues it as the next turn and does not interrupt the
-    // current one, so the worker may finish its in-flight turn before it reads the note. T3 settles
-    // threads on its own once they go idle.
+    // Best effort. The installed t3 CLI (v0.1.5) exposes only `thread list|start|send|show`: it
+    // cannot interrupt a run, archive a thread, or settle it. The best supported cancel is a
+    // `thread send` note. On a busy thread T3 queues it as the next turn and does not interrupt
+    // the current one, so the worker may finish its in-flight turn before it reads the note. On an
+    // idle thread the note starts a short turn. T3 settles threads on its own once they go idle.
     //
-    // Idempotency: a missing, deleted or archived thread is a no-op. Otherwise the note is skipped
-    // when the latest dispatcher message on the thread (an approval brief envelope or a
-    // cancellation note) is already a cancellation note. T3 records a queued `thread send` message
-    // immediately, so a second call while the note is still queued is skipped too, and a later
-    // `retryApproval` brief re-arms the cancel. Settled state is not used as a skip signal because
-    // T3 auto-settles idle threads, including approval threads that are waiting for a human.
+    // Guards: a missing or deleted thread is a no-op; a thread from another project, a non-root
+    // thread, or one without an approval brief for this repository is a PoolError; an archived
+    // thread is a no-op.
+    //
+    // Idempotency: the note is skipped when the latest dispatcher message on the thread (an
+    // approval brief or a cancellation note, first line `approvalCancelledMarker`) is already a
+    // cancellation note. T3 records a queued `thread send` message immediately, so a second call
+    // while the note is still queued is skipped too, and a later `retryApproval` brief re-arms the
+    // cancel. Settled state is not a skip signal because T3 auto-settles idle threads, including
+    // approval threads that are waiting for a human.
     cancelApproval: Effect.fn("IssuePool.cancelApproval")(function* (
       threadId: string,
       reason: string,
     ) {
       const state = yield* readRegistry(project.registry, (db) => {
         const thread = db
-          .query<{ project: string; archived: number }, [string]>(`
-            SELECT project_id AS project, archived_at IS NOT NULL AS archived
+          .query<{ project: string; archived: number; root: number }, [string]>(`
+            SELECT project_id AS project, archived_at IS NOT NULL AS archived,
+              json_extract(payload_json, '$.lineage.parentThreadId') IS NULL AS root
             FROM orchestration_v2_projection_threads
             WHERE thread_id = ? AND deleted_at IS NULL
           `)
           .get(threadId);
-        if (thread === null) return null;
+        if (thread === null) return { kind: "gone" } as const;
+        if (thread.project !== project.id) return { kind: "foreign" } as const;
+        if (thread.archived === 1) return { kind: "gone" } as const;
+        if (thread.root !== 1) return { kind: "foreign" } as const;
         const texts = db
           .query<{ text: string | null }, [string]>(`
             SELECT json_extract(payload_json, '$.text') AS text
@@ -478,17 +515,13 @@ export const createT3Runner = Effect.fn("IssuePool.createT3Runner")(function* ({
           `)
           .all(threadId)
           .map(({ text }) => text ?? "");
-        return { ...thread, texts };
+        return { kind: "live", texts } as const;
       });
-      if (state === null || state.archived === 1) return;
-      if (state.project !== project.id) {
-        return yield* PoolError.make({ message: "Unexpected T3 thread" });
+      if (state.kind === "gone") return;
+      if (state.kind === "foreign" || !Arr.some(state.texts, isApprovalBrief)) {
+        return yield* PoolError.make({ message: "Unexpected T3 approval thread" });
       }
-      const latest = Arr.findLast(
-        state.texts,
-        (text) => text.startsWith(approvalCancelledMarker) || parseBriefEnvelope(text) !== null,
-      );
-      if (latest._tag === "Some" && latest.value.startsWith(approvalCancelledMarker)) return;
+      if (cancelledSinceBrief(state.texts)) return;
       yield* run({
         executable,
         args: ["thread", "send", ...jsonFlags, threadId, "-"],
