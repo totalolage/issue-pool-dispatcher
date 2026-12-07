@@ -4,7 +4,7 @@ import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import { PoolError } from "./errors";
 import { defaultSuppressionMarkers, workerBranchName } from "./protocol";
-import type { IssueTrackerShape } from "./services";
+import type { ApprovalRemoval, IssueTrackerShape } from "./services";
 import type {
   AppendEvidence,
   Command,
@@ -38,6 +38,15 @@ const LabelEventSchema = Schema.Struct({
   id: Schema.Int,
   event: Schema.String,
   label: Schema.optionalKey(LabelSchema),
+  actor: Schema.optionalKey(
+    Schema.NullOr(
+      Schema.Struct({
+        id: Schema.Int,
+        login: Schema.optionalKey(Schema.String),
+        type: Schema.optionalKey(Schema.String),
+      }),
+    ),
+  ),
 });
 const RestIssueSchema = Schema.Struct({
   number: Schema.Int,
@@ -117,6 +126,7 @@ export const resolveRepository = Effect.fn("IssuePool.resolveRepository")(functi
   expectedOwnerId,
   expectedOwnerType,
   reporterId,
+  authenticatedActorId,
 }: {
   readonly run: Command;
   readonly slug: string;
@@ -124,6 +134,8 @@ export const resolveRepository = Effect.fn("IssuePool.resolveRepository")(functi
   readonly expectedOwnerId?: number | undefined;
   readonly expectedOwnerType?: "Organization" | "User" | undefined;
   readonly reporterId?: number | undefined;
+  /** The dispatcher's resolved GitHub actor ID; required when `reporterId` is set. */
+  readonly authenticatedActorId?: number | undefined;
 }) {
   if (!isGitHubRepositorySlug(slug)) {
     return yield* PoolError.make({ message: "--repo must be a GitHub owner/name" });
@@ -148,8 +160,12 @@ export const resolveRepository = Effect.fn("IssuePool.resolveRepository")(functi
     });
   }
   if (reporterId !== undefined) {
-    const authUserId = yield* api(run, ["user", "--jq", ".id"]).pipe(Effect.map(Str.trim));
-    if (authUserId !== String(reporterId)) {
+    if (authenticatedActorId === undefined) {
+      return yield* PoolError.make({
+        message: "reporterId is configured but the authenticated GitHub actor was not resolved",
+      });
+    }
+    if (authenticatedActorId !== reporterId) {
       return yield* PoolError.make({
         message: "Authenticated GitHub account does not match the configured reporterId",
       });
@@ -230,10 +246,17 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
   repository,
   config,
   run,
+  actorId,
 }: {
   readonly repository: RepositoryInfo;
   readonly config: PoolConfig;
   readonly run: Command;
+  /**
+   * The dispatcher's own GitHub actor ID. Its comments count as trusted, so
+   * marker dedupe (evidence and approval audits) sees what the dispatcher
+   * already posted even when it is not listed in trustedAuthors.
+   */
+  readonly actorId?: number | undefined;
 }) {
   const labels = resolveLabels(config);
   const branchPrefix = config.branchPrefix ?? "issue-pool";
@@ -245,6 +268,8 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
       : null;
   const isTrustedAuthor = (authorId: number | null | undefined) =>
     trustedSet === null || (authorId != null && trustedSet.has(authorId));
+  const isTrustedCommenter = (authorId: number | null | undefined) =>
+    isTrustedAuthor(authorId) || (actorId !== undefined && authorId === actorId);
 
   const base = `repos/${repository.full_name}`;
   const [owner = "", name = ""] = Str.split(repository.full_name, "/");
@@ -285,9 +310,14 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
     }),
   );
 
-  const issueComments = Effect.fn("IssuePool.issueComments")(function* (number: number) {
+  const issueComments = Effect.fn("IssuePool.issueComments")(function* (
+    number: number,
+    includeOwn = false,
+  ) {
     const rows = yield* pages(`${base}/issues/${number}/comments?per_page=100`, IssueCommentSchema);
-    return rows.filter((row) => isTrustedAuthor(row.user?.id));
+    return rows.filter((row) =>
+      includeOwn ? isTrustedCommenter(row.user?.id) : isTrustedAuthor(row.user?.id),
+    );
   });
 
   const addLabel = (number: number, label: string) =>
@@ -315,6 +345,36 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
       return yield* PoolError.make({ message: "Missing approval label event" });
     }
     return event.value.id;
+  });
+
+  const approvalRemoval = Effect.fn("IssuePool.approvalRemoval")(function* (
+    number: number,
+    requestEventId: number,
+  ) {
+    if (labels.approvalNeeded === null) {
+      return yield* PoolError.make({ message: "Approval workflow is not enabled" });
+    }
+    // One fetch, matched by position: the removal must follow the latest
+    // approval request, and that request must still be `requestEventId`. A
+    // re-add after the removal makes a newer request, so this returns null and
+    // the engine fails closed instead of approving a request nobody removed.
+    const events = yield* pages(`${base}/issues/${number}/events?per_page=100`, LabelEventSchema);
+    const isApprovalLabel = (item: typeof events[number], kind: "labeled" | "unlabeled") =>
+      item.event === kind && item.label?.name === labels.approvalNeeded;
+    const request = Arr.findLastIndex(events, (item) => isApprovalLabel(item, "labeled"));
+    if (request._tag === "None" || events[request.value]?.id !== requestEventId) return null;
+    const removal = Arr.findLast(
+      events.slice(request.value + 1),
+      (item) => item.id > requestEventId && isApprovalLabel(item, "unlabeled"),
+    );
+    if (removal._tag === "None") return null;
+    const actor = removal.value.actor ?? null;
+    return {
+      eventId: removal.value.id,
+      actorId: actor?.id ?? null,
+      ...(actor?.login === undefined ? {} : { actorLogin: actor.login }),
+      ...(actor?.type === undefined ? {} : { actorType: actor.type }),
+    } satisfies ApprovalRemoval;
   });
 
   const currentApproval = Effect.fn("IssuePool.currentApproval")(function* (
@@ -374,7 +434,10 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
 
       const seen = new Set<number>();
       const result: TrackedIssue[] = [];
-      for (const label of labels.pool) {
+      // Parked issues are listed too, so a pool whose only pool label was the
+      // removed approval label can still reconcile a manual override.
+      const listed = labels.awaitingApproval === null ? labels.pool : [...labels.pool, labels.awaitingApproval];
+      for (const label of listed) {
         const issues = yield* pages(
           `${base}/issues?state=open&labels=${encodeURIComponent(label)}&per_page=100`,
           RestIssueSchema,
@@ -526,7 +589,7 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
       items: ReadonlyArray<AppendEvidence>,
     ) {
       if (items.length === 0) return;
-      const comments = yield* issueComments(issue.number);
+      const comments = yield* issueComments(issue.number, true);
       const known = [issue.body, ...comments.map(({ body }) => body ?? "")];
       const unseen = items.filter((item) => !known.some((text) => text.includes(item.marker)));
       if (unseen.length === 0) return;
@@ -539,6 +602,8 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
     }),
 
     approvalRequest,
+
+    approvalRemoval,
 
     parkApproval: Effect.fn("IssuePool.parkApproval")(function* (number: number, event: number) {
       if (labels.awaitingApproval === null) return "superseded" as const;
@@ -569,6 +634,23 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
       }
       if (!(yield* currentApproval(number, event, parked))) return;
       yield* deleteLabel(number, labels.approvalNeeded);
+    }),
+
+    clearSupersededParking: Effect.fn("IssuePool.clearSupersededParking")(function* (
+      number: number,
+      event: number,
+    ) {
+      if (labels.approvalNeeded === null || labels.awaitingApproval === null) return;
+      const issue = yield* api(run, [`${base}/issues/${number}`]).pipe(Effect.flatMap(decodeIssue));
+      if (
+        issue.state !== "open" ||
+        !hasLabel(issue, labels.approvalNeeded) ||
+        !hasLabel(issue, labels.awaitingApproval) ||
+        (yield* approvalRequest(number)) !== event
+      ) {
+        return;
+      }
+      yield* deleteLabel(number, labels.awaitingApproval);
     }),
 
     clearParking: Effect.fn("IssuePool.clearParking")(function* (number: number) {

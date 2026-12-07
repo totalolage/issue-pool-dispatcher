@@ -17,6 +17,22 @@ export {
   resolveRepository,
   verifyProjectOrigin,
 } from "./github";
+export {
+  type GitHubActor,
+  type GitHubAppSettings,
+  type GitHubAuth,
+  type GitHubAuthEnv,
+  type GitHubFetch,
+  type GitHubPrivateKeySource,
+  githubAppEnv,
+  type ReadPrivateKeyFile,
+  readGitHubAppSettings,
+  readPrivateKeyFile,
+  resolveAmbientActor,
+  resolveGitHubAuth,
+  signGitHubAppJwt,
+  withGitHubAuth,
+} from "./github-auth";
 export { acquireStateLock } from "./lock";
 export {
   approvalBranchName,
@@ -32,6 +48,7 @@ export {
 } from "./protocol";
 export {
   approveEvent,
+  type GitHubAuthOptions,
   type PoolStatusReport,
   readPoolStatus,
   runPool,
@@ -43,13 +60,20 @@ export {
   type AdmissionControlShape,
   type LaunchReservation,
   type ApprovalEvidence,
+  type ApprovalRemoval,
   CommandRunner,
   IssueTracker,
   type IssueTrackerShape,
   WorkerRunner,
   type WorkerRunnerShape,
 } from "./services";
-export { type Assignment, type OrphanObservation, PoolStore, type StoreStatus } from "./store";
+export {
+  type Assignment,
+  type ManualOverride,
+  type OrphanObservation,
+  PoolStore,
+  type StoreStatus,
+} from "./store";
 export { renderSystemdUnits, type SystemdUnits } from "./systemd";
 export { activePoolWorkers, createT3Runner, resolveT3Project, type T3Project } from "./t3";
 export {

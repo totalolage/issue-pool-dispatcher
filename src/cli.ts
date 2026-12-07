@@ -48,6 +48,12 @@ const usage = `Usage:
   issue-pool approve <eventId> --apply --state <path> [--config <path>] [--project <path>]
   issue-pool status [--config <path>] [--state <path>] [--project <path>]
   issue-pool systemd [--config <path>] [--project <path>] [--write <dir>] [--exec-bin <cmd>]
+                     [--environment-file <absolute-path>]
+
+GitHub authentication: set ISSUE_POOL_GITHUB_APP_ID and one of
+ISSUE_POOL_GITHUB_APP_PRIVATE_KEY_FILE or ISSUE_POOL_GITHUB_APP_PRIVATE_KEY to act as a GitHub
+App. The installation is looked up for the configured repository unless
+ISSUE_POOL_GITHUB_INSTALLATION_ID is set. Without them, gh uses GH_TOKEN or its own login.
 `;
 
 export const runCli = Effect.fn("IssuePool.cli")(function* (argv: ReadonlyArray<string>) {
@@ -214,6 +220,7 @@ export const runCli = Effect.fn("IssuePool.cli")(function* (argv: ReadonlyArray<
             project: { type: "string", default: process.cwd() },
             write: { type: "string" },
             "exec-bin": { type: "string" },
+            "environment-file": { type: "string" },
           },
         }).values,
       catch: (e) =>
@@ -221,10 +228,16 @@ export const runCli = Effect.fn("IssuePool.cli")(function* (argv: ReadonlyArray<
     });
     const projectRoot = yield* fs.realPath(parsed.project);
     const config = yield* loadConfig(projectRoot, parsed.config);
-    const units = renderSystemdUnits(config, {
-      projectRoot,
-      configPath: parsed.config,
-      execBin: parsed["exec-bin"],
+    const units = yield* Effect.try({
+      try: () =>
+        renderSystemdUnits(config, {
+          projectRoot,
+          configPath: parsed.config,
+          execBin: parsed["exec-bin"],
+          environmentFile: parsed["environment-file"],
+        }),
+      catch: (e) =>
+        Schema.is(PoolError)(e) ? e : PoolError.make({ message: "Unable to render systemd units" }),
     });
     if (parsed.write !== undefined && parsed.write !== "") {
       yield* fs.makeDirectory(parsed.write, { recursive: true });

@@ -12,6 +12,13 @@ export interface OrphanObservation {
   readonly reported: number;
 }
 
+export interface ManualOverride {
+  readonly event: number;
+  readonly removalEvent: number;
+  readonly actorId: number;
+  readonly recordedAt: number;
+}
+
 export interface StoreStatus {
   readonly assignments: ReadonlyArray<Assignment>;
   readonly pendingCleanups: ReadonlyArray<{ readonly number: number }>;
@@ -26,6 +33,7 @@ export interface StoreStatus {
     readonly observedAt: number;
     readonly reported: boolean;
   }>;
+  readonly manualOverrides: ReadonlyArray<ManualOverride & { readonly issue: number | null }>;
 }
 
 export class PoolStore {
@@ -80,6 +88,14 @@ export class PoolStore {
           repo_id INTEGER NOT NULL,
           event INTEGER NOT NULL,
           issue INTEGER NOT NULL,
+          PRIMARY KEY (repo_id, event)
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS approval_manual_override (
+          repo_id INTEGER NOT NULL,
+          event INTEGER NOT NULL,
+          removal_event INTEGER NOT NULL,
+          actor_id INTEGER NOT NULL,
+          recorded_at INTEGER NOT NULL,
           PRIMARY KEY (repo_id, event)
         ) STRICT;
         CREATE TABLE IF NOT EXISTS intake (
@@ -336,8 +352,65 @@ export class PoolStore {
       (this.hasTable("approval_parking") &&
         this.db
           .query("SELECT 1 FROM approval_parking WHERE repo_id = ? AND event = ? AND authorized = 1")
-          .get(this.repoId, event) !== null)
+          .get(this.repoId, event) !== null) ||
+      this.hasManualOverride(event)
     );
+  }
+
+  hasManualOverride(event: number): boolean {
+    if (!this.hasTable("approval_manual_override")) return false;
+    return (
+      this.db
+        .query("SELECT 1 FROM approval_manual_override WHERE repo_id = ? AND event = ?")
+        .get(this.repoId, event) !== null
+    );
+  }
+
+  manualOverride(event: number): ManualOverride | null {
+    if (!this.hasTable("approval_manual_override")) return null;
+    return this.db
+      .query<ManualOverride, [number, number]>(`
+        SELECT event, removal_event AS removalEvent, actor_id AS actorId, recorded_at AS recordedAt
+        FROM approval_manual_override WHERE repo_id = ? AND event = ?
+      `)
+      .get(this.repoId, event);
+  }
+
+  /**
+   * Record that a trusted human removed the approval label for `event` on
+   * `issue` in the GitHub UI. In one transaction this also saves the request,
+   * and retires the parking rows and approval slots (`-event`) of that request
+   * and every older request on the issue, so no superseded approval worker
+   * still counts as an owner. Callers cancel those threads first, while their
+   * assignment rows still name them.
+   */
+  recordManualOverride(
+    override: Omit<ManualOverride, "recordedAt">,
+    issue: number,
+    now: number,
+  ): void {
+    this.db
+      .transaction(() => {
+        this.saveApprovalRequest(override.event, issue);
+        this.db
+          .query("INSERT OR IGNORE INTO approval_manual_override VALUES (?, ?, ?, ?, ?)")
+          .run(this.repoId, override.event, override.removalEvent, override.actorId, now);
+        this.db
+          .query(`
+            DELETE FROM approval_parking WHERE repo_id = ? AND event IN (
+              SELECT event FROM approval_request WHERE repo_id = ? AND issue = ? AND event <= ?
+            )
+          `)
+          .run(this.repoId, this.repoId, issue, override.event);
+        this.db
+          .query(`
+            DELETE FROM assignment WHERE repo_id = ? AND issue IN (
+              SELECT -event FROM approval_request WHERE repo_id = ? AND issue = ? AND event <= ?
+            )
+          `)
+          .run(this.repoId, this.repoId, issue, override.event);
+      })
+      .immediate();
   }
 
   saveApprovalRequest(event: number, issue: number): void {
@@ -358,7 +431,7 @@ export class PoolStore {
         .run(this.repoId, this.repoId, issue, event);
       this.saveApprovalRequest(event, issue);
       if (changes > 0) this.reserveAssignment(-event);
-    })();
+    }).immediate();
   }
 
   approvalIssue(event: number): number | undefined {
@@ -473,6 +546,19 @@ export class PoolStore {
             reported: row.reported === 1,
           }))
       : [];
-    return { assignments, pendingCleanups, parkedApprovals, orphans };
+    const manualOverrides = this.hasTable("approval_manual_override")
+      ? this.db
+          .query<ManualOverride & { issue: number | null }, [number]>(`
+            SELECT override.event AS event, override.removal_event AS removalEvent,
+                   override.actor_id AS actorId, override.recorded_at AS recordedAt,
+                   request.issue AS issue
+            FROM approval_manual_override AS override
+            LEFT JOIN approval_request AS request USING (repo_id, event)
+            WHERE override.repo_id = ?
+            ORDER BY override.event
+          `)
+          .all(this.repoId)
+      : [];
+    return { assignments, pendingCleanups, parkedApprovals, orphans, manualOverrides };
   }
 }

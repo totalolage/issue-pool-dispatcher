@@ -9,6 +9,13 @@ import { runCommand } from "./command";
 import { runPass } from "./engine";
 import { PoolError } from "./errors";
 import { createGitHubTracker, resolveRepository, verifyProjectOrigin } from "./github";
+import {
+  type GitHubAuthEnv,
+  type GitHubFetch,
+  resolveGitHubAuth,
+  withGitHubAuth,
+  withoutGitHubTokens,
+} from "./github-auth";
 import { acquireStateLock } from "./lock";
 import { AdmissionControl, CommandRunner, IssueTracker, WorkerRunner } from "./services";
 import { PoolStore, type StoreStatus } from "./store";
@@ -22,7 +29,18 @@ import type {
 } from "./types";
 import { resolveAdmissionLimits } from "./types";
 
-export interface RunPoolOptions {
+/** Environment and HTTP overrides for GitHub authentication (tests inject these). */
+export interface GitHubAuthOptions {
+  /** Defaults to `process.env`. */
+  readonly env?: GitHubAuthEnv | undefined;
+  /** Defaults to the global `fetch`. */
+  readonly fetch?: GitHubFetch | undefined;
+}
+
+const needsActor = (config: PoolConfig) =>
+  config.reporterId !== undefined || (config.approval?.trustedHumanActorIds?.length ?? 0) > 0;
+
+export interface RunPoolOptions extends GitHubAuthOptions {
   readonly config: PoolConfig;
   readonly projectPath: string;
   readonly apply: boolean;
@@ -51,6 +69,8 @@ export const runPool = Effect.fn("IssuePool.runPool")(function* ({
   admissionOverrides,
   run: runOverride,
   t3Executable = "t3",
+  env,
+  fetch,
 }: RunPoolOptions) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -62,15 +82,25 @@ export const runPool = Effect.fn("IssuePool.runPool")(function* ({
   }
 
   const project = yield* resolveT3Project(projectPath);
-  const repository = yield* resolveRepository({
+  const auth = yield* resolveGitHubAuth({
+    env: env ?? process.env,
     run,
+    repo: repoOverride ?? config.repo,
+    fetch,
+    resolveActor: needsActor(config),
+  });
+  // Only gh gets the auth environment (withGitHubAuth leaves git and others untouched).
+  const github = withGitHubAuth(run, auth.env);
+  const repository = yield* resolveRepository({
+    run: github,
     slug: repoOverride ?? config.repo,
     expectedRepoId: config.expectedRepoId,
     expectedOwnerId: config.expectedOwnerId,
     expectedOwnerType: config.expectedOwnerType,
     reporterId: config.reporterId,
+    authenticatedActorId: auth.actor?.id,
   });
-  yield* verifyProjectOrigin({ run, project: project.root, repository });
+  yield* verifyProjectOrigin({ run: github, project: project.root, repository });
 
   if (apply && statePath !== undefined) {
     const stateDirectory = path.dirname(statePath);
@@ -127,7 +157,7 @@ export const runPool = Effect.fn("IssuePool.runPool")(function* ({
     const outcomes = yield* Effect.all(
       collectors.map((collector) =>
         collector
-          .collect({ repo: repository, projectRoot: project.root, run })
+          .collect({ repo: repository, projectRoot: project.root, run: github })
           .pipe(
             Effect.map((items) => ({ ok: true as const, name: collector.name, items })),
             Effect.catch(() =>
@@ -149,7 +179,7 @@ export const runPool = Effect.fn("IssuePool.runPool")(function* ({
   const providedTracker = yield* Effect.serviceOption(IssueTracker);
   const tracker = Option.isSome(providedTracker)
     ? providedTracker.value
-    : yield* createGitHubTracker({ repository, config, run });
+    : yield* createGitHubTracker({ repository, config, run: github, actorId: auth.actor?.id });
   const providedRunner = yield* Effect.serviceOption(WorkerRunner);
   const runner = Option.isSome(providedRunner)
     ? providedRunner.value
@@ -157,7 +187,7 @@ export const runPool = Effect.fn("IssuePool.runPool")(function* ({
         repo: repository,
         project,
         config,
-        run,
+        run: auth.mode === "app" ? withoutGitHubTokens(run) : run,
         executable: t3Executable,
         hasWorkerBinding: (issue, threadId) => store.hasWorkerBinding(issue, threadId),
       });
@@ -194,6 +224,7 @@ export const runPool = Effect.fn("IssuePool.runPool")(function* ({
     admission,
     signals,
     failedSources,
+    dispatcherActorId: auth.actor?.id,
     fetchMain: () =>
       run({ executable: "git", args: ["-C", project.root, "fetch", "origin", baseBranch] }).pipe(
         Effect.asVoid,
@@ -214,7 +245,9 @@ export const approveEvent = Effect.fn("IssuePool.approveEvent")(function* ({
   eventId,
   repoOverride,
   run = runCommand,
-}: {
+  env,
+  fetch,
+}: GitHubAuthOptions & {
   readonly config: PoolConfig;
   readonly projectPath: string;
   readonly statePath: string;
@@ -225,15 +258,25 @@ export const approveEvent = Effect.fn("IssuePool.approveEvent")(function* ({
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const project = yield* resolveT3Project(projectPath);
-  const repository = yield* resolveRepository({
+  const auth = yield* resolveGitHubAuth({
+    env: env ?? process.env,
     run,
+    repo: repoOverride ?? config.repo,
+    fetch,
+    resolveActor: config.reporterId !== undefined,
+  });
+  // Only gh gets the auth environment (withGitHubAuth leaves git and others untouched).
+  const github = withGitHubAuth(run, auth.env);
+  const repository = yield* resolveRepository({
+    run: github,
     slug: repoOverride ?? config.repo,
     expectedRepoId: config.expectedRepoId,
     expectedOwnerId: config.expectedOwnerId,
     expectedOwnerType: config.expectedOwnerType,
     reporterId: config.reporterId,
+    authenticatedActorId: auth.actor?.id,
   });
-  yield* verifyProjectOrigin({ run, project: project.root, repository });
+  yield* verifyProjectOrigin({ run: github, project: project.root, repository });
   yield* fs.makeDirectory(path.dirname(statePath), { recursive: true, mode: 0o700 });
   yield* acquireStateLock(`${statePath}.lock`);
 
@@ -265,7 +308,9 @@ export const readPoolStatus = Effect.fn("IssuePool.readPoolStatus")(function* ({
   statePath,
   repoOverride,
   run = runCommand,
-}: {
+  env,
+  fetch,
+}: GitHubAuthOptions & {
   readonly config: PoolConfig;
   readonly projectPath: string;
   readonly statePath?: string | undefined;
@@ -274,8 +319,14 @@ export const readPoolStatus = Effect.fn("IssuePool.readPoolStatus")(function* ({
 }) {
   const fs = yield* FileSystem.FileSystem;
   const project = yield* resolveT3Project(projectPath);
-  const repository = yield* resolveRepository({
+  const auth = yield* resolveGitHubAuth({
+    env: env ?? process.env,
     run,
+    repo: repoOverride ?? config.repo,
+    fetch,
+  });
+  const repository = yield* resolveRepository({
+    run: withGitHubAuth(run, auth.env),
     slug: repoOverride ?? config.repo,
     expectedRepoId: config.expectedRepoId,
     expectedOwnerId: config.expectedOwnerId,

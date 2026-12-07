@@ -14,7 +14,7 @@ import { feedbackCommentIds } from "../src/dedup";
 import { runPass } from "../src/engine";
 import { PoolError } from "../src/errors";
 import { sourceMarker } from "../src/protocol";
-import type { AdmissionControlShape, ApprovalEvidence, IssueTrackerShape, WorkerRunnerShape } from "../src/services";
+import type { AdmissionControlShape, ApprovalEvidence, ApprovalRemoval, IssueTrackerShape, WorkerRunnerShape } from "../src/services";
 import { PoolStore } from "../src/store";
 import { defaultAdmissionLimits, definePool, type Signal, type TrackedIssue } from "../src/types";
 
@@ -60,6 +60,7 @@ function makeFakeTracker(initial: TrackedIssue[]): IssueTrackerShape & {
   clearedParking: number[];
   appended: Array<{ issue: number; markers: string[] }>;
   approvalEvents: Map<number, number>;
+  approvalRemovals: Map<number, ApprovalRemoval>;
   claimReturns: boolean;
   suppressed: Set<number>;
   closedWork: Set<number>;
@@ -72,6 +73,7 @@ function makeFakeTracker(initial: TrackedIssue[]): IssueTrackerShape & {
   const clearedParking: number[] = [];
   const appended: Array<{ issue: number; markers: string[] }> = [];
   const approvalEvents = new Map<number, number>();
+  const approvalRemovals = new Map<number, ApprovalRemoval>();
   const suppressed = new Set<number>();
   const closedWork = new Set<number>();
   let nextNumber = Math.max(0, ...initial.map((i) => i.number)) + 1;
@@ -85,6 +87,7 @@ function makeFakeTracker(initial: TrackedIssue[]): IssueTrackerShape & {
     clearedParking,
     appended,
     approvalEvents,
+    approvalRemovals,
     claimReturns: true,
     suppressed,
     closedWork,
@@ -162,6 +165,18 @@ function makeFakeTracker(initial: TrackedIssue[]): IssueTrackerShape & {
         const i = issues.get(num);
         if (i) issues.set(num, { ...i, parked: false });
       }),
+    clearSupersededParking: (num: number, event: number) =>
+      Effect.sync(() => {
+        const i = issues.get(num);
+        if (!i?.approval || !i.parked || approvalEvents.get(num) !== event) return;
+        clearedParking.push(num);
+        issues.set(num, { ...i, parked: false });
+      }),
+    approvalRemoval: (num: number, requestEventId: number) =>
+      Effect.sync(() => {
+        const removal = approvalRemovals.get(num);
+        return removal !== undefined && removal.eventId > requestEventId ? removal : null;
+      }),
   };
   return tracker;
 }
@@ -169,6 +184,7 @@ function makeFakeTracker(initial: TrackedIssue[]): IssueTrackerShape & {
 function makeFakeRunner(): WorkerRunnerShape & {
   started: Array<{ issue: number; approval: number | null; threadId: string }>;
   retried: Array<{ thread: string; issue: number; event: number }>;
+  cancelled: Array<{ thread: string; reason: string }>;
   notifiedOrphans: Array<{ issue: number; slot: number }>;
   existingThreads: Map<string, string>;
   localBranches: Set<string>;
@@ -178,6 +194,7 @@ function makeFakeRunner(): WorkerRunnerShape & {
 } {
   const started: Array<{ issue: number; approval: number | null; threadId: string }> = [];
   const retried: Array<{ thread: string; issue: number; event: number }> = [];
+  const cancelled: Array<{ thread: string; reason: string }> = [];
   const notifiedOrphans: Array<{ issue: number; slot: number }> = [];
   const existingThreads = new Map<string, string>();
   const localBranches = new Set<string>();
@@ -191,6 +208,7 @@ function makeFakeRunner(): WorkerRunnerShape & {
   return {
     started,
     retried,
+    cancelled,
     notifiedOrphans,
     existingThreads,
     localBranches,
@@ -216,6 +234,10 @@ function makeFakeRunner(): WorkerRunnerShape & {
     retryApproval: (thread, issue, event) =>
       Effect.sync(() => {
         retried.push({ thread, issue, event });
+      }),
+    cancelApproval: (thread, reason) =>
+      Effect.sync(() => {
+        cancelled.push({ thread, reason });
       }),
   };
 }
@@ -1196,4 +1218,324 @@ test("a sibling blocked during retry admission leaves the retry budget intact", 
   } finally {
     store.close();
   }
+});
+
+describe("trusted human approval overrides", () => {
+  const trustedHuman = 41711263;
+  const dispatcherActorId = 900001;
+  const overrideConfig = definePool({
+    ...baseConfig,
+    approval: { ...baseConfig.approval!, trustedHumanActorIds: [trustedHuman] },
+  });
+  const trustedRemoval = { eventId: 701, actorId: trustedHuman, actorLogin: "totalolage", actorType: "User" };
+  const overrideMarker = `<!-- issue-pool-manual-override {"event":700,"removalEvent":701,"actorId":${trustedHuman}} -->`;
+
+  const pass = (
+    options: {
+      store: PoolStore;
+      tracker: IssueTrackerShape;
+      runner: WorkerRunnerShape;
+      apply?: boolean;
+      config?: typeof overrideConfig;
+      dispatcherActorId?: number | undefined;
+    },
+  ) =>
+    runPass({
+      apply: options.apply ?? true,
+      config: options.config ?? overrideConfig,
+      store: options.store,
+      tracker: options.tracker,
+      runner: options.runner,
+      admission: alwaysAdmit,
+      fetchMain: () => Effect.void,
+      dispatcherActorId: "dispatcherActorId" in options ? options.dispatcherActorId : dispatcherActorId,
+    });
+
+  const removedApproval = (setup: "unstarted" | "running" | "parked") => {
+    const store = new PoolStore(":memory:", 1);
+    const tracker = makeFakeTracker([makeIssue({ number: 5, parked: setup === "parked" })]);
+    const runner = makeFakeRunner();
+    tracker.approvalEvents.set(5, 700);
+    store.saveApprovalRequest(700, 5);
+    if (setup === "unstarted") {
+      store.reserveAssignment(-700);
+    } else {
+      store.recordThread(-700, "approval-thread", 5);
+    }
+    if (setup === "parked") {
+      store.requestParking(700);
+      store.finishParking(700);
+    }
+    return { store, tracker, runner };
+  };
+
+  test("an override before any approval worker starts records, audits and dispatches in the same pass", async () => {
+    const { store, tracker, runner } = removedApproval("unstarted");
+    tracker.approvalRemovals.set(5, trustedRemoval);
+    try {
+      const result = await Effect.runPromise(pass({ store, tracker, runner }));
+      expect(result.failures).toEqual([]);
+      expect(result.manualOverrides).toEqual([
+        { issue: 5, event: 700, removalEvent: 701, actorId: trustedHuman, applied: true },
+      ]);
+      expect(store.hasManualOverride(700)).toBe(true);
+      expect(store.isAuthorized(700)).toBe(true);
+      expect(store.manualOverride(700)).toMatchObject({ removalEvent: 701, actorId: trustedHuman });
+      expect(store.assignment(-700)).toBeNull();
+      expect(tracker.appended).toEqual([{ issue: 5, markers: [overrideMarker] }]);
+      expect(runner.cancelled).toEqual([]);
+      expect(result.started).toEqual([5]);
+      expect(store.assignment(5)?.phase).toBe("assigned");
+
+      const again = await Effect.runPromise(pass({ store, tracker, runner }));
+      expect(again.failures).toEqual([]);
+      expect(again.manualOverrides).toEqual([]);
+      expect(tracker.appended).toHaveLength(1);
+    } finally {
+      store.close();
+    }
+  });
+
+  test.each(["running", "parked"] as const)(
+    "an override while the approval worker is %s settles its thread and dispatches",
+    async (setup) => {
+      const { store, tracker, runner } = removedApproval(setup);
+      tracker.approvalRemovals.set(5, trustedRemoval);
+      try {
+        const result = await Effect.runPromise(pass({ store, tracker, runner }));
+        expect(result.failures).toEqual([]);
+        expect(runner.cancelled).toEqual([
+          { thread: "approval-thread", reason: expect.stringContaining("totalolage (GitHub user 41711263)") },
+        ]);
+        expect(tracker.clearedParking).toContain(5);
+        expect(tracker.issues.get(5)?.parked).toBe(false);
+        expect(store.isParking(700)).toBe(false);
+        expect(store.assignment(-700)).toBeNull();
+        expect(store.hasManualOverride(700)).toBe(true);
+        expect(tracker.appended).toEqual([{ issue: 5, markers: [overrideMarker] }]);
+        expect(result.started).toEqual([5]);
+      } finally {
+        store.close();
+      }
+    },
+  );
+
+  test("a failed thread cancel leaves the override unrecorded and the next pass repeats it", async () => {
+    const { store, tracker, runner } = removedApproval("running");
+    tracker.approvalRemovals.set(5, trustedRemoval);
+    let failCancel = true;
+    const flaky: WorkerRunnerShape = {
+      ...runner,
+      cancelApproval: (thread, reason) =>
+        failCancel ? Effect.fail(PoolError.make({ message: "T3 unavailable" })) : runner.cancelApproval(thread, reason),
+    };
+    try {
+      const first = await Effect.runPromise(pass({ store, tracker, runner: flaky }));
+      expect(first.failures).toEqual([expect.objectContaining({ issue: 5, reason: "T3 unavailable" })]);
+      expect(store.hasManualOverride(700)).toBe(false);
+      expect(store.assignment(-700)?.threadId).toBe("approval-thread");
+      expect(first.started).toEqual([]);
+
+      failCancel = false;
+      const second = await Effect.runPromise(pass({ store, tracker, runner: flaky }));
+      expect(second.failures).toEqual([]);
+      expect(runner.cancelled.map(({ thread }) => thread)).toEqual(["approval-thread"]);
+      expect(store.hasManualOverride(700)).toBe(true);
+      expect(second.started).toEqual([5]);
+      // The audit comment is retried with the same marker, which the GitHub
+      // tracker dedupes against existing comments.
+      expect(tracker.appended).toEqual([
+        { issue: 5, markers: [overrideMarker] },
+        { issue: 5, markers: [overrideMarker] },
+      ]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test.each([
+    ["an untrusted human", { eventId: 701, actorId: 123, actorLogin: "someone" }, undefined],
+    ["the dispatcher bot", { eventId: 701, actorId: dispatcherActorId, actorLogin: "issue-pool[bot]", actorType: "Bot" }, undefined],
+    ["a trusted ID reported as a bot", { eventId: 701, actorId: trustedHuman, actorType: "Bot" }, undefined],
+    ["a trusted ID with no account type", { eventId: 701, actorId: trustedHuman }, undefined],
+    ["a deleted actor", { eventId: 701, actorId: null }, undefined],
+    ["nobody since the request", null, undefined],
+    ["a trusted human with no trusted list configured", trustedRemoval, baseConfig],
+  ] as const)("a removal by %s fails closed", async (_, removal, config) => {
+    for (const setup of ["running", "parked"] as const) {
+      const { store, tracker, runner } = removedApproval(setup);
+      if (removal !== null) tracker.approvalRemovals.set(5, removal);
+      try {
+        const result = await Effect.runPromise(pass({ store, tracker, runner, ...(config ? { config } : {}) }));
+        expect(result.failures).toEqual([expect.objectContaining({
+          issue: 5, reason: "Approval label removed without a verified handoff",
+        })]);
+        expect(result.manualOverrides).toEqual([]);
+        expect(result.started).toEqual([]);
+        expect(store.hasManualOverride(700)).toBe(false);
+        expect(store.assignment(-700)?.threadId).toBe("approval-thread");
+        expect(tracker.appended).toEqual([]);
+        expect(tracker.clearedParking).toEqual([]);
+        expect(runner.cancelled).toEqual([]);
+      } finally {
+        store.close();
+      }
+    }
+  });
+
+  test.each([
+    ["is listed as a trusted human", dispatcherActorId, "Dispatcher GitHub actor 900001 is listed in approval.trustedHumanActorIds"],
+    ["is unknown", undefined, "requires the dispatcher's authenticated GitHub actor ID"],
+  ] as const)("the pass fails closed when the dispatcher actor %s", async (_, actor, message) => {
+    const { store, tracker, runner } = removedApproval("running");
+    tracker.approvalRemovals.set(5, trustedRemoval);
+    const config = definePool({
+      ...overrideConfig,
+      approval: { ...overrideConfig.approval!, trustedHumanActorIds: [trustedHuman, dispatcherActorId] },
+    });
+    try {
+      const error = await Effect.runPromise(
+        Effect.flip(pass({ store, tracker, runner, config, dispatcherActorId: actor })),
+      );
+      expect(error.message).toContain(message);
+      expect(store.hasManualOverride(700)).toBe(false);
+      expect(runner.cancelled).toEqual([]);
+      expect(tracker.appended).toEqual([]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("an override retires older approval slots on the issue, cancelling any thread they started", async () => {
+    const { store, tracker, runner } = removedApproval("running");
+    tracker.approvalRemovals.set(5, trustedRemoval);
+    store.saveApprovalRequest(680, 5);
+    store.reserveAssignment(-680);
+    store.reserveStart(-680);
+    store.saveApprovalRequest(690, 5);
+    store.reserveAssignment(-690);
+    store.reserveStart(-690);
+    runner.existingThreads.set("5:690", "late-approval-thread");
+    try {
+      const result = await Effect.runPromise(pass({ store, tracker, runner }));
+      expect(result.failures).toEqual([]);
+      expect(runner.cancelled.map(({ thread }) => thread).toSorted()).toEqual([
+        "approval-thread", "late-approval-thread",
+      ]);
+      expect(store.assignment(-680)).toBeNull();
+      expect(store.assignment(-690)).toBeNull();
+      expect(store.assignment(-700)).toBeNull();
+      expect(result.started).toEqual([5]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("a parked label left over from an overridden request does not hold a re-added approval", async () => {
+    const store = new PoolStore(":memory:", 1);
+    const tracker = makeFakeTracker([makeIssue({ number: 5, approval: true, parked: true })]);
+    const runner = makeFakeRunner();
+    store.saveApprovalRequest(700, 5);
+    store.recordManualOverride({ event: 700, removalEvent: 701, actorId: trustedHuman }, 5, 1);
+    tracker.approvalEvents.set(5, 710);
+    try {
+      const dry = await Effect.runPromise(pass({ store, tracker, runner, apply: false }));
+      expect(dry.failures).toEqual([]);
+      expect(tracker.clearedParking).toEqual([]);
+      expect(dry.plannedAssignments).toEqual([]);
+
+      const result = await Effect.runPromise(pass({ store, tracker, runner }));
+      expect(result.failures).toEqual([]);
+      expect(tracker.clearedParking).toEqual([5]);
+      expect(store.approvalIssue(710)).toBe(5);
+      expect(runner.started).toEqual([{ issue: 5, approval: 710, threadId: "thread-1" }]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("re-adding the approval label after an override re-enters the approval gate", async () => {
+    const store = new PoolStore(":memory:", 1);
+    const tracker = makeFakeTracker([makeIssue({ number: 5, approval: true })]);
+    const runner = makeFakeRunner();
+    store.saveApprovalRequest(700, 5);
+    store.recordManualOverride({ event: 700, removalEvent: 701, actorId: trustedHuman }, 5, 1);
+    tracker.approvalEvents.set(5, 710);
+    tracker.approvalRemovals.set(5, trustedRemoval);
+    try {
+      const gated = await Effect.runPromise(pass({ store, tracker, runner }));
+      expect(gated.failures).toEqual([]);
+      expect(store.isAuthorized(710)).toBe(false);
+      expect(runner.started).toEqual([{ issue: 5, approval: 710, threadId: "thread-1" }]);
+      expect(gated.manualOverrides).toEqual([]);
+
+      tracker.issues.set(5, makeIssue({ number: 5 }));
+      tracker.approvalRemovals.set(5, { eventId: 711, actorId: 123 });
+      const removed = await Effect.runPromise(pass({ store, tracker, runner }));
+      expect(removed.failures).toEqual([expect.objectContaining({
+        issue: 5, reason: "Approval label removed without a verified handoff",
+      })]);
+      expect(runner.started).toHaveLength(1);
+    } finally {
+      store.close();
+    }
+  });
+
+  test.each(["running", "parked"] as const)(
+    "a dry run plans a %s override without touching SQLite, GitHub or T3",
+    async (setup) => {
+      const { store, tracker, runner } = removedApproval(setup);
+      tracker.approvalRemovals.set(5, trustedRemoval);
+      try {
+        const result = await Effect.runPromise(pass({ store, tracker, runner, apply: false }));
+        expect(result.failures).toEqual([]);
+        expect(result.manualOverrides).toEqual([
+          { issue: 5, event: 700, removalEvent: 701, actorId: trustedHuman, applied: false },
+        ]);
+        // A parked issue still carries awaiting-approval until --apply clears it.
+        expect(result.plannedAssignments).toEqual(setup === "running" ? [5] : []);
+        expect(store.hasManualOverride(700)).toBe(false);
+        expect(store.assignment(-700)?.threadId).toBe("approval-thread");
+        expect(store.isParking(700)).toBe(setup === "parked");
+        expect(tracker.appended).toEqual([]);
+        expect(tracker.clearedParking).toEqual([]);
+        expect(tracker.claimed).toEqual([]);
+        expect(runner.cancelled).toEqual([]);
+        expect(runner.started).toEqual([]);
+      } finally {
+        store.close();
+      }
+    },
+  );
+
+  test.each([true, false])(
+    "a duplicate sibling overridden by a trusted human does not block dispatch (apply = %s)",
+    async (apply) => {
+      const store = new PoolStore(":memory:", 1);
+      const body = sourceMarker("vercel:comment:shared");
+      const tracker = makeFakeTracker([makeIssue({ number: 1, body }), makeIssue({ number: 2, body })]);
+      const runner = makeFakeRunner();
+      tracker.approvalEvents.set(2, 102);
+      tracker.approvalRemovals.set(2, { eventId: 103, actorId: trustedHuman, actorType: "User" });
+      store.recordThread(-102, "approval", 2);
+      try {
+        const result = await Effect.runPromise(pass({ store, tracker, runner, apply }));
+        expect(result.failures).toEqual([]);
+        expect(result.manualOverrides).toEqual([
+          { issue: 2, event: 102, removalEvent: 103, actorId: trustedHuman, applied: apply },
+        ]);
+        if (apply) {
+          expect(result.started).toEqual([1]);
+          expect(runner.cancelled.map(({ thread }) => thread)).toEqual(["approval"]);
+          expect(store.hasManualOverride(102)).toBe(true);
+        } else {
+          expect(result.plannedAssignments).toEqual([1]);
+          expect(runner.cancelled).toEqual([]);
+          expect(store.assignment(-102)?.threadId).toBe("approval");
+        }
+      } finally {
+        store.close();
+      }
+    },
+  );
 });

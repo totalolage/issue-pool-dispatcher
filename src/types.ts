@@ -89,6 +89,15 @@ export interface ApprovalConfig {
   readonly maxRetries?: number;
   readonly minCouncilMembers?: number;
   readonly humanName?: string;
+  /**
+   * GitHub user IDs whose manual removal of the approval label in the GitHub UI
+   * counts as an authoritative approval override. Each ID must belong to a human
+   * account that is distinct from the dispatcher's authenticated GitHub actor
+   * (for example a dedicated GitHub App bot). A pass fails closed when the
+   * dispatcher's own actor ID appears here, because then a label removal by the
+   * dispatcher could not be told apart from one by the human.
+   */
+  readonly trustedHumanActorIds?: ReadonlyArray<number>;
   readonly brief: (ctx: ApprovalBriefContext) => string;
 }
 
@@ -128,6 +137,12 @@ export interface SystemdConfig {
   readonly timeoutStartSec?: string;
   readonly configPath?: string;
   readonly extraPath?: ReadonlyArray<string>;
+  /**
+   * Absolute path of a systemd `EnvironmentFile=` holding GitHub App credentials
+   * (or `GH_TOKEN`). Keep the file mode 0600. Secrets never belong in the pool
+   * config itself.
+   */
+  readonly environmentFile?: string;
 }
 
 export interface PoolConfig {
@@ -192,6 +207,15 @@ export interface PassFailure {
   readonly reason: string;
 }
 
+export interface ManualApprovalOverride {
+  readonly issue: number;
+  readonly event: number;
+  readonly removalEvent: number;
+  readonly actorId: number;
+  /** False in a dry run, where the override is only planned. */
+  readonly applied: boolean;
+}
+
 export interface PassResult {
   readonly failedSources: string[];
   readonly signalCount: number;
@@ -204,6 +228,7 @@ export interface PassResult {
   readonly plannedAssignments: number[];
   readonly started: number[];
   readonly adopted: number[];
+  readonly manualOverrides: ManualApprovalOverride[];
   readonly failures: PassFailure[];
 }
 

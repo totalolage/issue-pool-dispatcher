@@ -1,8 +1,32 @@
 import * as Effect from "effect/Effect";
 import { PoolError } from "./errors";
-import type { Command } from "./types";
+import { githubAppEnv } from "./github-auth";
+import type { Command, CommandOptions } from "./types";
 
 export const defaultCommandTimeoutMs = 90_000;
+
+const childOnlyHidden = new Set<string>(Object.values(githubAppEnv));
+
+/**
+ * Builds a child environment: the parent environment without GitHub App
+ * credentials, prompt-disabling defaults, then `overrides`, where an
+ * `undefined` override removes the variable.
+ */
+export function childEnvironment(
+  base: Readonly<Record<string, string | undefined>>,
+  overrides: CommandOptions["env"],
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [name, value] of Object.entries({
+    ...base,
+    GH_PROMPT_DISABLED: "1",
+    GIT_TERMINAL_PROMPT: "0",
+    ...overrides,
+  })) {
+    if (value !== undefined && !childOnlyHidden.has(name)) env[name] = value;
+  }
+  return env;
+}
 
 export const runCommand: Command = Effect.fn("IssuePool.runCommand")(function* ({
   executable,
@@ -20,7 +44,7 @@ export const runCommand: Command = Effect.fn("IssuePool.runCommand")(function* (
         stderr: "ignore",
         timeout: timeoutMs,
         killSignal: "SIGKILL",
-        env: { ...Bun.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0", ...env },
+        env: childEnvironment(Bun.env, env),
       }),
     catch: failed,
   });
