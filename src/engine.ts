@@ -12,7 +12,7 @@ import { failureReason, PoolError } from "./errors";
 import { defaultSuppressionMarkers, sourceMarker } from "./protocol";
 import type { AdmissionControlShape, IssueTrackerShape, WorkerRunnerShape } from "./services";
 import type { PoolStore } from "./store";
-import type { PassResult, PoolConfig, Signal, TrackedIssue } from "./types";
+import type { ManualApprovalOverride, PassResult, PoolConfig, Signal, TrackedIssue } from "./types";
 import { resolveAdmissionLimits, resolveLabels } from "./types";
 
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
@@ -86,6 +86,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
   fetchMain,
   signals = [],
   failedSources = [],
+  dispatcherActorId,
 }: PassOptions) {
   const limits = resolveAdmissionLimits(config);
   const maxWorkers = maxWorkersOverride ?? limits?.maxWorkers ?? 2;
@@ -96,6 +97,23 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
   const humanName = config.approval?.humanName ?? "Maintainer";
   const orphanGraceMs = config.worker.orphanGraceMs ?? 600_000;
   const suppressionMarkers = config.intake?.suppressionMarkers ?? defaultSuppressionMarkers;
+  const trustedHumans = new Set(approvalEnabled ? config.approval?.trustedHumanActorIds ?? [] : []);
+  if (trustedHumans.size > 0) {
+    if (dispatcherActorId === undefined) {
+      return yield* PoolError.make({
+        message:
+          "approval.trustedHumanActorIds requires the dispatcher's authenticated GitHub actor ID",
+      });
+    }
+    if (trustedHumans.has(dispatcherActorId)) {
+      return yield* PoolError.make({
+        message:
+          `Dispatcher GitHub actor ${dispatcherActorId} is listed in approval.trustedHumanActorIds. ` +
+          "Authenticate the dispatcher as a separate identity, such as a GitHub App, so its label " +
+          "changes cannot pass for a trusted human's.",
+      });
+    }
+  }
 
   const result: PassResult = {
     failedSources: [...failedSources],
@@ -109,6 +127,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
     plannedAssignments: [],
     started: [],
     adopted: [],
+    manualOverrides: [],
     failures: [],
   };
 
@@ -435,11 +454,107 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
     ...Arr.sort(issues.keys(), Order.Number),
   ]);
 
+  // A trusted human may approve by removing the approval label in the GitHub UI.
+  // Only a removal by an ID in approval.trustedHumanActorIds counts, and runPass
+  // already refused to run when the dispatcher's own actor is in that list.
+  const overrides = new Map<number, ManualApprovalOverride | null>();
+
+  const applyManualOverride = Effect.fn("IssuePool.applyManualOverride")(function* (
+    issue: TrackedIssue,
+    override: ManualApprovalOverride,
+    actorLogin: string | undefined,
+  ) {
+    // Each step is idempotent and the SQLite record comes last, so a failure
+    // anywhere leaves the override unrecorded and the next pass repeats it.
+    const assignment = store.assignment(-override.event);
+    let threadId = assignment?.threadId ?? null;
+    if ((threadId === null || threadId === "") && assignment?.phase === "starting") {
+      threadId = yield* runner.find(issue.number, override.event, true);
+    }
+    const marker = yield* encodeJson({
+      event: override.event,
+      removalEvent: override.removalEvent,
+      actorId: override.actorId,
+    }).pipe(Effect.mapError(() => PoolError.make({ message: "Invalid manual approval override" })));
+    const actor = actorLogin === undefined
+      ? `GitHub user ${override.actorId}`
+      : `${actorLogin} (GitHub user ${override.actorId})`;
+    const label = labels.approvalNeeded ?? "approval-needed";
+    yield* tracker.appendEvidence(issue, [{
+      marker: `<!-- issue-pool-manual-override ${marker} -->`,
+      body:
+        `Approval override: ${actor} removed \`${label}\` in the GitHub UI ` +
+        `(event ${override.removalEvent}). This approves request event ${override.event}.`,
+    }]);
+    yield* tracker.clearParking(issue.number);
+    if (threadId !== null && threadId !== "") {
+      yield* runner.cancelApproval(
+        threadId,
+        `A trusted human, ${actor}, removed \`${label}\` on GitHub issue #${issue.number} ` +
+          `(event ${override.removalEvent}). That approves request event ${override.event}, ` +
+          "so this approval worker is no longer needed.",
+      );
+    }
+    const now = yield* Clock.currentTimeMillis;
+    store.recordManualOverride(override, now);
+  });
+
+  /**
+   * True when the latest approval request is authorized, either already in
+   * SQLite or by a trusted human removing the approval label after it. Under
+   * --apply a new override is audited, reconciled and recorded; a dry run only
+   * reports it in result.manualOverrides.
+   */
+  const manualOverride = Effect.fn("IssuePool.manualOverride")(function* (
+    issue: TrackedIssue,
+    latest: number,
+  ) {
+    if (store.isAuthorized(latest)) return true;
+    const known = overrides.get(latest);
+    if (known !== undefined) return known !== null;
+    if (trustedHumans.size === 0) {
+      overrides.set(latest, null);
+      return false;
+    }
+    const removal = yield* tracker.approvalRemoval(issue.number, latest);
+    if (removal === null || removal.actorId === null || !trustedHumans.has(removal.actorId)) {
+      overrides.set(latest, null);
+      return false;
+    }
+    const override: ManualApprovalOverride = {
+      issue: issue.number,
+      event: latest,
+      removalEvent: removal.eventId,
+      actorId: removal.actorId,
+      applied: apply,
+    };
+    if (apply) yield* applyManualOverride(issue, override, removal.actorLogin);
+    overrides.set(latest, override);
+    result.manualOverrides.push(override);
+    return true;
+  });
+
   const hasOtherOwner = Effect.fn("IssuePool.hasOtherOwner")(function* (number: number, event: number | null) {
     let owned = false;
+    // Siblings whose approval label is gone: resolve trusted human overrides
+    // first, so a retired approval worker no longer counts as an owner.
+    const unauthorizedRemovals = new Map<number, number>();
+    const overridden = new Set<number>();
+    if (approvalEnabled) {
+      for (const sibling of openSiblings.get(number) ?? []) {
+        if (sibling.approval || !store.tracksApproval(sibling.number)) continue;
+        const latest = yield* tracker.approvalRequest(sibling.number);
+        if (!(yield* manualOverride(sibling, latest))) {
+          unauthorizedRemovals.set(sibling.number, latest);
+        } else if (overrides.get(latest)) {
+          overridden.add(latest);
+        }
+      }
+    }
     for (const issue of relatedIssues.get(number) ?? []) {
       for (const assignment of store.approvalAssignmentsForIssue(issue.number)) {
         if (issue.number === number && event !== null && assignment.number === -event) continue;
+        if (overridden.has(-assignment.number)) continue;
         if (
           assignment.phase === "starting" ||
           (assignment.phase === "assigned" && assignment.threadId && !(yield* runner.approvalFinished(assignment.threadId)))
@@ -452,12 +567,10 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
       const approval =
         approvalEnabled && sibling.approval ? yield* tracker.approvalRequest(sibling.number) : null;
       let activeApproval = approval;
-      if (approvalEnabled && approval === null && store.tracksApproval(sibling.number)) {
-        const latest = yield* tracker.approvalRequest(sibling.number);
-        if (!store.isAuthorized(latest)) {
-          owned = true;
-          activeApproval = latest;
-        }
+      const removed = unauthorizedRemovals.get(sibling.number);
+      if (removed !== undefined) {
+        owned = true;
+        activeApproval = removed;
       }
       for (const otherEvent of activeApproval === null ? [null] : [null, activeApproval]) {
         if (sibling.number === number && otherEvent === event) continue;
@@ -634,8 +747,29 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
         store.requestParking(approval);
         store.finishParking(approval);
       }
-      if (apply) yield* releaseHumanApproval(number, approval);
-      return;
+      // The approval label is gone while the issue is still parked: only a
+      // trusted human override may release it; anything else fails closed.
+      let overridden: boolean | null = null;
+      if (
+        approval === null &&
+        issue !== undefined &&
+        (apply || trustedHumans.size > 0) &&
+        store.tracksApproval(number)
+      ) {
+        const latest = yield* tracker.approvalRequest(number);
+        if (!store.isAuthorized(latest)) overridden = yield* manualOverride(issue, latest);
+      }
+      if (overridden === false) {
+        if (!apply) return;
+        return yield* PoolError.make({
+          message: "Approval label removed without a verified handoff",
+        });
+      }
+      // A trusted human override cleared the parking, so the issue may dispatch now.
+      if (overridden === null) {
+        if (apply) yield* releaseHumanApproval(number, approval);
+        return;
+      }
     }
 
     if (apply && approval !== null) {
@@ -644,14 +778,14 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
     }
 
     if (
-      apply &&
       approvalEnabled &&
       issue !== undefined &&
       approval === null &&
+      (apply || trustedHumans.size > 0) &&
       store.tracksApproval(number)
     ) {
       const latestRequest = yield* tracker.approvalRequest(number);
-      if (!store.isAuthorized(latestRequest)) {
+      if (!(yield* manualOverride(issue, latestRequest)) && apply) {
         return yield* PoolError.make({
           message: "Approval label removed without a verified handoff",
         });

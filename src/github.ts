@@ -239,10 +239,17 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
   repository,
   config,
   run,
+  actorId,
 }: {
   readonly repository: RepositoryInfo;
   readonly config: PoolConfig;
   readonly run: Command;
+  /**
+   * The dispatcher's own GitHub actor ID. Its comments count as trusted, so
+   * marker dedupe (evidence and approval audits) sees what the dispatcher
+   * already posted even when it is not listed in trustedAuthors.
+   */
+  readonly actorId?: number | undefined;
 }) {
   const labels = resolveLabels(config);
   const branchPrefix = config.branchPrefix ?? "issue-pool";
@@ -254,6 +261,8 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
       : null;
   const isTrustedAuthor = (authorId: number | null | undefined) =>
     trustedSet === null || (authorId != null && trustedSet.has(authorId));
+  const isTrustedCommenter = (authorId: number | null | undefined) =>
+    isTrustedAuthor(authorId) || (actorId !== undefined && authorId === actorId);
 
   const base = `repos/${repository.full_name}`;
   const [owner = "", name = ""] = Str.split(repository.full_name, "/");
@@ -294,9 +303,14 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
     }),
   );
 
-  const issueComments = Effect.fn("IssuePool.issueComments")(function* (number: number) {
+  const issueComments = Effect.fn("IssuePool.issueComments")(function* (
+    number: number,
+    includeOwn = false,
+  ) {
     const rows = yield* pages(`${base}/issues/${number}/comments?per_page=100`, IssueCommentSchema);
-    return rows.filter((row) => isTrustedAuthor(row.user?.id));
+    return rows.filter((row) =>
+      includeOwn ? isTrustedCommenter(row.user?.id) : isTrustedAuthor(row.user?.id),
+    );
   });
 
   const addLabel = (number: number, label: string) =>
@@ -559,7 +573,7 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
       items: ReadonlyArray<AppendEvidence>,
     ) {
       if (items.length === 0) return;
-      const comments = yield* issueComments(issue.number);
+      const comments = yield* issueComments(issue.number, true);
       const known = [issue.body, ...comments.map(({ body }) => body ?? "")];
       const unseen = items.filter((item) => !known.some((text) => text.includes(item.marker)));
       if (unseen.length === 0) return;

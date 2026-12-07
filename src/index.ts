@@ -50,7 +50,13 @@ export {
   WorkerRunner,
   type WorkerRunnerShape,
 } from "./services";
-export { type Assignment, type OrphanObservation, PoolStore, type StoreStatus } from "./store";
+export {
+  type Assignment,
+  type ManualOverride,
+  type OrphanObservation,
+  PoolStore,
+  type StoreStatus,
+} from "./store";
 export { renderSystemdUnits, type SystemdUnits } from "./systemd";
 export { activePoolWorkers, createT3Runner, resolveT3Project, type T3Project } from "./t3";
 export {

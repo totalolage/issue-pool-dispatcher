@@ -207,6 +207,15 @@ export interface PassFailure {
   readonly reason: string;
 }
 
+export interface ManualApprovalOverride {
+  readonly issue: number;
+  readonly event: number;
+  readonly removalEvent: number;
+  readonly actorId: number;
+  /** False in a dry run, where the override is only planned. */
+  readonly applied: boolean;
+}
+
 export interface PassResult {
   readonly failedSources: string[];
   readonly signalCount: number;
@@ -219,6 +228,7 @@ export interface PassResult {
   readonly plannedAssignments: number[];
   readonly started: number[];
   readonly adopted: number[];
+  readonly manualOverrides: ManualApprovalOverride[];
   readonly failures: PassFailure[];
 }
 
