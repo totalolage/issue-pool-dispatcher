@@ -36,6 +36,11 @@ export interface IssueTrackerShape {
   releaseApproval(number: number, event: number, parked?: boolean): Effect.Effect<void, PoolError>;
   clearParking(number: number): Effect.Effect<void, PoolError>;
   /**
+   * Remove a parked label left over from an older approval request once the
+   * approval label was added again as `event`.
+   */
+  clearSupersededParking(number: number, event: number): Effect.Effect<void, PoolError>;
+  /**
    * The latest `unlabeled` event for the approval label after `requestEventId`,
    * or null when the label has not been removed since that request.
    */
@@ -49,6 +54,8 @@ export interface ApprovalRemoval {
   readonly eventId: number;
   readonly actorId: number | null;
   readonly actorLogin?: string | undefined;
+  /** GitHub account type, such as "User" or "Bot". Absent when GitHub omits it. */
+  readonly actorType?: string | undefined;
 }
 
 export class IssueTracker extends Context.Service<IssueTracker, IssueTrackerShape>()(

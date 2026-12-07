@@ -54,7 +54,9 @@ test("approvalRemoval decodes label event actors across labeled and unlabeled cy
   const tracker = await trackerFor([eventsFixture.slice(0, 5), eventsFixture.slice(5)], calls);
   const removal = (request: number) => Effect.runPromise(tracker.approvalRemoval(42, request));
 
-  expect(await removal(100)).toEqual({ eventId: 108, actorId: null });
+  // Only the latest request (107) can be overridden; older requests return null.
+  expect(await removal(100)).toBeNull();
+  expect(await removal(103)).toBeNull();
   expect(await removal(107)).toEqual({ eventId: 108, actorId: null });
   expect(await removal(108)).toBeNull();
   expect(await Effect.runPromise(tracker.approvalRequest(42))).toBe(107);
@@ -62,20 +64,22 @@ test("approvalRemoval decodes label event actors across labeled and unlabeled cy
   expect(eventCall).toContain("--paginate");
 });
 
-test("approvalRemoval returns the latest removal after the request with its actor", async () => {
+test("approvalRemoval returns the removal after the latest request with its actor", async () => {
   const tracker = await trackerFor([eventsFixture.slice(0, 7)]);
-  expect(await Effect.runPromise(tracker.approvalRemoval(42, 100))).toEqual({
-    eventId: 106, actorId: 555, actorLogin: "issue-pool[bot]",
-  });
   expect(await Effect.runPromise(tracker.approvalRemoval(42, 103))).toEqual({
-    eventId: 106, actorId: 555, actorLogin: "issue-pool[bot]",
+    eventId: 106, actorId: 555, actorLogin: "issue-pool[bot]", actorType: "Bot",
   });
+  expect(await Effect.runPromise(tracker.approvalRemoval(42, 100))).toBeNull();
   const first = await trackerFor([eventsFixture.slice(0, 3)]);
   expect(await Effect.runPromise(first.approvalRemoval(42, 100))).toEqual({
-    eventId: 101, actorId: 41711263, actorLogin: "totalolage",
+    eventId: 101, actorId: 41711263, actorLogin: "totalolage", actorType: "User",
   });
   const unremoved = await trackerFor([eventsFixture.slice(0, 1)]);
   expect(await Effect.runPromise(unremoved.approvalRemoval(42, 100))).toBeNull();
+  // A re-add after the removal supersedes the request in the same fetch.
+  const readded = await trackerFor([eventsFixture.slice(0, 4)]);
+  expect(await Effect.runPromise(readded.approvalRemoval(42, 100))).toBeNull();
+  expect(await Effect.runPromise(readded.approvalRemoval(42, 103))).toBeNull();
 });
 
 test("approvalRemoval accepts events without an actor field and rejects a malformed actor", async () => {
@@ -83,7 +87,10 @@ test("approvalRemoval accepts events without an actor field and rejects a malfor
     id: 101, event: "unlabeled", label: { name: "approval-needed" },
   }]]);
   expect(await Effect.runPromise(bare.approvalRemoval(42, 100))).toEqual({ eventId: 101, actorId: null });
-  const malformed = await trackerFor([[labelEvent(101, "unlabeled", "approval-needed", { id: "41711263" } as never)]]);
+  const malformed = await trackerFor([[
+    labelEvent(100, "labeled", "approval-needed", { id: 7 }),
+    labelEvent(101, "unlabeled", "approval-needed", { id: "41711263" } as never),
+  ]]);
   const exit = await Effect.runPromiseExit(malformed.approvalRemoval(42, 100));
   expect(exit._tag).toBe("Failure");
 });
@@ -120,30 +127,38 @@ test("manual override audit comments dedupe against the dispatcher's own earlier
 test("PoolStore records manual overrides atomically and idempotently", () => {
   const store = new PoolStore(":memory:", 1);
   try {
+    store.saveApprovalRequest(690, 5);
+    store.reserveAssignment(-690);
+    store.reserveStart(-690);
+    store.requestParking(690);
     store.saveApprovalRequest(700, 5);
     store.recordThread(-700, "approval-thread", 5);
     store.requestParking(700);
     store.finishParking(700);
-    store.saveApprovalRequest(710, 6);
-    store.reserveAssignment(-710);
-    store.reserveStart(-710);
+    store.saveApprovalRequest(705, 5);
+    store.reserveAssignment(-705);
     store.saveApprovalRequest(720, 7);
     store.reserveAssignment(-720);
 
     expect(store.isAuthorized(700)).toBe(false);
-    store.recordManualOverride({ event: 700, removalEvent: 701, actorId: 41711263 }, 1000);
-    store.recordManualOverride({ event: 710, removalEvent: 711, actorId: 41711263 }, 2000);
-    store.recordManualOverride({ event: 700, removalEvent: 799, actorId: 1 }, 3000);
+    store.recordManualOverride({ event: 700, removalEvent: 701, actorId: 41711263 }, 5, 1000);
+    // The override saves a request the store had not seen yet.
+    store.recordManualOverride({ event: 710, removalEvent: 711, actorId: 41711263 }, 6, 2000);
+    store.recordManualOverride({ event: 700, removalEvent: 799, actorId: 1 }, 5, 3000);
 
     expect(store.isAuthorized(700)).toBe(true);
     expect(store.isAuthorized(710)).toBe(true);
+    expect(store.isAuthorized(690)).toBe(false);
     expect(store.isAuthorized(720)).toBe(false);
     expect(store.manualOverride(700)).toEqual({
       event: 700, removalEvent: 701, actorId: 41711263, recordedAt: 1000,
     });
+    expect(store.approvalIssue(710)).toBe(6);
     expect(store.isParking(700)).toBe(false);
+    expect(store.isParking(690)).toBe(false);
     expect(store.assignment(-700)).toBeNull();
-    expect(store.assignment(-710)).toBeNull();
+    expect(store.assignment(-690)).toBeNull();
+    expect(store.assignment(-705)?.phase).toBe("claiming");
     expect(store.assignment(-720)?.phase).toBe("claiming");
     expect(store.hasWorkerBinding(-700, "approval-thread")).toBe(false);
     expect(store.tracksApproval(5)).toBe(true);
@@ -173,7 +188,7 @@ test("PoolStore adds the manual override table to an existing state file", () =>
   readonlyStore.close();
 
   const store = new PoolStore(path, 1);
-  store.recordManualOverride({ event: 700, removalEvent: 701, actorId: 41711263 }, 1);
+  store.recordManualOverride({ event: 700, removalEvent: 701, actorId: 41711263 }, 5, 1);
   store.close();
   const reopened = new PoolStore(path, 1, true);
   expect(reopened.isAuthorized(600)).toBe(true);

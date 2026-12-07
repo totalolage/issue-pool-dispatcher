@@ -354,13 +354,18 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
     if (labels.approvalNeeded === null) {
       return yield* PoolError.make({ message: "Approval workflow is not enabled" });
     }
+    // One fetch, matched by position: the removal must follow the latest
+    // approval request, and that request must still be `requestEventId`. A
+    // re-add after the removal makes a newer request, so this returns null and
+    // the engine fails closed instead of approving a request nobody removed.
     const events = yield* pages(`${base}/issues/${number}/events?per_page=100`, LabelEventSchema);
+    const isApprovalLabel = (item: typeof events[number], kind: "labeled" | "unlabeled") =>
+      item.event === kind && item.label?.name === labels.approvalNeeded;
+    const request = Arr.findLastIndex(events, (item) => isApprovalLabel(item, "labeled"));
+    if (request._tag === "None" || events[request.value]?.id !== requestEventId) return null;
     const removal = Arr.findLast(
-      events,
-      (item) =>
-        item.id > requestEventId &&
-        item.event === "unlabeled" &&
-        item.label?.name === labels.approvalNeeded,
+      events.slice(request.value + 1),
+      (item) => item.id > requestEventId && isApprovalLabel(item, "unlabeled"),
     );
     if (removal._tag === "None") return null;
     const actor = removal.value.actor ?? null;
@@ -368,6 +373,7 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
       eventId: removal.value.id,
       actorId: actor?.id ?? null,
       ...(actor?.login === undefined ? {} : { actorLogin: actor.login }),
+      ...(actor?.type === undefined ? {} : { actorType: actor.type }),
     } satisfies ApprovalRemoval;
   });
 
@@ -428,7 +434,10 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
 
       const seen = new Set<number>();
       const result: TrackedIssue[] = [];
-      for (const label of labels.pool) {
+      // Parked issues are listed too, so a pool whose only pool label was the
+      // removed approval label can still reconcile a manual override.
+      const listed = labels.awaitingApproval === null ? labels.pool : [...labels.pool, labels.awaitingApproval];
+      for (const label of listed) {
         const issues = yield* pages(
           `${base}/issues?state=open&labels=${encodeURIComponent(label)}&per_page=100`,
           RestIssueSchema,
@@ -625,6 +634,23 @@ export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(fu
       }
       if (!(yield* currentApproval(number, event, parked))) return;
       yield* deleteLabel(number, labels.approvalNeeded);
+    }),
+
+    clearSupersededParking: Effect.fn("IssuePool.clearSupersededParking")(function* (
+      number: number,
+      event: number,
+    ) {
+      if (labels.approvalNeeded === null || labels.awaitingApproval === null) return;
+      const issue = yield* api(run, [`${base}/issues/${number}`]).pipe(Effect.flatMap(decodeIssue));
+      if (
+        issue.state !== "open" ||
+        !hasLabel(issue, labels.approvalNeeded) ||
+        !hasLabel(issue, labels.awaitingApproval) ||
+        (yield* approvalRequest(number)) !== event
+      ) {
+        return;
+      }
+      yield* deleteLabel(number, labels.awaitingApproval);
     }),
 
     clearParking: Effect.fn("IssuePool.clearParking")(function* (number: number) {

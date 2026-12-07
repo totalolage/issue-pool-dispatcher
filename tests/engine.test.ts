@@ -165,6 +165,13 @@ function makeFakeTracker(initial: TrackedIssue[]): IssueTrackerShape & {
         const i = issues.get(num);
         if (i) issues.set(num, { ...i, parked: false });
       }),
+    clearSupersededParking: (num: number, event: number) =>
+      Effect.sync(() => {
+        const i = issues.get(num);
+        if (!i?.approval || !i.parked || approvalEvents.get(num) !== event) return;
+        clearedParking.push(num);
+        issues.set(num, { ...i, parked: false });
+      }),
     approvalRemoval: (num: number, requestEventId: number) =>
       Effect.sync(() => {
         const removal = approvalRemovals.get(num);
@@ -1220,7 +1227,7 @@ describe("trusted human approval overrides", () => {
     ...baseConfig,
     approval: { ...baseConfig.approval!, trustedHumanActorIds: [trustedHuman] },
   });
-  const trustedRemoval = { eventId: 701, actorId: trustedHuman, actorLogin: "totalolage" };
+  const trustedRemoval = { eventId: 701, actorId: trustedHuman, actorLogin: "totalolage", actorType: "User" };
   const overrideMarker = `<!-- issue-pool-manual-override {"event":700,"removalEvent":701,"actorId":${trustedHuman}} -->`;
 
   const pass = (
@@ -1348,7 +1355,9 @@ describe("trusted human approval overrides", () => {
 
   test.each([
     ["an untrusted human", { eventId: 701, actorId: 123, actorLogin: "someone" }, undefined],
-    ["the dispatcher bot", { eventId: 701, actorId: dispatcherActorId, actorLogin: "issue-pool[bot]" }, undefined],
+    ["the dispatcher bot", { eventId: 701, actorId: dispatcherActorId, actorLogin: "issue-pool[bot]", actorType: "Bot" }, undefined],
+    ["a trusted ID reported as a bot", { eventId: 701, actorId: trustedHuman, actorType: "Bot" }, undefined],
+    ["a trusted ID with no account type", { eventId: 701, actorId: trustedHuman }, undefined],
     ["a deleted actor", { eventId: 701, actorId: null }, undefined],
     ["nobody since the request", null, undefined],
     ["a trusted human with no trusted list configured", trustedRemoval, baseConfig],
@@ -1397,12 +1406,60 @@ describe("trusted human approval overrides", () => {
     }
   });
 
+  test("an override retires older approval slots on the issue, cancelling any thread they started", async () => {
+    const { store, tracker, runner } = removedApproval("running");
+    tracker.approvalRemovals.set(5, trustedRemoval);
+    store.saveApprovalRequest(680, 5);
+    store.reserveAssignment(-680);
+    store.reserveStart(-680);
+    store.saveApprovalRequest(690, 5);
+    store.reserveAssignment(-690);
+    store.reserveStart(-690);
+    runner.existingThreads.set("5:690", "late-approval-thread");
+    try {
+      const result = await Effect.runPromise(pass({ store, tracker, runner }));
+      expect(result.failures).toEqual([]);
+      expect(runner.cancelled.map(({ thread }) => thread).toSorted()).toEqual([
+        "approval-thread", "late-approval-thread",
+      ]);
+      expect(store.assignment(-680)).toBeNull();
+      expect(store.assignment(-690)).toBeNull();
+      expect(store.assignment(-700)).toBeNull();
+      expect(result.started).toEqual([5]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("a parked label left over from an overridden request does not hold a re-added approval", async () => {
+    const store = new PoolStore(":memory:", 1);
+    const tracker = makeFakeTracker([makeIssue({ number: 5, approval: true, parked: true })]);
+    const runner = makeFakeRunner();
+    store.saveApprovalRequest(700, 5);
+    store.recordManualOverride({ event: 700, removalEvent: 701, actorId: trustedHuman }, 5, 1);
+    tracker.approvalEvents.set(5, 710);
+    try {
+      const dry = await Effect.runPromise(pass({ store, tracker, runner, apply: false }));
+      expect(dry.failures).toEqual([]);
+      expect(tracker.clearedParking).toEqual([]);
+      expect(dry.plannedAssignments).toEqual([]);
+
+      const result = await Effect.runPromise(pass({ store, tracker, runner }));
+      expect(result.failures).toEqual([]);
+      expect(tracker.clearedParking).toEqual([5]);
+      expect(store.approvalIssue(710)).toBe(5);
+      expect(runner.started).toEqual([{ issue: 5, approval: 710, threadId: "thread-1" }]);
+    } finally {
+      store.close();
+    }
+  });
+
   test("re-adding the approval label after an override re-enters the approval gate", async () => {
     const store = new PoolStore(":memory:", 1);
     const tracker = makeFakeTracker([makeIssue({ number: 5, approval: true })]);
     const runner = makeFakeRunner();
     store.saveApprovalRequest(700, 5);
-    store.recordManualOverride({ event: 700, removalEvent: 701, actorId: trustedHuman }, 1);
+    store.recordManualOverride({ event: 700, removalEvent: 701, actorId: trustedHuman }, 5, 1);
     tracker.approvalEvents.set(5, 710);
     tracker.approvalRemovals.set(5, trustedRemoval);
     try {
@@ -1459,7 +1516,7 @@ describe("trusted human approval overrides", () => {
       const tracker = makeFakeTracker([makeIssue({ number: 1, body }), makeIssue({ number: 2, body })]);
       const runner = makeFakeRunner();
       tracker.approvalEvents.set(2, 102);
-      tracker.approvalRemovals.set(2, { eventId: 103, actorId: trustedHuman });
+      tracker.approvalRemovals.set(2, { eventId: 103, actorId: trustedHuman, actorType: "User" });
       store.recordThread(-102, "approval", 2);
       try {
         const result = await Effect.runPromise(pass({ store, tracker, runner, apply }));

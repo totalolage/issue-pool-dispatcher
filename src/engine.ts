@@ -466,10 +466,18 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
   ) {
     // Each step is idempotent and the SQLite record comes last, so a failure
     // anywhere leaves the override unrecorded and the next pass repeats it.
-    const assignment = store.assignment(-override.event);
-    let threadId = assignment?.threadId ?? null;
-    if ((threadId === null || threadId === "") && assignment?.phase === "starting") {
-      threadId = yield* runner.find(issue.number, override.event, true);
+    // The override retires this request's approval slot and those of every
+    // older request on the issue, so stop each of their threads first.
+    const threads: string[] = [];
+    for (const assignment of store.approvalAssignmentsForIssue(issue.number)) {
+      const event = -assignment.number;
+      if (event > override.event) continue;
+      const threadId = assignment.threadId !== null && assignment.threadId !== ""
+        ? assignment.threadId
+        : assignment.phase === "starting"
+          ? yield* runner.find(issue.number, event, true)
+          : null;
+      if (threadId !== null && threadId !== "" && !threads.includes(threadId)) threads.push(threadId);
     }
     const marker = yield* encodeJson({
       event: override.event,
@@ -486,8 +494,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
         `Approval override: ${actor} removed \`${label}\` in the GitHub UI ` +
         `(event ${override.removalEvent}). This approves request event ${override.event}.`,
     }]);
-    yield* tracker.clearParking(issue.number);
-    if (threadId !== null && threadId !== "") {
+    for (const threadId of threads) {
       yield* runner.cancelApproval(
         threadId,
         `A trusted human, ${actor}, removed \`${label}\` on GitHub issue #${issue.number} ` +
@@ -495,8 +502,9 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
           "so this approval worker is no longer needed.",
       );
     }
+    yield* tracker.clearParking(issue.number);
     const now = yield* Clock.currentTimeMillis;
-    store.recordManualOverride(override, now);
+    store.recordManualOverride(override, issue.number, now);
   });
 
   /**
@@ -517,7 +525,13 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
       return false;
     }
     const removal = yield* tracker.approvalRemoval(issue.number, latest);
-    if (removal === null || removal.actorId === null || !trustedHumans.has(removal.actorId)) {
+    // Only a human account counts. A missing type fails closed.
+    if (
+      removal === null ||
+      removal.actorId === null ||
+      removal.actorType !== "User" ||
+      !trustedHumans.has(removal.actorId)
+    ) {
       overrides.set(latest, null);
       return false;
     }
@@ -539,7 +553,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
     // Siblings whose approval label is gone: resolve trusted human overrides
     // first, so a retired approval worker no longer counts as an owner.
     const unauthorizedRemovals = new Map<number, number>();
-    const overridden = new Set<number>();
+    const overridden = new Map<number, number>();
     if (approvalEnabled) {
       for (const sibling of openSiblings.get(number) ?? []) {
         if (sibling.approval || !store.tracksApproval(sibling.number)) continue;
@@ -547,14 +561,15 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
         if (!(yield* manualOverride(sibling, latest))) {
           unauthorizedRemovals.set(sibling.number, latest);
         } else if (overrides.get(latest)) {
-          overridden.add(latest);
+          overridden.set(sibling.number, latest);
         }
       }
     }
     for (const issue of relatedIssues.get(number) ?? []) {
       for (const assignment of store.approvalAssignmentsForIssue(issue.number)) {
         if (issue.number === number && event !== null && assignment.number === -event) continue;
-        if (overridden.has(-assignment.number)) continue;
+        // A dry run keeps the rows an applied override would retire.
+        if (-assignment.number <= (overridden.get(issue.number) ?? 0)) continue;
         if (
           assignment.phase === "starting" ||
           (assignment.phase === "assigned" && assignment.threadId && !(yield* runner.approvalFinished(assignment.threadId)))
@@ -747,6 +762,13 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
         store.requestParking(approval);
         store.finishParking(approval);
       }
+      // The approval label was added again after an older request was parked
+      // or overridden. The dispatcher never parked this request, so the parked
+      // label is left over: drop it and let the new request go through the gate.
+      const staleParking =
+        approval !== null && store.tracksApproval(number) && store.approvalIssue(approval) === undefined;
+      if (staleParking && !apply) return;
+      if (staleParking) yield* tracker.clearSupersededParking(number, approval);
       // The approval label is gone while the issue is still parked: only a
       // trusted human override may release it; anything else fails closed.
       let overridden: boolean | null = null;
@@ -766,7 +788,7 @@ export const runPass = Effect.fn("IssuePool.runPass")(function* ({
         });
       }
       // A trusted human override cleared the parking, so the issue may dispatch now.
-      if (overridden === null) {
+      if (overridden === null && !staleParking) {
         if (apply) yield* releaseHumanApproval(number, approval);
         return;
       }

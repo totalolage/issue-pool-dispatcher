@@ -377,24 +377,38 @@ export class PoolStore {
   }
 
   /**
-   * Record that a trusted human removed the approval label for `event` in the
-   * GitHub UI. In one transaction this also retires the parking row and every
-   * assignment row for the approval slot (`-event`), so the approval worker no
-   * longer counts as an owner. Callers cancel the approval thread first, while
-   * its assignment row still names it.
+   * Record that a trusted human removed the approval label for `event` on
+   * `issue` in the GitHub UI. In one transaction this also saves the request,
+   * and retires the parking rows and approval slots (`-event`) of that request
+   * and every older request on the issue, so no superseded approval worker
+   * still counts as an owner. Callers cancel those threads first, while their
+   * assignment rows still name them.
    */
-  recordManualOverride(override: Omit<ManualOverride, "recordedAt">, now: number): void {
+  recordManualOverride(
+    override: Omit<ManualOverride, "recordedAt">,
+    issue: number,
+    now: number,
+  ): void {
     this.db
       .transaction(() => {
+        this.saveApprovalRequest(override.event, issue);
         this.db
           .query("INSERT OR IGNORE INTO approval_manual_override VALUES (?, ?, ?, ?, ?)")
           .run(this.repoId, override.event, override.removalEvent, override.actorId, now);
         this.db
-          .query("DELETE FROM approval_parking WHERE repo_id = ? AND event = ?")
-          .run(this.repoId, override.event);
+          .query(`
+            DELETE FROM approval_parking WHERE repo_id = ? AND event IN (
+              SELECT event FROM approval_request WHERE repo_id = ? AND issue = ? AND event <= ?
+            )
+          `)
+          .run(this.repoId, this.repoId, issue, override.event);
         this.db
-          .query("DELETE FROM assignment WHERE repo_id = ? AND issue = ?")
-          .run(this.repoId, -override.event);
+          .query(`
+            DELETE FROM assignment WHERE repo_id = ? AND issue IN (
+              SELECT -event FROM approval_request WHERE repo_id = ? AND issue = ? AND event <= ?
+            )
+          `)
+          .run(this.repoId, this.repoId, issue, override.event);
       })
       .immediate();
   }

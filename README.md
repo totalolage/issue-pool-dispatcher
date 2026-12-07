@@ -109,7 +109,9 @@ On the next `--apply` pass, the dispatcher reads the issue's label events. If th
 
 This works whether no approval worker has started yet, the worker is still running, or the issue is parked. A duplicate sibling whose approval was overridden no longer blocks its group. Re-adding `approval-needed` creates a new label event, which goes through the approval gate again. A dry run lists planned overrides under `manualOverrides` and changes nothing.
 
-A removal by anyone else, by a deleted account, or by a bot still fails closed. So does any removal when `trustedHumanActorIds` is empty or unset.
+A removal by anyone else, by a deleted account, or by a bot still fails closed. So does any removal when `trustedHumanActorIds` is empty or unset. Only a removal of the latest `approval-needed` request counts, and only if GitHub reports the actor as a `User`. The override also retires approval workers of older requests on the same issue.
+
+Overrides apply to removals made before you enable `trustedHumanActorIds`, too. Before the first `--apply` pass with a new list, run a dry run and check `manualOverrides` in its output.
 
 The installed `t3` CLI can start, message, list and show threads, but it cannot interrupt a run, archive a thread, or settle it. The dispatcher therefore cancels an approval worker by sending its thread a marked cancellation note with `t3 thread send`. If the worker is in the middle of a turn, that turn is not stopped: the note runs as its next turn, so the worker may finish its current step first. If the worker is idle, the note starts one short turn in which it is told to stop, cancel its subagents, and confirm. The note is sent once per approval brief. Missing, deleted, and archived threads are skipped, and the dispatcher never writes to T3's database. T3 settles the thread on its own once it goes idle. The override has already removed the worker's assignment, so a late result from that thread cannot release or park the issue.
 
@@ -117,7 +119,7 @@ The installed `t3` CLI can start, message, list and show threads, but it cannot 
 
 The override is only sound if the dispatcher and the trusted humans are different GitHub identities. The dispatcher also removes `approval-needed` when it releases an issue, and GitHub records the authenticated account as the actor. If the dispatcher used a trusted human's token, its own removals would look like that human's.
 
-For this reason the pass refuses to run when the dispatcher's authenticated actor ID is in `trustedHumanActorIds`, or when that ID cannot be resolved. Run the dispatcher as a GitHub App, as described above. The same rule applies to workers: any T3 worker or tool that can touch approval labels must not use a trusted human's token either.
+For this reason the pass refuses to run when the dispatcher's authenticated actor ID is in `trustedHumanActorIds`, or when that ID cannot be resolved. Run the dispatcher as a GitHub App, as described above. The same rule applies to workers: any T3 worker or tool that can touch approval labels must not use a trusted human's token either. GitHub records the same actor for a removal made in the UI and one made with that human's `gh` login, so the dispatcher cannot tell them apart.
 
 ### Example: KvitBit
 
