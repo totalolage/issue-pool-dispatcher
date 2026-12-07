@@ -76,11 +76,13 @@ The dispatcher can act as a dedicated GitHub App. Set these variables:
 | Variable | Value |
 | --- | --- |
 | `ISSUE_POOL_GITHUB_APP_ID` | The App ID |
-| `ISSUE_POOL_GITHUB_INSTALLATION_ID` | The installation ID for the repository owner |
+| `ISSUE_POOL_GITHUB_INSTALLATION_ID` | Optional. The installation ID to use. When unset, the dispatcher looks it up for the configured repository. |
 | `ISSUE_POOL_GITHUB_APP_PRIVATE_KEY_FILE` | Path to the App's PEM key. The dispatcher refuses a key file that group or other users can read. |
 | `ISSUE_POOL_GITHUB_APP_PRIVATE_KEY` | The PEM itself, as an alternative to the file. Literal `\n` escapes are accepted. |
 
-Set exactly one of the two key variables. On each pass the dispatcher signs an App JWT, mints a short-lived installation token, gives it only to `gh`, and acts as the App's bot user (`<slug>[bot]`). If you set `reporterId`, set it to that bot's user ID. If only some of the variables are set, the pass fails and names the missing ones. The dispatcher never writes the token or the key to logs, errors, or GitHub comments.
+Set the App ID and exactly one of the two key variables. On each pass the dispatcher signs an App JWT, finds the installation, mints a short-lived installation token, gives it only to `gh`, and acts as the App's bot user (`<slug>[bot]`). If you set `reporterId`, set it to that bot's user ID. If the App ID or the key is missing while any App variable is set, the pass fails and names the missing ones.
+
+Without `ISSUE_POOL_GITHUB_INSTALLATION_ID`, the dispatcher calls `GET /repos/{owner}/{repo}/installation` with the App JWT for the configured `repo` (or `--repo`). One App installed on several repositories can then share one environment file: each pool finds its own installation. If the App is not installed on the repository, the pass fails and says so. Set `ISSUE_POOL_GITHUB_INSTALLATION_ID` only to pin a specific installation; the lookup is then skipped. The dispatcher never writes the token or the key to logs, errors, or GitHub comments.
 
 Keep the variables in a systemd environment file owned by the service user with mode 0600. Point the unit at it with `systemd.environmentFile` in the config or `issue-pool systemd --environment-file /absolute/path`. The unit fails to start if the file is missing. Never put these values in `issue-pool.config.ts`.
 
@@ -135,18 +137,19 @@ export default definePool({
   },
   systemd: {
     serviceName: "kvitbit-issue-pool",
-    environmentFile: "/home/dev/.config/issue-pool/kvitbit.env",
+    environmentFile: "/home/dev/.config/issue-pool/issue-pool.env",
   },
 });
 ```
 
-`/home/dev/.config/issue-pool/kvitbit.env` (mode 0600):
+The `Issue Pool` App (slug `issue-pool`, bot `issue-pool[bot]`) is installed on `KvitBit/KvitBit` and on other repositories. Every pool uses the same environment file, `/home/dev/.config/issue-pool/issue-pool.env` (mode 0600), with no installation ID:
 
 ```ini
-ISSUE_POOL_GITHUB_APP_ID=<app id>
-ISSUE_POOL_GITHUB_INSTALLATION_ID=<installation id>
-ISSUE_POOL_GITHUB_APP_PRIVATE_KEY_FILE=/home/dev/.config/issue-pool/kvitbit-app.pem
+ISSUE_POOL_GITHUB_APP_ID=6101604
+ISSUE_POOL_GITHUB_APP_PRIVATE_KEY_FILE=/home/dev/.config/issue-pool/issue-pool-app.pem
 ```
+
+The dispatcher looks up the installation for `KvitBit/KvitBit` on each pass.
 
 `issue-pool systemd --write ~/.config/systemd/user` then writes `~/.config/systemd/user/kvitbit-issue-pool.service`:
 
@@ -155,7 +158,7 @@ ISSUE_POOL_GITHUB_APP_PRIVATE_KEY_FILE=/home/dev/.config/issue-pool/kvitbit-app.
 Type=oneshot
 WorkingDirectory=%h/.t3/projects/invoicarr
 Environment=PATH=%h/.local/bin:%h/.bun/bin:/usr/local/bin:/usr/bin:/bin
-EnvironmentFile=/home/dev/.config/issue-pool/kvitbit.env
+EnvironmentFile=/home/dev/.config/issue-pool/issue-pool.env
 StateDirectory=kvitbit-issue-pool
 UMask=0077
 ExecStart=/usr/bin/flock -n "%S/kvitbit-issue-pool/pass.lock" %h/.bun/bin/bun x issue-pool run --apply --config "issue-pool.config.ts" --state "%S/kvitbit-issue-pool/pool.sqlite" --project "%h/.t3/projects/invoicarr"

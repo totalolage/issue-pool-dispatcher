@@ -85,6 +85,7 @@ export const runPool = Effect.fn("IssuePool.runPool")(function* ({
   const auth = yield* resolveGitHubAuth({
     env: env ?? process.env,
     run,
+    repo: repoOverride ?? config.repo,
     fetch,
     resolveActor: needsActor(config),
   });
@@ -260,6 +261,7 @@ export const approveEvent = Effect.fn("IssuePool.approveEvent")(function* ({
   const auth = yield* resolveGitHubAuth({
     env: env ?? process.env,
     run,
+    repo: repoOverride ?? config.repo,
     fetch,
     resolveActor: config.reporterId !== undefined,
   });
@@ -317,7 +319,12 @@ export const readPoolStatus = Effect.fn("IssuePool.readPoolStatus")(function* ({
 }) {
   const fs = yield* FileSystem.FileSystem;
   const project = yield* resolveT3Project(projectPath);
-  const auth = yield* resolveGitHubAuth({ env: env ?? process.env, run, fetch });
+  const auth = yield* resolveGitHubAuth({
+    env: env ?? process.env,
+    run,
+    repo: repoOverride ?? config.repo,
+    fetch,
+  });
   const repository = yield* resolveRepository({
     run: withGitHubAuth(run, auth.env),
     slug: repoOverride ?? config.repo,

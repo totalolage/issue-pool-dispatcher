@@ -48,13 +48,20 @@ interface FetchCall {
   readonly headers: Record<string, string>;
 }
 
-const fakeGitHub = (overrides: { readonly status?: Record<string, number> } = {}) => {
+const fakeGitHub = (
+  overrides: { readonly status?: Record<string, number>; readonly body?: Record<string, string> } = {},
+) => {
   const calls: FetchCall[] = [];
   const fetch: GitHubFetch = async (url, init) => {
     const method = init.method ?? "GET";
     calls.push({ url, method, headers: { ...(init.headers as Record<string, string>) } });
     const status = overrides.status?.[`${method} ${url}`];
     if (status !== undefined) return new Response("{}", { status });
+    const body = overrides.body?.[`${method} ${url}`];
+    if (body !== undefined) return new Response(body);
+    if (method === "GET" && url === "https://api.github.com/repos/Acme/App/installation") {
+      return new Response(JSON.stringify({ id: 77, account: { login: "Acme" } }));
+    }
     if (method === "POST" && url === "https://api.github.com/app/installations/77/access_tokens") {
       return new Response(JSON.stringify({ token: installationToken, expires_at: "2026-01-01T13:00:00Z" }), {
         status: 201,
@@ -123,6 +130,87 @@ describe("resolveGitHubAuth in App mode", () => {
     }
   });
 
+  test("resolves the installation for the repository when no installation ID is set", async () => {
+    const github = fakeGitHub();
+    const auth = await Effect.runPromise(
+      resolveGitHubAuth({
+        env: appEnv({ [githubAppEnv.installationId]: undefined }),
+        run: noCommands,
+        repo: "Acme/App",
+        fetch: github.fetch,
+        now: () => now,
+      }),
+    );
+    expect(auth).toEqual({ mode: "app", env: { GH_TOKEN: installationToken }, actor: bot });
+    expect(github.calls.map((call) => `${call.method} ${call.url}`)).toEqual([
+      "GET https://api.github.com/repos/Acme/App/installation",
+      "POST https://api.github.com/app/installations/77/access_tokens",
+      "GET https://api.github.com/app",
+      "GET https://api.github.com/users/acme-pool%5Bbot%5D",
+    ]);
+    const [lookup, mint, app, user] = github.calls;
+    const jwt = lookup!.headers["Authorization"]!.replace(/^Bearer /, "");
+    expect(decodeSegment(jwt.split(".")[1]!)["iss"]).toBe(12);
+    expect(mint!.headers["Authorization"]).toBe(`Bearer ${jwt}`);
+    expect(app!.headers["Authorization"]).toBe(`Bearer ${jwt}`);
+    expect(user!.headers["Authorization"]).toBe(`Bearer ${installationToken}`);
+  });
+
+  test("an explicit installation ID skips the repository lookup", async () => {
+    const github = fakeGitHub({
+      status: { "GET https://api.github.com/repos/Acme/App/installation": 500 },
+    });
+    const auth = await Effect.runPromise(
+      resolveGitHubAuth({ env: appEnv(), run: noCommands, repo: "Acme/App", fetch: github.fetch }),
+    );
+    expect(auth.actor).toEqual(bot);
+    expect(github.calls.map((call) => call.url)).not.toContain(
+      "https://api.github.com/repos/Acme/App/installation",
+    );
+  });
+
+  test.each([
+    ["App not installed", { status: { "GET https://api.github.com/repos/Acme/App/installation": 404 } }, "returned 404"],
+    ["malformed payload", { body: { "GET https://api.github.com/repos/Acme/App/installation": '{"id":"77"}' } }, "unexpected response"],
+    ["non-JSON payload", { body: { "GET https://api.github.com/repos/Acme/App/installation": "<html>" } }, "unexpected response"],
+    ["non-positive ID", { body: { "GET https://api.github.com/repos/Acme/App/installation": '{"id":0}' } }, "invalid installation ID"],
+  ] as const)("fails closed when the installation lookup fails: %s", async (_name, overrides, detail) => {
+    const github = fakeGitHub(overrides);
+    const message = await failureMessage(
+      resolveGitHubAuth({
+        env: appEnv({ [githubAppEnv.installationId]: undefined }),
+        run: noCommands,
+        repo: "Acme/App",
+        fetch: github.fetch,
+      }),
+    );
+    expect(message).toContain("Unable to resolve the GitHub App installation for Acme/App");
+    expect(message).toContain(githubAppEnv.installationId);
+    expect(message).toContain(detail);
+    expect(message).not.toContain("eyJ");
+    expect(github.calls.map((call) => `${call.method} ${call.url}`)).toEqual([
+      "GET https://api.github.com/repos/Acme/App/installation",
+    ]);
+  });
+
+  test.each([[undefined], ["not-a-slug"], ["Acme/App/extra"]])(
+    "fails closed without a valid repository to resolve the installation (%p)",
+    async (repo) => {
+      const github = fakeGitHub();
+      const message = await failureMessage(
+        resolveGitHubAuth({
+          env: appEnv({ [githubAppEnv.installationId]: undefined }),
+          run: noCommands,
+          repo,
+          fetch: github.fetch,
+        }),
+      );
+      expect(message).toContain(githubAppEnv.installationId);
+      expect(message).toContain("no valid owner/name repository");
+      expect(github.calls).toEqual([]);
+    },
+  );
+
   test("accepts an inline key with literal \\n escapes", async () => {
     const github = fakeGitHub();
     const auth = await Effect.runPromise(
@@ -182,8 +270,9 @@ describe("resolveGitHubAuth in App mode", () => {
 describe("resolveGitHubAuth configuration", () => {
   const secret = "-----BEGIN PRIVATE KEY-----\nsupersecretvalue\n-----END PRIVATE KEY-----";
   test.each([
-    [{ [githubAppEnv.appId]: "12" }, [githubAppEnv.installationId, githubAppEnv.privateKeyFile, githubAppEnv.privateKey]],
-    [{ [githubAppEnv.privateKey]: secret }, [githubAppEnv.appId, githubAppEnv.installationId]],
+    [{ [githubAppEnv.appId]: "12" }, [githubAppEnv.privateKeyFile, githubAppEnv.privateKey]],
+    [{ [githubAppEnv.privateKey]: secret }, [githubAppEnv.appId]],
+    [{ [githubAppEnv.installationId]: "77" }, [githubAppEnv.appId, githubAppEnv.privateKeyFile, githubAppEnv.privateKey]],
     [{ [githubAppEnv.appId]: "12", [githubAppEnv.installationId]: "77" }, [githubAppEnv.privateKeyFile]],
     [
       { [githubAppEnv.appId]: "12", [githubAppEnv.installationId]: "77", [githubAppEnv.privateKey]: secret, [githubAppEnv.privateKeyFile]: "/secret/path.pem" },
@@ -428,6 +517,24 @@ describe("runner GitHub authentication", () => {
       }).pipe(provideHome(root));
     expect(await failureMessage(approve(bot.id + 1))).toContain("does not match the configured reporterId");
     expect(await failureMessage(approve(bot.id))).toContain("not parked in this pool");
+  });
+
+  test("approveEvent resolves the App installation for the configured repository", async () => {
+    const root = makeProject();
+    const github = fakeGitHub();
+    const message = await failureMessage(
+      approveEvent({
+        config: config({ reporterId: bot.id }),
+        projectPath: root,
+        statePath: join(root, "state", "pool.sqlite"),
+        eventId: 5,
+        env: appEnv({ [githubAppEnv.installationId]: undefined }),
+        fetch: github.fetch,
+        run: recordingRun([]),
+      }).pipe(provideHome(root)),
+    );
+    expect(message).toContain("not parked in this pool");
+    expect(github.calls[0]?.url).toBe("https://api.github.com/repos/Acme/App/installation");
   });
 
   test("verifies a stale pre-rename origin through gh with the installation token", async () => {

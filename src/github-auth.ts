@@ -4,6 +4,7 @@ import { basename } from "node:path";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { PoolError } from "./errors";
+import { isGitHubRepositorySlug } from "./github";
 import type { Command } from "./types";
 
 /** Environment variable names that switch the dispatcher to GitHub App authentication. */
@@ -33,7 +34,8 @@ export type GitHubPrivateKeySource =
 
 export interface GitHubAppSettings {
   readonly appId: number;
-  readonly installationId: number;
+  /** Explicit installation ID; when absent it is resolved per repository. */
+  readonly installationId?: number | undefined;
   readonly privateKey: GitHubPrivateKeySource;
 }
 
@@ -66,8 +68,10 @@ const readId = (name: string, value: string) => {
 
 /**
  * Reads GitHub App settings from the environment. Returns `null` when none of
- * the App variables is set (ambient `gh` authentication). A partial or
- * conflicting set fails closed; errors name variables, never their values.
+ * the App variables is set (ambient `gh` authentication). The installation ID
+ * is optional; the App ID and one private key source are required once any
+ * App variable is set. A partial or conflicting set fails closed; errors name
+ * variables, never their values.
  */
 export const readGitHubAppSettings = (
   env: GitHubAuthEnv,
@@ -87,17 +91,17 @@ export const readGitHubAppSettings = (
     }
     const missing = [
       ...(appId === undefined ? [githubAppEnv.appId] : []),
-      ...(installationId === undefined ? [githubAppEnv.installationId] : []),
       ...(keyFile === undefined && inlineKey === undefined
         ? [`${githubAppEnv.privateKeyFile} or ${githubAppEnv.privateKey}`]
         : []),
     ];
-    if (missing.length > 0 || appId === undefined || installationId === undefined) {
+    if (missing.length > 0 || appId === undefined) {
       return yield* fail(`GitHub App configuration is incomplete: missing ${missing.join(", ")}`);
     }
     return {
       appId: yield* readId(githubAppEnv.appId, appId),
-      installationId: yield* readId(githubAppEnv.installationId, installationId),
+      installationId:
+        installationId === undefined ? undefined : yield* readId(githubAppEnv.installationId, installationId),
       privateKey:
         keyFile !== undefined
           ? { kind: "file" as const, path: keyFile }
@@ -212,6 +216,7 @@ const requestGitHub = <A>(
 
 const ActorSchema = Schema.Struct({ id: Schema.Int, login: Schema.String, type: Schema.String });
 const TokenSchema = Schema.Struct({ token: Schema.String });
+const InstallationSchema = Schema.Struct({ id: Schema.Int });
 const AppSchema = Schema.Struct({ id: Schema.Int, slug: Schema.String });
 const appSlug = /^[a-z0-9][a-z0-9-]*$/i;
 
@@ -231,17 +236,47 @@ export const resolveAmbientActor = (run: Command): Effect.Effect<GitHubActor, Po
     Effect.flatMap(validActor),
   );
 
+/** Finds the App's installation on `repo` with the App JWT; fails closed if there is none. */
+const resolveInstallationId = (
+  fetchFn: GitHubFetch,
+  jwt: string,
+  repo: string | undefined,
+): Effect.Effect<number, PoolError> =>
+  Effect.gen(function* () {
+    if (repo === undefined || !isGitHubRepositorySlug(repo)) {
+      return yield* fail(
+        `${githubAppEnv.installationId} is not set and no valid owner/name repository was given to resolve the GitHub App installation`,
+      );
+    }
+    const [owner = "", name = ""] = repo.split("/");
+    const notInstalled = `Unable to resolve the GitHub App installation for ${repo}; install the App on the repository or set ${githubAppEnv.installationId}`;
+    const { id } = yield* requestGitHub(
+      fetchFn,
+      "GET",
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/installation`,
+      jwt,
+      InstallationSchema,
+    ).pipe(Effect.mapError((error) => fail(`${notInstalled}: ${error.message}`)));
+    if (id < 1) return yield* fail(`${notInstalled}: GitHub returned an invalid installation ID`);
+    return id;
+  });
+
 /**
  * Resolves how the dispatcher authenticates to GitHub and who it acts as.
  *
- * App mode (all App variables set): mints an installation token with an App
- * JWT and resolves the App's bot user. Ambient mode (no App variables): relies
+ * App mode (App ID and private key set): mints an installation token with an
+ * App JWT and resolves the App's bot user with that token. The installation is
+ * ISSUE_POOL_GITHUB_INSTALLATION_ID when set, else the App's installation on
+ * `repo` (`GET /repos/{owner}/{repo}/installation`), so one App and one
+ * EnvironmentFile serve every repository the App is installed on. Ambient mode
+ * (no App variables): relies
  * on the caller's `gh` login or GH_TOKEN and resolves the actor only when
  * `resolveActor` is set, because some tokens cannot read `/user`.
  */
 export const resolveGitHubAuth = ({
   env,
   run,
+  repo,
   fetch: fetchFn = globalThis.fetch,
   now = Date.now,
   readKey = readPrivateKeyFile,
@@ -249,6 +284,8 @@ export const resolveGitHubAuth = ({
 }: {
   readonly env: GitHubAuthEnv;
   readonly run: Command;
+  /** `owner/name` whose App installation is used when no installation ID is set. */
+  readonly repo?: string | undefined;
   readonly fetch?: GitHubFetch | undefined;
   readonly now?: (() => number) | undefined;
   readonly readKey?: ReadPrivateKeyFile | undefined;
@@ -265,10 +302,12 @@ export const resolveGitHubAuth = ({
       try: () => signGitHubAppJwt({ appId: settings.appId, privateKey, now: now() }),
       catch: () => fail("Unable to sign the GitHub App JWT"),
     });
+    const installationId =
+      settings.installationId ?? (yield* resolveInstallationId(fetchFn, jwt, repo));
     const { token } = yield* requestGitHub(
       fetchFn,
       "POST",
-      `/app/installations/${settings.installationId}/access_tokens`,
+      `/app/installations/${installationId}/access_tokens`,
       jwt,
       TokenSchema,
     );

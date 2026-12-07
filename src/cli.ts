@@ -50,9 +50,10 @@ const usage = `Usage:
   issue-pool systemd [--config <path>] [--project <path>] [--write <dir>] [--exec-bin <cmd>]
                      [--environment-file <absolute-path>]
 
-GitHub authentication: set ISSUE_POOL_GITHUB_APP_ID, ISSUE_POOL_GITHUB_INSTALLATION_ID and
-one of ISSUE_POOL_GITHUB_APP_PRIVATE_KEY_FILE or ISSUE_POOL_GITHUB_APP_PRIVATE_KEY to act as
-a GitHub App. Without them, gh uses GH_TOKEN or its own login.
+GitHub authentication: set ISSUE_POOL_GITHUB_APP_ID and one of
+ISSUE_POOL_GITHUB_APP_PRIVATE_KEY_FILE or ISSUE_POOL_GITHUB_APP_PRIVATE_KEY to act as a GitHub
+App. The installation is looked up for the configured repository unless
+ISSUE_POOL_GITHUB_INSTALLATION_ID is set. Without them, gh uses GH_TOKEN or its own login.
 `;
 
 export const runCli = Effect.fn("IssuePool.cli")(function* (argv: ReadonlyArray<string>) {
