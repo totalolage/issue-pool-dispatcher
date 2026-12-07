@@ -14,6 +14,7 @@ import {
   type GitHubFetch,
   resolveGitHubAuth,
   withGitHubAuth,
+  withoutGitHubTokens,
 } from "./github-auth";
 import { acquireStateLock } from "./lock";
 import { AdmissionControl, CommandRunner, IssueTracker, WorkerRunner } from "./services";
@@ -87,7 +88,7 @@ export const runPool = Effect.fn("IssuePool.runPool")(function* ({
     fetch,
     resolveActor: needsActor(config),
   });
-  // Only GitHub-facing commands get the auth environment; T3 and admission use `run`.
+  // Only gh gets the auth environment (withGitHubAuth leaves git and others untouched).
   const github = withGitHubAuth(run, auth.env);
   const repository = yield* resolveRepository({
     run: github,
@@ -98,7 +99,7 @@ export const runPool = Effect.fn("IssuePool.runPool")(function* ({
     reporterId: config.reporterId,
     authenticatedActorId: auth.actor?.id,
   });
-  yield* verifyProjectOrigin({ run, project: project.root, repository });
+  yield* verifyProjectOrigin({ run: github, project: project.root, repository });
 
   if (apply && statePath !== undefined) {
     const stateDirectory = path.dirname(statePath);
@@ -185,7 +186,7 @@ export const runPool = Effect.fn("IssuePool.runPool")(function* ({
         repo: repository,
         project,
         config,
-        run,
+        run: auth.mode === "app" ? withoutGitHubTokens(run) : run,
         executable: t3Executable,
         hasWorkerBinding: (issue, threadId) => store.hasWorkerBinding(issue, threadId),
       });
@@ -260,9 +261,9 @@ export const approveEvent = Effect.fn("IssuePool.approveEvent")(function* ({
     env: env ?? process.env,
     run,
     fetch,
-    resolveActor: needsActor(config),
+    resolveActor: config.reporterId !== undefined,
   });
-  // Only GitHub-facing commands get the auth environment; T3 and admission use `run`.
+  // Only gh gets the auth environment (withGitHubAuth leaves git and others untouched).
   const github = withGitHubAuth(run, auth.env);
   const repository = yield* resolveRepository({
     run: github,
@@ -273,7 +274,7 @@ export const approveEvent = Effect.fn("IssuePool.approveEvent")(function* ({
     reporterId: config.reporterId,
     authenticatedActorId: auth.actor?.id,
   });
-  yield* verifyProjectOrigin({ run, project: project.root, repository });
+  yield* verifyProjectOrigin({ run: github, project: project.root, repository });
   yield* fs.makeDirectory(path.dirname(statePath), { recursive: true, mode: 0o700 });
   yield* acquireStateLock(`${statePath}.lock`);
 

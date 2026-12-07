@@ -32,9 +32,15 @@ function toSystemdHomePath(absPath: string): string {
  * not contain control characters that could inject unit directives.
  */
 function environmentFileDirective(path: string): string {
-  if (!path.startsWith("/") || /[\x00-\x1f\x7f]/.test(path) || path.trimEnd() !== path) {
+  if (
+    !path.startsWith("/") ||
+    /[\x00-\x1f\x7f]/.test(path) ||
+    path.trimEnd() !== path ||
+    path.endsWith("\\")
+  ) {
     throw PoolError.make({
-      message: "systemd environment file must be an absolute path without control characters or trailing whitespace",
+      message:
+        "systemd environment file must be an absolute path without control characters, trailing whitespace or a trailing backslash",
     });
   }
   return `EnvironmentFile=${escapeSpecifiers(path)}`;

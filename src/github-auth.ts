@@ -1,5 +1,5 @@
 import { createPrivateKey, type KeyObject, sign } from "node:crypto";
-import { closeSync, fstatSync, openSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -107,7 +107,8 @@ export const readGitHubAppSettings = (
 
 /** Reads a key file through one descriptor so the mode check and the read see the same file. */
 export const readPrivateKeyFile: ReadPrivateKeyFile = (path) => {
-  const fd = openSync(path, "r");
+  // O_NONBLOCK keeps a FIFO from hanging the open; fstat then rejects it.
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile()) throw new Error("not a regular file");
@@ -140,8 +141,9 @@ const loadPrivateKey = (
       pem = file.contents;
     } else {
       variable = githubAppEnv.privateKey;
-      // An EnvironmentFile value may carry the PEM with literal "\n" escapes.
-      pem = source.pem.includes("\n") ? source.pem : source.pem.replaceAll("\\n", "\n");
+      // An EnvironmentFile value may carry the PEM with literal "\n" escapes;
+      // PEM text never contains a backslash, so unescaping is always safe.
+      pem = source.pem.replaceAll("\\n", "\n");
     }
     const key = yield* Effect.try({
       try: () => createPrivateKey({ key: pem, format: "pem" }),
@@ -184,10 +186,11 @@ const requestGitHub = <A>(
 ): Effect.Effect<A, PoolError> =>
   Effect.gen(function* () {
     const response = yield* Effect.tryPromise({
-      try: async () => {
+      try: async (signal) => {
         const res = await fetchFn(`${githubApi}${path}`, {
           method,
-          signal: AbortSignal.timeout(requestTimeoutMs),
+          redirect: "error",
+          signal: AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)]),
           headers: {
             Accept: "application/vnd.github+json",
             Authorization: `Bearer ${credential}`,
@@ -281,9 +284,18 @@ export const resolveGitHubAuth = ({
       token,
       ActorSchema,
     ).pipe(Effect.flatMap(validActor));
-    if (actor.type !== "Bot") return yield* fail("Unexpected GitHub App bot identity");
+    if (actor.type !== "Bot" || actor.login.toLowerCase() !== `${app.slug}[bot]`.toLowerCase()) {
+      return yield* fail("Unexpected GitHub App bot identity");
+    }
     return { mode: "app", env: { GH_TOKEN: token }, actor } satisfies GitHubAuth;
   });
+
+/**
+ * Wraps a command runner so its commands never see an ambient GitHub token.
+ * Used for T3 commands in App mode, where only `gh` may hold a token.
+ */
+export const withoutGitHubTokens = (run: Command): Command => (options) =>
+  run({ ...options, env: { ...options.env, GH_TOKEN: undefined, GITHUB_TOKEN: undefined } });
 
 /**
  * Wraps a command runner so `gh` invocations receive the auth environment.

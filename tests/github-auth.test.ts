@@ -8,6 +8,7 @@ import * as BunServices from "@effect/platform-bun/BunServices";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import { childEnvironment, runCommand } from "../src/command";
 import { resolveRepository } from "../src/github";
 import {
   type GitHubFetch,
@@ -15,6 +16,7 @@ import {
   resolveGitHubAuth,
   signGitHubAppJwt,
   withGitHubAuth,
+  withoutGitHubTokens,
 } from "../src/github-auth";
 import { approveEvent, runPool } from "../src/runner";
 import { IssueTracker, type IssueTrackerShape, WorkerRunner, type WorkerRunnerShape } from "../src/services";
@@ -257,6 +259,40 @@ describe("withGitHubAuth", () => {
     ]);
     expect(withGitHubAuth(run, {})).toBe(run);
   });
+
+  test("withoutGitHubTokens removes ambient tokens from every command", async () => {
+    const calls: CommandOptions[] = [];
+    const run: Command = (options) => Effect.sync(() => (calls.push(options), ""));
+    await Effect.runPromise(withoutGitHubTokens(run)({ executable: "t3", args: [], env: { A: "1" } }));
+    expect(calls[0]?.env).toEqual({ A: "1", GH_TOKEN: undefined, GITHUB_TOKEN: undefined });
+  });
+});
+
+describe("child process environment", () => {
+  test("drops GitHub App variables and undefined overrides", () => {
+    const env = childEnvironment(
+      { PATH: "/bin", GH_TOKEN: "gho_x", GITHUB_TOKEN: "ghp_y", ...appEnv(), [githubAppEnv.privateKeyFile]: "/k.pem" },
+      { GITHUB_TOKEN: undefined, B: "2" },
+    );
+    expect(env).toEqual({ PATH: "/bin", GH_TOKEN: "gho_x", GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0", B: "2" });
+  });
+
+  test("runCommand never hands App credentials to a spawned child", async () => {
+    const saved = { ...process.env };
+    try {
+      Object.assign(process.env, appEnv(), { [githubAppEnv.privateKeyFile]: "/k.pem", GH_TOKEN: "gho_ambient" });
+      const out = await Effect.runPromise(
+        runCommand({ executable: "env", args: [], env: { GH_TOKEN: undefined, EXTRA: "1" } }),
+      );
+      expect(out).toContain("EXTRA=1");
+      expect(out).not.toContain("ISSUE_POOL_GITHUB");
+      expect(out).not.toContain("PRIVATE KEY");
+      expect(out).not.toContain("gho_ambient");
+    } finally {
+      for (const name of Object.keys(process.env)) if (!(name in saved)) delete process.env[name];
+      Object.assign(process.env, saved);
+    }
+  });
 });
 
 describe("resolveRepository reporterId", () => {
@@ -394,6 +430,66 @@ describe("runner GitHub authentication", () => {
     expect(await failureMessage(approve(bot.id))).toContain("not parked in this pool");
   });
 
+  test("verifies a stale pre-rename origin through gh with the installation token", async () => {
+    const root = makeProject();
+    const calls: CommandOptions[] = [];
+    const base = recordingRun(calls);
+    const run: Command = (options) => {
+      const { executable, args } = options;
+      if (executable === "git" && args.includes("get-url")) {
+        return Effect.sync(() => (calls.push(options), "git@github.com:Acme/OldApp.git"));
+      }
+      if (executable === "gh" && args.includes("repos/Acme/OldApp")) {
+        return Effect.sync(() => {
+          calls.push(options);
+          if (options.env?.["GH_TOKEN"] !== installationToken) throw new Error("no credential");
+          return JSON.stringify({ id: 1, full_name: "Acme/App", owner: { id: 2, type: "Organization" } });
+        });
+      }
+      return base(options);
+    };
+    const message = await failureMessage(
+      approveEvent({
+        config: config(),
+        projectPath: root,
+        statePath: join(root, "state", "pool.sqlite"),
+        eventId: 5,
+        env: appEnv(),
+        fetch: fakeGitHub().fetch,
+        run,
+      }).pipe(provideHome(root)),
+    );
+    expect(message).toContain("not parked in this pool");
+    expect(calls.some((c) => c.args.includes("repos/Acme/OldApp"))).toBe(true);
+    expect(calls.filter((c) => c.executable === "git").every((c) => c.env === undefined)).toBe(true);
+  });
+
+  test("ambient mode resolves the actor when only trustedHumanActorIds is set", async () => {
+    const root = makeProject();
+    const calls: CommandOptions[] = [];
+    const base = recordingRun(calls);
+    const run: Command = (options) =>
+      options.executable === "gh" && options.args.at(-1) === "user"
+        ? Effect.sync(() => (calls.push(options), JSON.stringify({ id: 7, login: "filip", type: "User" })))
+        : base(options);
+    await Effect.runPromise(
+      runPool({
+        apply: false,
+        projectPath: root,
+        config: config({
+          approval: { humanName: "Filip", trustedHumanActorIds: [9], brief: () => "approve" },
+        }),
+        env: {},
+        run,
+      }).pipe(
+        Effect.provideService(IssueTracker, unused<IssueTrackerShape>("tracker", { list: Effect.succeed([]), ensureClaimLabel: Effect.void })),
+        Effect.provideService(WorkerRunner, unused<WorkerRunnerShape>("runner", {})),
+        provideHome(root),
+      ),
+    );
+    expect(calls.filter((c) => c.args.at(-1) === "user")).toHaveLength(1);
+  });
+
   test("ambient mode resolves the actor with gh api user when reporterId is set", async () => {
     const root = makeProject();
     const calls: CommandOptions[] = [];
@@ -447,7 +543,7 @@ describe("systemd EnvironmentFile", () => {
     expect(units.serviceContent).not.toContain("EnvironmentFile");
   });
 
-  test.each(["relative.env", "-/etc/acme.env", "/etc/acme.env\nExecStartPre=/bin/sh", "/etc/acme.env "])(
+  test.each(["relative.env", "-/etc/acme.env", "/etc/acme.env\nExecStartPre=/bin/sh", "/etc/acme.env ", "/etc/acme.env\\"])(
     "rejects unsafe path %j",
     (path) => {
       expect(() => renderSystemdUnits(config(), { projectRoot: "/srv/acme", environmentFile: path })).toThrow(
