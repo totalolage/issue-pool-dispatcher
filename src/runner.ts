@@ -178,7 +178,7 @@ export const runPool = Effect.fn("IssuePool.runPool")(function* ({
   const providedTracker = yield* Effect.serviceOption(IssueTracker);
   const tracker = Option.isSome(providedTracker)
     ? providedTracker.value
-    : yield* createGitHubTracker({ repository, config, run: github });
+    : yield* createGitHubTracker({ repository, config, run: github, actorId: auth.actor?.id });
   const providedRunner = yield* Effect.serviceOption(WorkerRunner);
   const runner = Option.isSome(providedRunner)
     ? providedRunner.value
