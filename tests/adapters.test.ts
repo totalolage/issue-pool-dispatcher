@@ -408,6 +408,19 @@ describe("activePoolWorkers", () => {
     expect(active).toEqual([{ id: "root-a" }, { id: "root-b" }]);
   });
 
+  test("counts a root whose descendant thread still has an open run after its subagent row completed", async () => {
+    const registry = openRegistry();
+    registry.thread("root-1", "issue-pool/issue-1", null);
+    registry.run("run-root-1", "root-1", true);
+    registry.subagent("sub-1", "root-1", "child-1", true);
+    registry.subagent("sub-grand", "child-1", "grandchild-1", true);
+    registry.run("run-grandchild-1-followup", "grandchild-1", false);
+    registry.db.close();
+
+    const active = await Effect.runPromise(activePoolWorkers(registry.project));
+    expect(active).toEqual([{ id: "root-1" }]);
+  });
+
   test("returns nothing when the root and all subagents are completed", async () => {
     const registry = openRegistry();
     registry.thread("root-1", "issue-pool/issue-1", null);
