@@ -195,3 +195,40 @@ test("PoolStore adds the manual override table to an existing state file", () =>
   expect(reopened.isAuthorized(700)).toBe(true);
   reopened.close();
 });
+
+test("clearSupersededParking removes the parked label only for the current re-added request", async () => {
+  const deletes: string[] = [];
+  let events = [
+    labelEvent(100, "labeled", "approval-needed", { id: 7 }),
+    labelEvent(101, "unlabeled", "approval-needed", { id: 41711263, type: "User" }),
+    labelEvent(110, "labeled", "approval-needed", { id: 7 }),
+  ];
+  const issue = {
+    number: 42, state: "open", created_at: "", closed_at: null, body: "",
+    labels: [{ name: "approval-needed" }, { name: "awaiting-approval" }],
+    assignees: [], user: { id: 1 },
+  };
+  const run: Command = ({ args }: CommandOptions) => {
+    if (args.includes("DELETE")) {
+      deletes.push(args.at(-1) ?? "");
+      return Effect.succeed("");
+    }
+    if (args.some((arg) => arg.includes("/events"))) return Effect.succeed(JSON.stringify([events]));
+    return Effect.succeed(JSON.stringify(issue));
+  };
+  const tracker = await Effect.runPromise(createGitHubTracker({ repository: repo, config, run }));
+
+  // A newer request than the one the engine saw: leave the label alone.
+  events = [...events, labelEvent(120, "labeled", "approval-needed", { id: 7 })];
+  await Effect.runPromise(tracker.clearSupersededParking(42, 110));
+  expect(deletes).toEqual([]);
+
+  // Approval label gone again: not this method's job.
+  issue.labels = [{ name: "awaiting-approval" }];
+  await Effect.runPromise(tracker.clearSupersededParking(42, 120));
+  expect(deletes).toEqual([]);
+
+  issue.labels = [{ name: "approval-needed" }, { name: "awaiting-approval" }];
+  await Effect.runPromise(tracker.clearSupersededParking(42, 120));
+  expect(deletes).toEqual(["repos/Acme/App/issues/42/labels/awaiting-approval"]);
+});
