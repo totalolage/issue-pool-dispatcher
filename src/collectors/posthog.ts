@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
-import * as Effect from "effect/Effect";
-import { PoolError } from "../errors";
-import type { Command, Signal, SignalCollector } from "../types";
+import { PoolError } from "../errors.ts";
+import type { Command, Signal, SignalCollector } from "../types.ts";
 
 export interface PostHogCollectorOptions {
   readonly name?: string;
@@ -27,28 +26,28 @@ const timestampPattern =
 
 function record(value: unknown, context: string): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw PoolError.make({ message: `${context} returned a malformed object` });
+    throw new PoolError(`${context} returned a malformed object`);
   }
   return value as Record<string, unknown>;
 }
 
 function list(value: unknown, context: string): readonly unknown[] {
   if (!Array.isArray(value)) {
-    throw PoolError.make({ message: `${context} returned a malformed list` });
+    throw new PoolError(`${context} returned a malformed list`);
   }
   return value;
 }
 
 function count(value: unknown, context: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
-    throw PoolError.make({ message: `${context} returned an invalid count or offset` });
+    throw new PoolError(`${context} returned an invalid count or offset`);
   }
   return value;
 }
 
 function identity(value: unknown, pattern: RegExp, context: string): string {
   if (typeof value !== "string" || !pattern.test(value)) {
-    throw PoolError.make({ message: `${context} returned an invalid identifier` });
+    throw new PoolError(`${context} returned an invalid identifier`);
   }
   return value;
 }
@@ -65,7 +64,7 @@ function observedAt(value: unknown, context: string): string {
       return new Date(value).toISOString();
     }
   }
-  throw PoolError.make({ message: `${context} returned an invalid timestamp` });
+  throw new PoolError(`${context} returned an invalid timestamp`);
 }
 
 function dateRange(start: number, end: number) {
@@ -143,20 +142,20 @@ function addLog(
   const rawId = identity(row["uuid"], uuidPattern, context);
   const id = rawId.toLowerCase();
   if (windowIds.has(id)) {
-    throw PoolError.make({ message: "PostHog repeated a log occurrence inside a window" });
+    throw new PoolError("PostHog repeated a log occurrence inside a window");
   }
   windowIds.add(id);
   const timestamp = observedAt(row["timestamp"], context);
   const severity = row["severity_text"];
   const body = row["body"];
   if (typeof body !== "string" || (severity !== "error" && severity !== "fatal")) {
-    throw PoolError.make({ message: `${context} returned an invalid body or severity` });
+    throw new PoolError(`${context} returned an invalid body or severity`);
   }
   const fingerprint = logFingerprint(body, row["attributes"]);
   const occurrence = `${fingerprint}:${timestamp}:${severity}`;
   const seen = seenLogs.get(id);
   if (seen !== undefined && seen !== occurrence) {
-    throw PoolError.make({ message: "PostHog returned conflicting rows for a log occurrence" });
+    throw new PoolError("PostHog returned conflicting rows for a log occurrence");
   }
   seenLogs.set(id, occurrence);
 
@@ -183,6 +182,14 @@ function compareSignals(left: Signal, right: Signal): number {
   return left.key < right.key ? -1 : 1;
 }
 
+function guard<T>(fallback: string, read: () => T): T {
+  try {
+    return read();
+  } catch (e) {
+    throw e instanceof PoolError ? e : new PoolError(fallback);
+  }
+}
+
 export function posthogCollector(options: PostHogCollectorOptions): SignalCollector {
   const host = options.host.replace(/\/+$/, "");
   const projectUrl = `${host}/project/${options.projectId}`;
@@ -200,209 +207,183 @@ export function posthogCollector(options: PostHogCollectorOptions): SignalCollec
     value: environment,
   };
 
-  const callPostHog = (run: Command, tool: string, input: object) =>
-    run({
+  const callPostHog = async (
+    run: Command,
+    tool: string,
+    input: object,
+  ): Promise<Record<string, unknown>> => {
+    const output = await run({
       executable: "posthog-cli",
       args: ["--host", host, "api", "call", "--json", tool, JSON.stringify(input)],
       env: { POSTHOG_CLI_PROJECT_ID: options.projectId },
-    }).pipe(
-      Effect.flatMap((output) =>
-        Effect.try({
-          try: () => record(JSON.parse(output), `PostHog ${tool}`),
-          catch: (error) =>
-            error instanceof PoolError
-              ? error
-              : PoolError.make({ message: `PostHog ${tool} returned invalid JSON` }),
-        }),
-      ),
+    });
+    return guard(`PostHog ${tool} returned invalid JSON`, () =>
+      record(JSON.parse(output), `PostHog ${tool}`),
     );
+  };
 
-  const collectLogs = (
-    run: Command,
-    start: number,
-    end: number,
-  ): Effect.Effect<Signal[], PoolError> =>
-    Effect.gen(function* () {
-      const groups = new Map<string, LogGroup>();
-      const seen = new Map<string, string>();
-      let windows = 0;
+  const collectLogs = async (run: Command, start: number, end: number): Promise<Signal[]> => {
+    const groups = new Map<string, LogGroup>();
+    const seen = new Map<string, string>();
+    let windows = 0;
 
-      const readWindow = (from: number, to: number): Effect.Effect<number, PoolError> =>
-        Effect.gen(function* () {
-          if (++windows > maxLogWindows) {
-            return yield* PoolError.make({
-              message: "PostHog log collection exceeded its window limit",
-            });
-          }
-          const query = {
-            dateRange: dateRange(from, to),
-            severityLevels: [...severityLevels],
-            serviceNames: [...options.serviceNames],
-            filterGroup: [{ ...envFilter, type: "log_resource_attribute" }],
-          };
-          const result = yield* callPostHog(run, "logs-count", { query });
-          const expected = yield* Effect.try({
-            try: () => count(result["count"], "PostHog logs-count"),
-            catch: (e) =>
-              e instanceof PoolError ? e : PoolError.make({ message: "Invalid PostHog log count" }),
-          });
-          if (expected > logLimit) {
-            const middle = from + Math.floor((to - from) / 2);
-            if (middle === from) {
-              return yield* PoolError.make({
-                message: "PostHog log count exceeds the limit in one millisecond",
-              });
-            }
-            const left = yield* readWindow(from, middle);
-            const right = yield* readWindow(middle, to);
-            if (left + right !== expected) {
-              return yield* PoolError.make({
-                message: "PostHog log counts changed while splitting a window",
-              });
-            }
-          } else if (expected > 0) {
-            const page = yield* callPostHog(run, "query-logs", {
-              query: {
-                ...query,
-                orderBy: "earliest",
-                limit: logLimit,
-                excludeAttributes: false,
-              },
-            });
-            yield* Effect.try({
-              try: () => {
-                const rows = list(page["results"], "PostHog query-logs");
-                if (
-                  rows.length !== expected ||
-                  (page["hasMore"] !== undefined && page["hasMore"] !== false) ||
-                  page["nextCursor"] != null
-                ) {
-                  throw PoolError.make({ message: "PostHog returned an incomplete log window" });
-                }
-                const windowIds = new Set<string>();
-                for (const row of rows) {
-                  addLog(row, groups, seen, windowIds);
-                }
-              },
-              catch: (e) =>
-                e instanceof PoolError ? e : PoolError.make({ message: "Invalid PostHog log row" }),
-            });
-          }
-          return expected;
-        });
-
-      yield* readWindow(start, end);
-      return Array.from(groups, ([fingerprint, group]) => ({
-        source: "posthog",
-        key: `posthog:log:${fingerprint}`,
-        title: `${titlePrefix} ${group.priority === "high" ? "fatal" : "error"} log ${fingerprint.slice(0, 12)}`,
-        evidence: `Matching ${environment} log occurrences in the past ${lookbackDays} days: ${group.occurrenceCount}. Latest occurrence UUID: ${group.latestId}. [PostHog Logs](${projectUrl}/logs)`,
-        legacyMarkers: [...group.markers].sort(),
-        observedAt: group.observedAt,
-        priority: group.priority,
-      }));
-    });
-
-  const collectErrorIssues = (
-    run: Command,
-    start: number,
-    end: number,
-  ): Effect.Effect<Signal[], PoolError> =>
-    Effect.gen(function* () {
-      const context = "PostHog Error Tracking";
-      const issues = new Map<string, Signal>();
-      let offset = 0;
-
-      for (let pageNumber = 0; pageNumber < maxIssuePages; pageNumber++) {
-        const page = yield* callPostHog(run, "query-error-tracking-issues-list", {
-          dateRange: dateRange(start, end),
-          status: "all",
-          filterTestAccounts,
-          filterGroup: [{ ...envFilter, type: "event" }],
-          orderBy: "last_seen",
-          orderDirection: "ASC",
-          limit: issuePageSize,
-          offset,
-          volumeResolution: lookbackDays,
-        });
-
-        const done = yield* Effect.try({
-          try: () => {
-            const rows = list(page["results"], context);
-            const hasMore = page["hasMore"];
-            const pageOffset = page["offset"];
-            const nextOffset = page["nextOffset"];
-            if (
-              rows.length > issuePageSize ||
-              (hasMore !== undefined && typeof hasMore !== "boolean") ||
-              (pageOffset !== undefined && pageOffset !== offset)
-            ) {
-              throw PoolError.make({ message: `${context} returned invalid pagination` });
-            }
-            const previousSize = issues.size;
-            for (const value of rows) {
-              const row = record(value, context);
-              const rawId = identity(row["id"], uuidPattern, context);
-              const id = rawId.toLowerCase();
-              const timestamp = observedAt(row["last_seen"], context);
-              const rawAgg = row["aggregations"];
-              const rawOccurrences =
-                rawAgg == null ? undefined : record(rawAgg, context)["occurrences"];
-              const occurrences =
-                rawOccurrences === undefined ? undefined : count(rawOccurrences, context);
-              const previous = issues.get(id);
-              const legacyMarkers = [
-                ...new Set([
-                  ...(previous?.legacyMarkers ?? []),
-                  `<!-- posthog-error-issue:${rawId} -->`,
-                  `<!-- posthog-error-issue:${id} -->`,
-                ]),
-              ].sort();
-              if (previous && previous.observedAt >= timestamp) {
-                issues.set(id, { ...previous, legacyMarkers });
-                continue;
-              }
-              issues.set(id, {
-                source: "posthog",
-                key: `posthog:error:${id}`,
-                title: `${titlePrefix} browser exception ${id.slice(0, 8)}`,
-                evidence: `PostHog Error Tracking issue UUID: ${id}.${occurrences === undefined ? "" : ` ${environment} occurrences in the past ${lookbackDays} days: ${occurrences}.`} [PostHog Error Tracking](${projectUrl}/error_tracking/${id})`,
-                legacyMarkers,
-                observedAt: timestamp,
-                priority: "normal",
-              });
-            }
-            if (offset > 0 && rows.length > 0 && issues.size === previousSize) {
-              throw PoolError.make({ message: `${context} repeated a page without new issues` });
-            }
-            if (hasMore === true || nextOffset != null) {
-              if (hasMore === false || rows.length === 0 || nextOffset !== offset + rows.length) {
-                throw PoolError.make({ message: `${context} returned incomplete pagination` });
-              }
-            } else if (hasMore === false || rows.length < issuePageSize) {
-              return true;
-            }
-            offset += rows.length;
-            return false;
-          },
-          catch: (e) =>
-            e instanceof PoolError ? e : PoolError.make({ message: `${context} failed to parse` }),
-        });
-
-        if (done) return [...issues.values()];
+    const readWindow = async (from: number, to: number): Promise<number> => {
+      if (++windows > maxLogWindows) {
+        throw new PoolError("PostHog log collection exceeded its window limit");
       }
-      return yield* PoolError.make({ message: `${context} exceeded its page limit` });
-    });
+      const query = {
+        dateRange: dateRange(from, to),
+        severityLevels: [...severityLevels],
+        serviceNames: [...options.serviceNames],
+        filterGroup: [{ ...envFilter, type: "log_resource_attribute" }],
+      };
+      const result = await callPostHog(run, "logs-count", { query });
+      const expected = guard("Invalid PostHog log count", () =>
+        count(result["count"], "PostHog logs-count"),
+      );
+      if (expected > logLimit) {
+        const middle = from + Math.floor((to - from) / 2);
+        if (middle === from) {
+          throw new PoolError("PostHog log count exceeds the limit in one millisecond");
+        }
+        const left = await readWindow(from, middle);
+        const right = await readWindow(middle, to);
+        if (left + right !== expected) {
+          throw new PoolError("PostHog log counts changed while splitting a window");
+        }
+      } else if (expected > 0) {
+        const page = await callPostHog(run, "query-logs", {
+          query: {
+            ...query,
+            orderBy: "earliest",
+            limit: logLimit,
+            excludeAttributes: false,
+          },
+        });
+        guard("Invalid PostHog log row", () => {
+          const rows = list(page["results"], "PostHog query-logs");
+          if (
+            rows.length !== expected ||
+            (page["hasMore"] !== undefined && page["hasMore"] !== false) ||
+            page["nextCursor"] != null
+          ) {
+            throw new PoolError("PostHog returned an incomplete log window");
+          }
+          const windowIds = new Set<string>();
+          for (const row of rows) {
+            addLog(row, groups, seen, windowIds);
+          }
+        });
+      }
+      return expected;
+    };
+
+    await readWindow(start, end);
+    return Array.from(groups, ([fingerprint, group]) => ({
+      source: "posthog",
+      key: `posthog:log:${fingerprint}`,
+      title: `${titlePrefix} ${group.priority === "high" ? "fatal" : "error"} log ${fingerprint.slice(0, 12)}`,
+      evidence: `Matching ${environment} log occurrences in the past ${lookbackDays} days: ${group.occurrenceCount}. Latest occurrence UUID: ${group.latestId}. [PostHog Logs](${projectUrl}/logs)`,
+      legacyMarkers: [...group.markers].sort(),
+      observedAt: group.observedAt,
+      priority: group.priority,
+    }));
+  };
+
+  const collectErrorIssues = async (
+    run: Command,
+    start: number,
+    end: number,
+  ): Promise<Signal[]> => {
+    const context = "PostHog Error Tracking";
+    const issues = new Map<string, Signal>();
+    let offset = 0;
+
+    for (let pageNumber = 0; pageNumber < maxIssuePages; pageNumber++) {
+      const page = await callPostHog(run, "query-error-tracking-issues-list", {
+        dateRange: dateRange(start, end),
+        status: "all",
+        filterTestAccounts,
+        filterGroup: [{ ...envFilter, type: "event" }],
+        orderBy: "last_seen",
+        orderDirection: "ASC",
+        limit: issuePageSize,
+        offset,
+        volumeResolution: lookbackDays,
+      });
+
+      const done = guard(`${context} failed to parse`, () => {
+        const rows = list(page["results"], context);
+        const hasMore = page["hasMore"];
+        const pageOffset = page["offset"];
+        const nextOffset = page["nextOffset"];
+        if (
+          rows.length > issuePageSize ||
+          (hasMore !== undefined && typeof hasMore !== "boolean") ||
+          (pageOffset !== undefined && pageOffset !== offset)
+        ) {
+          throw new PoolError(`${context} returned invalid pagination`);
+        }
+        const previousSize = issues.size;
+        for (const value of rows) {
+          const row = record(value, context);
+          const rawId = identity(row["id"], uuidPattern, context);
+          const id = rawId.toLowerCase();
+          const timestamp = observedAt(row["last_seen"], context);
+          const rawAgg = row["aggregations"];
+          const rawOccurrences =
+            rawAgg == null ? undefined : record(rawAgg, context)["occurrences"];
+          const occurrences =
+            rawOccurrences === undefined ? undefined : count(rawOccurrences, context);
+          const previous = issues.get(id);
+          const legacyMarkers = [
+            ...new Set([
+              ...(previous?.legacyMarkers ?? []),
+              `<!-- posthog-error-issue:${rawId} -->`,
+              `<!-- posthog-error-issue:${id} -->`,
+            ]),
+          ].sort();
+          if (previous && previous.observedAt >= timestamp) {
+            issues.set(id, { ...previous, legacyMarkers });
+            continue;
+          }
+          issues.set(id, {
+            source: "posthog",
+            key: `posthog:error:${id}`,
+            title: `${titlePrefix} browser exception ${id.slice(0, 8)}`,
+            evidence: `PostHog Error Tracking issue UUID: ${id}.${occurrences === undefined ? "" : ` ${environment} occurrences in the past ${lookbackDays} days: ${occurrences}.`} [PostHog Error Tracking](${projectUrl}/error_tracking/${id})`,
+            legacyMarkers,
+            observedAt: timestamp,
+            priority: "normal",
+          });
+        }
+        if (offset > 0 && rows.length > 0 && issues.size === previousSize) {
+          throw new PoolError(`${context} repeated a page without new issues`);
+        }
+        if (hasMore === true || nextOffset != null) {
+          if (hasMore === false || rows.length === 0 || nextOffset !== offset + rows.length) {
+            throw new PoolError(`${context} returned incomplete pagination`);
+          }
+        } else if (hasMore === false || rows.length < issuePageSize) {
+          return true;
+        }
+        offset += rows.length;
+        return false;
+      });
+
+      if (done) return [...issues.values()];
+    }
+    throw new PoolError(`${context} exceeded its page limit`);
+  };
 
   return {
     name: options.name ?? "posthog",
-    collect: ({ run }) =>
-      Effect.gen(function* () {
-        const end = Date.now();
-        const start = end - lookbackDays * 24 * 60 * 60 * 1000;
-        const logs = includeLogs ? yield* collectLogs(run, start, end) : [];
-        const errors = includeErrorTracking ? yield* collectErrorIssues(run, start, end) : [];
-        return [...logs, ...errors].sort(compareSignals);
-      }),
+    collect: async ({ run }) => {
+      const end = Date.now();
+      const start = end - lookbackDays * 24 * 60 * 60 * 1000;
+      const logs = includeLogs ? await collectLogs(run, start, end) : [];
+      const errors = includeErrorTracking ? await collectErrorIssues(run, start, end) : [];
+      return [...logs, ...errors].sort(compareSignals);
+    },
   };
 }
