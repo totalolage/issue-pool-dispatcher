@@ -254,7 +254,15 @@ describe("approval", () => {
     const result = await t3.execute("acme-approval", payload(5), { agents: { decide: () => verdict() } });
     expect(result.outcome).toBe("completed");
     expect(result.journal.some((e) => e.kind === "ask")).toBe(false);
-    expect(result.steps).toEqual(["repository", "admission/0", "availability", "record-council", "release", "unrequest"]);
+    expect(result.steps).toEqual([
+      "repository",
+      "admission/0",
+      "availability",
+      "record-council",
+      "release",
+      "unrequest",
+      "settle",
+    ]);
     expect(tracker.comments).toHaveLength(1);
     expect(tracker.comments[0]?.body).toStartWith(`<!-- issue-pool-council {"repoId":7,"issue":5,"run":"${result.id}"} -->`);
     expect(tracker.comments[0]?.body).toContain("Ship option B behind a flag");
@@ -365,19 +373,65 @@ describe("intake", () => {
     expect(result.steps).toEqual(["repository", "dispatch-plan", "start/worker/3"]);
   });
 
-  test("starts one approval run per approval request event", async () => {
+  test("re-dispatches an approval the host guard stopped, but never re-asks a decided request", async () => {
     const tracker = new FakeTracker([
       issue(6, { approval: true, labels: ["approval-needed"] }),
       issue(7, { approval: true, labels: ["approval-needed"] }),
     ]);
     tracker.events.set(6, 111);
     tracker.events.set(7, 222);
-    const { t3 } = setup(baseConfig(), tracker);
-    t3.registry.push({ id: "x", workflow: "acme-approval", key: runKeys.approval(7, 222), status: "stopped", payload: {} });
-    const result = await t3.execute("acme-intake", tick);
-    expect(result.steps).toEqual(["repository", "dispatch-plan", "start/approval/6"]);
-    expect(t3.registry.at(-1)).toMatchObject({ workflow: "acme-approval", key: "issue/6/approval/111/" });
-    expect((result.value as { skipped: string[] }).skipped).toEqual(["#7: approval request 222 already handled"]);
+    let memoryMiB = 64_000;
+    const probe: HostProbe = { ...roomyHost, memoryMiB: async () => memoryMiB };
+    const { t3 } = setup(baseConfig(), tracker, probe);
+
+    const first = await t3.execute("acme-intake", tick);
+    expect(first.steps).toEqual(["repository", "dispatch-plan", "start/approval/6", "start/approval/7"]);
+    const started = t3.registry.map((r) => ({ ...r }));
+    expect(started.map((r) => r.key)).toEqual([
+      runKeys.approval(6, 111, first.id),
+      runKeys.approval(7, 222, first.id),
+    ]);
+    expect(started[0]?.payload).toMatchObject({ number: 6, event: 111 });
+
+    const human = verdict({ classification: "human-required", outcome: "human-required" });
+    const deferred = await t3.execute("acme-approval", started[1]?.payload, {
+      agents: { decide: () => human },
+      asks: { "human-approval": { choice: "defer" } },
+    });
+    expect(deferred.steps.at(-1)).toBe("settle");
+    memoryMiB = 1024;
+    const busy = await t3.execute("acme-approval", started[0]?.payload);
+    expect(busy.outcome).toBe("stopped");
+    expect(busy.steps).not.toContain("settle");
+    for (const r of t3.registry) r.status = "stopped";
+
+    memoryMiB = 64_000;
+    const second = await t3.execute("acme-intake", { scheduledAt: "2026-12-08T10:05:00.000Z" });
+    expect(second.steps).toEqual(["repository", "dispatch-plan", "start/approval/6"]);
+    expect(t3.registry.at(-1)?.key).toBe(runKeys.approval(6, 111, second.id));
+    expect((second.value as { skipped: string[] }).skipped).toEqual(["#7: approval request 222 already handled"]);
+  });
+
+  test("every decided approval path settles its request; a manual start without an event still runs", async () => {
+    const human = verdict({ classification: "human-required", outcome: "human-required" });
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [{ agents: { decide: () => verdict() } }, "council"],
+      [{ agents: { decide: () => human }, asks: { "human-approval": { choice: "approve" } } }, "approve"],
+      [{ agents: { decide: () => human }, asks: { "human-approval": { choice: "reject" } } }, "reject"],
+      [{ agents: { decide: () => human } }, "timeout"],
+    ];
+    for (const [script, outcome] of cases) {
+      const { t3 } = setup();
+      const result = await t3.execute("acme-approval", { ...payload(5), event: 9 }, script);
+      expect({ outcome, value: t3.store.get("issue-pool/acme/approval/5/9") }).toEqual({
+        outcome,
+        value: { outcome, run: result.id },
+      });
+    }
+    const { t3 } = setup();
+    const manual = await t3.execute("acme-approval", payload(5), { agents: { decide: () => verdict() } });
+    expect(manual.outcome).toBe("completed");
+    expect([...t3.store.keys()]).toEqual([]);
   });
 
   test("runs each collector in its own step, files capped issues once, and survives a failing collector", async () => {
@@ -442,7 +496,7 @@ describe("intake", () => {
   });
 
   test("posts unseen append evidence once on the open match", async () => {
-    const existing = issue(40, { body: `report\n${sourceMarker("a")}`, labels: ["issue-pool"] });
+    const existing = issue(40, { body: `report\n${sourceMarker("a")}\n<!-- legacy-b -->`, labels: ["issue-pool"] });
     const tracker = new FakeTracker([existing]);
     tracker.unavailable.set(40, "claimed");
     const config = baseConfig({
@@ -450,7 +504,14 @@ describe("intake", () => {
         collectors: [
           {
             name: "nightly",
-            collect: async () => [signal("a", { appendEvidence: [{ marker: "<!-- run:1 -->", body: "- run 1" }] })],
+            collect: async () => [
+              signal("a", { appendEvidence: [{ marker: "<!-- run:1 -->", body: "- run 1" }] }),
+              // A second signal matching the same issue with the same run evidence.
+              signal("b", {
+                legacyMarkers: ["<!-- legacy-b -->"],
+                appendEvidence: [{ marker: "<!-- run:1 -->", body: "- run 1" }],
+              }),
+            ],
           },
         ],
       },

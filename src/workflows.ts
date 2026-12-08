@@ -70,6 +70,7 @@ export interface PoolRunPayload {
   readonly title: string;
   readonly url: string;
   readonly enrolledBySource?: boolean | undefined;
+  readonly event?: number | undefined;
 }
 
 const sourceEnrollment = (issue: { readonly enrolledBySource?: boolean | undefined }) => ({
@@ -89,7 +90,8 @@ export function poolWorkflowNames(name: string): PoolWorkflowNames {
 /** Run keys, ending in `/` so prefixes never match a longer issue number. */
 export const runKeys = {
   issuePrefix: (issue: number) => `issue/${issue}/`,
-  approval: (issue: number, event: number) => `issue/${issue}/approval/${event}/`,
+  /** One run per intake pass that starts it; the request is settled through `store` (see `approvalHandledKey`). */
+  approval: (issue: number, event: number, intakeRunId: string) => `issue/${issue}/approval/${event}/${intakeRunId}/`,
   worker: (issue: number, intakeRunId: string) => `issue/${issue}/worker/${intakeRunId}/`,
 } as const;
 
@@ -224,6 +226,8 @@ export function registerPoolWorkflows(
     url: S.String,
     /** Enrolled through intake source links rather than a pool label or marker. */
     enrolledBySource: S.optional(S.Boolean),
+    /** Approval runs: the `labeled` event id of the approval request being decided. */
+    event: S.optional(S.Number),
   });
   const Repository = S.Struct({
     id: S.Number,
@@ -254,6 +258,7 @@ export function registerPoolWorkflows(
   ]);
   const IntakePlanSchema = S.Struct({ actions: S.Array(ActionSchema), deferred: S.Array(S.String) });
   const Selected = S.Struct({
+    event: S.optional(S.Number),
     kind: S.Literals(["approval", "worker"]),
     number: S.Number,
     title: S.String,
@@ -279,6 +284,9 @@ export function registerPoolWorkflows(
   const Started = S.Struct({ runId: S.String });
   const Links = S.Struct({ key: S.String, issues: S.Array(S.Number) });
   const IntakeRecord = S.Struct({ issue: S.Number, url: S.String });
+  const ApprovalHandled = S.Struct({ outcome: S.String, run: S.String });
+  /** Set once an approval request is decided (released, rejected, deferred or timed out). */
+  const approvalHandledKey = (issue: number, event: number) => `${storePrefix}approval/${issue}/${event}`;
   const ApprovalVerdict = S.Struct({
     classification: S.Literals(["agent-decision", "human-required"]),
     outcome: S.Literals(["council-consensus", "human-required"]),
@@ -455,6 +463,21 @@ export function registerPoolWorkflows(
         recommendation: string;
         approvalRequired: string;
       };
+      // A run stopped before a decision (busy host, issue not pending) leaves the request open for a later pass.
+      const settle = (outcome: string) =>
+        step(
+          "settle",
+          { returns: S.Null },
+          issue.event === undefined
+            ? Effect.succeed(null)
+            : Effect.gen(function* () {
+              yield* store.entry(approvalHandledKey(issue.number, issue.event as number), ApprovalHandled).set({
+                outcome,
+                run: run.id,
+              });
+              return null;
+            }),
+        );
       const record = (kind: string, extra: Record<string, unknown>) =>
         `<!-- issue-pool-${kind} ${JSON.stringify({ repoId: repo.id, issue: issue.number, run: run.id, ...extra })} -->`;
 
@@ -471,6 +494,7 @@ export function registerPoolWorkflows(
         );
         yield* labelStep("release", issue.number, releasedLabel, "add");
         yield* labelStep("unrequest", issue.number, approvalLabel, "remove");
+        yield* settle("council");
         return { issue: issue.number, approved: "council" };
       }
 
@@ -481,10 +505,16 @@ export function registerPoolWorkflows(
         data: verdict,
         timeout: approvalConfig.timeout ?? "7 days",
       });
-      if (Option.isNone(answer)) return yield* stop("approval question timed out");
+      if (Option.isNone(answer)) {
+        yield* settle("timeout");
+        return yield* stop("approval question timed out");
+      }
       const { choice, reason } = answer.value as { choice: string; reason?: string };
       const note = reason === undefined || reason.trim() === "" ? "" : `\n\n${humanName}'s note: ${reason.trim()}`;
-      if (choice === "defer") return yield* stop("approval deferred");
+      if (choice === "defer") {
+        yield* settle("defer");
+        return yield* stop("approval deferred");
+      }
       if (choice === "reject") {
         yield* commentOnceStep(
           "record-rejection",
@@ -492,6 +522,7 @@ export function registerPoolWorkflows(
           record("human-rejected", {}),
           `${humanName} rejected this request in T3 Code.${note}`,
         );
+        yield* settle("reject");
         return yield* stop("approval rejected");
       }
       const scope = verdict.decision.trim() || verdict.recommendation.trim() || verdict.summary.trim();
@@ -503,6 +534,7 @@ export function registerPoolWorkflows(
       );
       yield* labelStep("release", issue.number, releasedLabel, "add");
       yield* labelStep("unrequest", issue.number, approvalLabel, "remove");
+      yield* settle("approve");
       return { issue: issue.number, approved: "human" };
     }),
   );
@@ -612,7 +644,14 @@ export function registerPoolWorkflows(
           }),
         )) as { actions: ReadonlyArray<IntakeAction>; deferred: ReadonlyArray<string> };
         deferred = plan.deferred;
+        const appendedTo = new Set<string>();
         for (const action of plan.actions) {
+          if (action.kind === "append") {
+            // Two signals can carry the same evidence marker for one issue (e.g. one failed run): post it once.
+            const id = `${action.issue}\n${action.evidence.marker}`;
+            if (appendedTo.has(id)) continue;
+            appendedTo.add(id);
+          }
           yield* executeAction(action, run.id);
           if (action.kind === "file") filed += 1;
           else appended += 1;
@@ -646,10 +685,10 @@ export function registerPoolWorkflows(
               if (approval === null) continue;
               const event = yield* withServices(({ tracker }) => tracker.approvalRequestEvent(candidate.number));
               if (event === null) continue;
-              const key = runKeys.approval(candidate.number, event);
-              const previous = (yield* runs({ workflow: approval, keyPrefix: key })) as Array<Any>;
-              // One approval run per approval request: re-add the label to ask again.
-              if (previous.some((r) => r.key === key)) {
+              const key = runKeys.approval(candidate.number, event, run.id);
+              const handled = yield* store.entry(approvalHandledKey(candidate.number, event), ApprovalHandled).get;
+              // One decision per approval request: re-add the label to ask again.
+              if (Option.isSome(handled)) {
                 skipped.push(`#${candidate.number}: approval request ${event} already handled`);
                 continue;
               }
@@ -667,6 +706,7 @@ export function registerPoolWorkflows(
                 url: candidate.url,
                 key,
                 enrolledBySource: candidate.enrolledBySource,
+                event,
               });
             } else {
               const availability = yield* withServices(({ tracker }) =>
@@ -691,7 +731,15 @@ export function registerPoolWorkflows(
         }),
       )) as {
         selected: ReadonlyArray<
-          { kind: "approval" | "worker"; number: number; title: string; url: string; key: string; enrolledBySource: boolean }
+          {
+            kind: "approval" | "worker";
+            number: number;
+            title: string;
+            url: string;
+            key: string;
+            enrolledBySource: boolean;
+            event?: number;
+          }
         >;
         capacity: number;
         blocked: ReadonlyArray<number>;
@@ -706,7 +754,13 @@ export function registerPoolWorkflows(
           { returns: Started },
           start(
             target,
-            { number: item.number, title: item.title, url: item.url, enrolledBySource: item.enrolledBySource },
+            {
+              number: item.number,
+              title: item.title,
+              url: item.url,
+              enrolledBySource: item.enrolledBySource,
+              ...(item.event === undefined ? {} : { event: item.event }),
+            },
             { key: item.key, subject: item.url },
           ),
         );
