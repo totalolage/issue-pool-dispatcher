@@ -108,7 +108,7 @@ export interface IntakeConfig {
   readonly collectors: ReadonlyArray<SignalCollector>;
 }
 
-export interface ApprovalConfig extends AgentSettings {
+export interface ApprovalConfig extends Omit<AgentSettings, "timeout"> {
   /** Label that requests an approval decision. Default `"approval-needed"`. */
   readonly label?: string | undefined;
   /** Label added once approved; it enrolls the issue for workers. Default `"planned"`. */

@@ -1,0 +1,735 @@
+/**
+ * Registers a pool's three T3 Code workflows. Loaded by `~/.t3/workflows/*.ts`
+ * files under Node's type stripping, so this module never imports `effect`:
+ * T3 injects `T3`, `Effect`, `Schema`, `Option`, `Duration` and `Schedule`,
+ * and the workflow file passes them in as `globals`.
+ *
+ * Every GitHub read or write, host reading, clock-dependent check, `store`
+ * access, `start` and `runs` call happens inside a `step`, one external
+ * mutation per step, so replays and retries are safe.
+ */
+import { createHash } from "node:crypto";
+import { type AdmissionDecision, checkHostAdmission, type HostProbe } from "./admission.ts";
+import { failureReason } from "./errors.ts";
+import { planDispatch, planIntake, sourceMarker } from "./planning.ts";
+import { defaultServices, type PoolServices, type ServicesFactory } from "./runtime.ts";
+import type { IntakeAction, SourceLinks } from "./tracker.ts";
+import {
+  type AgentSettings,
+  type ApprovalBriefContext,
+  type PoolConfig,
+  type RepositoryInfo,
+  resolveAdmissionLimits,
+  resolveLabels,
+  resolveMaxWorkers,
+  type Signal,
+  type WorkerBriefContext,
+  workerBranchName,
+} from "./types.ts";
+
+// The T3 runtime is untyped (workflow files are not type-checked), and this
+// package must not depend on `effect` types at runtime or for consumers.
+// biome-ignore lint/suspicious/noExplicitAny: injected, untyped runtime
+type Any = any;
+
+/** The globals T3 Code injects into workflow files. */
+export interface WorkflowGlobals {
+  readonly T3: Any;
+  readonly Effect: Any;
+  readonly Schema: Any;
+  readonly Option: Any;
+  readonly Duration?: Any;
+  readonly Schedule: Any;
+}
+
+export interface RegisterOptions {
+  /** Absolute path of the project the pool works on (agent `project`, git origin check, collector root). */
+  readonly projectRoot: string;
+  /** Overrides how steps reach GitHub (tests). */
+  readonly services?: ServicesFactory | undefined;
+  /** Overrides host readings for the admission guard (tests). */
+  readonly hostProbe?: HostProbe | undefined;
+}
+
+export interface PoolWorkflowNames {
+  readonly intake: string;
+  readonly approval: string;
+  readonly worker: string;
+}
+
+export interface RegisteredPoolWorkflows {
+  readonly names: PoolWorkflowNames;
+  readonly intake: unknown;
+  readonly approval: unknown;
+  readonly worker: unknown;
+}
+
+/** Payload of approval and worker runs. */
+export interface PoolRunPayload {
+  readonly number: number;
+  readonly title: string;
+  readonly url: string;
+  readonly enrolledBySource?: boolean | undefined;
+}
+
+const sourceEnrollment = (issue: { readonly enrolledBySource?: boolean | undefined }) => ({
+  enrolledBySource: issue.enrolledBySource === true,
+});
+
+/** Run statuses that still hold or will hold work for an issue. */
+export const activeStatuses: ReadonlySet<string> = new Set(["running", "waiting", "paused"]);
+
+const workflowName = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const collectorName = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+
+export function poolWorkflowNames(name: string): PoolWorkflowNames {
+  return { intake: `${name}-intake`, approval: `${name}-approval`, worker: `${name}-worker` };
+}
+
+/** Run keys, ending in `/` so prefixes never match a longer issue number. */
+export const runKeys = {
+  issuePrefix: (issue: number) => `issue/${issue}/`,
+  approval: (issue: number, event: number) => `issue/${issue}/approval/${event}/`,
+  worker: (issue: number, intakeRunId: string) => `issue/${issue}/worker/${intakeRunId}/`,
+} as const;
+
+/** Throws a descriptive error for a config the workflows cannot run. */
+export function validatePoolConfig(config: PoolConfig): void {
+  const problems: string[] = [];
+  if (typeof config.repo !== "string" || !/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(config.repo)) {
+    problems.push("repo must be an owner/name GitHub slug");
+  }
+  if (!Array.isArray(config.labels) || config.labels.length === 0) problems.push("labels must list pool labels");
+  if (typeof config.workflow?.name !== "string" || !workflowName.test(config.workflow.name)) {
+    problems.push("workflow.name must be lowercase letters, digits and '-' (max 63)");
+  }
+  const version = config.workflow?.version ?? 1;
+  if (!Number.isSafeInteger(version) || version < 1) problems.push("workflow.version must be a positive integer");
+  if (typeof config.worker?.title !== "function" || typeof config.worker?.brief !== "function") {
+    problems.push("worker.title and worker.brief must be functions");
+  }
+  if (config.approval !== undefined && typeof config.approval.brief !== "function") {
+    problems.push("approval.brief must be a function");
+  }
+  const maxWorkers = resolveMaxWorkers(config);
+  if (!Number.isSafeInteger(maxWorkers) || maxWorkers < 1) problems.push("admission.maxWorkers must be a positive integer");
+  const maxRetries = resolveAdmissionLimits(config)?.maxRetries ?? 0;
+  if (!Number.isSafeInteger(maxRetries) || maxRetries < 0) problems.push("admission.maxRetries must be a non-negative integer");
+  const maxIssues = config.intake?.maxIssuesPerPass ?? 3;
+  if (!Number.isSafeInteger(maxIssues) || maxIssues < 0) problems.push("intake.maxIssuesPerPass must be a non-negative integer");
+  const seen = new Set<string>();
+  for (const collector of config.intake?.collectors ?? []) {
+    if (typeof collector?.collect !== "function" || !collectorName.test(collector.name ?? "")) {
+      problems.push(`collector ${JSON.stringify(collector?.name)} needs a simple name and a collect function`);
+    } else if (seen.has(collector.name)) {
+      problems.push(`collector name ${collector.name} is used twice`);
+    }
+    seen.add(collector?.name);
+  }
+  if (problems.length > 0) {
+    throw new Error(`Invalid issue pool config for ${String(config.repo)}: ${problems.join("; ")}`);
+  }
+}
+
+const shortHash = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 16);
+
+/** Step failures carry the error message only (PoolError messages never hold secrets). */
+const toError = (cause: unknown) => new Error(cause instanceof Error ? cause.message : failureReason(cause));
+
+function plainRepository(repo: RepositoryInfo): RepositoryInfo {
+  return {
+    id: repo.id,
+    full_name: repo.full_name,
+    owner: repo.owner.type === undefined ? { id: repo.owner.id } : { id: repo.owner.id, type: repo.owner.type },
+  };
+}
+
+/** Strips undefined and extra fields so a collector's output fits its journal schema. */
+export function normalizeSignals(signals: ReadonlyArray<Signal>): Signal[] {
+  return signals.map((signal) => ({
+    source: String(signal.source),
+    key: String(signal.key),
+    title: String(signal.title),
+    evidence: String(signal.evidence),
+    observedAt: String(signal.observedAt),
+    priority: signal.priority === "high" ? "high" : "normal",
+    ...(signal.legacyMarkers === undefined ? {} : { legacyMarkers: signal.legacyMarkers.map(String) }),
+    ...(signal.appendEvidence === undefined
+      ? {}
+      : {
+        appendEvidence: signal.appendEvidence.map((item) => ({ marker: String(item.marker), body: String(item.body) })),
+      }),
+  }));
+}
+
+/** Library-owned instructions appended to the approval brief. */
+export function approvalVerdictGuide(humanName: string): string {
+  return `Submit your verdict as the structured result:
+- classification: "agent-decision" when agents may settle it; "human-required" when ${humanName} must authorize or act.
+- outcome: "council-consensus" only for an explicit, actionable Council consensus that needs no human action; otherwise "human-required".
+- summary: what the issue asks for. decision: the agreed decision and scope (empty unless council-consensus).
+- recommendation, options, risks: your recommendation, the options considered, and the risks.
+- approvalRequired: the exact approval ${humanName} must give (empty for council-consensus).
+- councilInput: Council's verdict or dissent, if any.
+The pool records the verdict on the issue, asks ${humanName} when needed, and moves the labels. Never edit issue labels yourself.`;
+}
+
+function agentSettings(settings: AgentSettings): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (settings.model !== undefined) out["model"] = settings.model;
+  if (settings.runtimeMode !== undefined) out["runtimeMode"] = settings.runtimeMode;
+  if (settings.interactionMode !== undefined) out["interactionMode"] = settings.interactionMode;
+  if (settings.timeout !== undefined) out["timeout"] = settings.timeout;
+  if (settings.quiet !== undefined) out["quiet"] = settings.quiet;
+  return out;
+}
+
+/**
+ * Registers `<name>-intake`, `<name>-approval` and `<name>-worker` with T3.
+ * Call it from a workflow file with the injected globals:
+ * `registerPoolWorkflows({ T3, Effect, Schema, Option, Duration, Schedule }, config, { projectRoot })`.
+ */
+export function registerPoolWorkflows(
+  globals: WorkflowGlobals,
+  config: PoolConfig,
+  options: RegisterOptions,
+): RegisteredPoolWorkflows {
+  validatePoolConfig(config);
+  if (typeof options?.projectRoot !== "string" || !options.projectRoot.startsWith("/")) {
+    throw new Error("registerPoolWorkflows needs an absolute projectRoot");
+  }
+  const { T3, Effect, Schema: S, Option, Schedule } = globals;
+  const { workflow, step, agent, ask, sleep, title, subject, stop, skip, within, store, start, runs, every, Tick } = T3;
+
+  const projectRoot = options.projectRoot;
+  const services: ServicesFactory = options.services ?? defaultServices;
+  const probe = options.hostProbe;
+  const names = poolWorkflowNames(config.workflow.name);
+  const version = config.workflow.version ?? 1;
+  const labels = resolveLabels(config);
+  const limits = resolveAdmissionLimits(config);
+  const maxWorkers = resolveMaxWorkers(config);
+  const agentPool = `${config.workflow.name}:agents`;
+  const storePrefix = `issue-pool/${config.workflow.name}/`;
+  const humanName = config.approval?.humanName ?? "Maintainer";
+  const branchPrefix = config.branchPrefix ?? "issue-pool";
+  const baseBranch = config.baseBranch ?? "main";
+  const workspace = { type: "worktree", baseRef: `origin/${baseBranch}`, startFromOrigin: true };
+  const retry = { times: 3, schedule: Schedule.exponential("2 seconds") };
+
+  // ---- schemas -------------------------------------------------------------
+  const IssuePayload = S.Struct({
+    number: S.Number,
+    title: S.String,
+    url: S.String,
+    /** Enrolled through intake source links rather than a pool label or marker. */
+    enrolledBySource: S.optional(S.Boolean),
+  });
+  const Repository = S.Struct({
+    id: S.Number,
+    full_name: S.String,
+    owner: S.Struct({ id: S.Number, type: S.optional(S.String) }),
+  });
+  const Evidence = S.Struct({ marker: S.String, body: S.String });
+  const SignalSchema = S.Struct({
+    source: S.String,
+    key: S.String,
+    title: S.String,
+    evidence: S.String,
+    observedAt: S.String,
+    priority: S.Literals(["high", "normal"]),
+    legacyMarkers: S.optional(S.Array(S.String)),
+    appendEvidence: S.optional(S.Array(Evidence)),
+  });
+  const ActionSchema = S.Union([
+    S.Struct({
+      kind: S.Literal("file"),
+      key: S.String,
+      title: S.String,
+      body: S.String,
+      labels: S.Array(S.String),
+      previous: S.Number,
+    }),
+    S.Struct({ kind: S.Literal("append"), key: S.String, issue: S.Number, evidence: Evidence }),
+  ]);
+  const IntakePlanSchema = S.Struct({ actions: S.Array(ActionSchema), deferred: S.Array(S.String) });
+  const Selected = S.Struct({
+    kind: S.Literals(["approval", "worker"]),
+    number: S.Number,
+    title: S.String,
+    url: S.String,
+    key: S.String,
+    enrolledBySource: S.Boolean,
+  });
+  const DispatchSchema = S.Struct({
+    selected: S.Array(Selected),
+    capacity: S.Number,
+    blocked: S.Array(S.Number),
+    skipped: S.Array(S.String),
+  });
+  const Filed = S.Struct({ number: S.Number, url: S.String });
+  const Admission = S.Struct({
+    admitted: S.Boolean,
+    reasons: S.Array(S.String),
+    memoryMiB: S.Number,
+    loadPercent: S.Number,
+    diskMiB: S.Number,
+  });
+  const AvailabilitySchema = S.Struct({ available: S.Boolean, blocked: S.Boolean, reason: S.String });
+  const Started = S.Struct({ runId: S.String });
+  const Links = S.Struct({ key: S.String, issues: S.Array(S.Number) });
+  const IntakeRecord = S.Struct({ issue: S.Number, url: S.String });
+  const ApprovalVerdict = S.Struct({
+    classification: S.Literals(["agent-decision", "human-required"]),
+    outcome: S.Literals(["council-consensus", "human-required"]),
+    summary: S.String,
+    decision: S.String,
+    recommendation: S.String,
+    options: S.Array(S.String),
+    risks: S.Array(S.String),
+    approvalRequired: S.String,
+    councilInput: S.String,
+  });
+
+  // ---- shared helpers --------------------------------------------------------
+  /** Wraps async work for a step; a rejection fails the step with a safe message. */
+  const io = <A>(work: () => Promise<A>) => Effect.tryPromise({ try: work, catch: toError });
+  const withServices = <A>(work: (s: PoolServices) => Promise<A>) => io(async () => work(await services(config)));
+
+  const repositoryStep = () =>
+    step(
+      "repository",
+      { returns: Repository, retry },
+      withServices(async ({ tracker }) => {
+        const repo = await tracker.resolveRepository();
+        await tracker.verifyProjectOrigin(projectRoot);
+        return plainRepository(repo);
+      }),
+    );
+
+  /**
+   * Host admission: checks, then durable sleeps between up to `maxRetries`
+   * re-checks. Returns the last decision; the caller stops when not admitted.
+   */
+  const admit = () =>
+    Effect.gen(function* () {
+      if (limits === null) {
+        return { admitted: true, reasons: [], memoryMiB: 0, loadPercent: 0, diskMiB: 0 } as AdmissionDecision;
+      }
+      let decision: AdmissionDecision | undefined;
+      for (let attempt = 0; attempt <= limits.maxRetries; attempt++) {
+        if (attempt > 0) yield* sleep(`admission-wait/${attempt}`, limits.retryDelay);
+        decision = (yield* step(
+          `admission/${attempt}`,
+          { returns: Admission },
+          io(() => checkHostAdmission(limits, probe)),
+        )) as AdmissionDecision;
+        if (decision.admitted) break;
+      }
+      return decision as AdmissionDecision;
+    });
+
+  const issueContext = (repo: RepositoryInfo, issue: { number: number; title: string; url: string }) => ({
+    repo,
+    issue: issue.number,
+    title: issue.title,
+    url: issue.url,
+  });
+
+  const labelStep = (name: string, issue: number, label: string, action: "add" | "remove") =>
+    step(
+      name,
+      { returns: S.Null, retry },
+      withServices(async ({ tracker }) => {
+        await (action === "add" ? tracker.addLabel(issue, label) : tracker.removeLabel(issue, label));
+        return null;
+      }),
+    );
+
+  /** Posts `body` once: the step re-checks for its first line before posting. */
+  const commentOnceStep = (name: string, issue: number, marker: string, body: string) =>
+    step(
+      name,
+      { returns: S.Null, retry },
+      withServices(async ({ tracker }) => {
+        if (!(await tracker.hasComment(issue, marker))) await tracker.comment(issue, `${marker}\n${body}`);
+        return null;
+      }),
+    );
+
+  // ---- worker ------------------------------------------------------------------
+  const worker = workflow(
+    names.worker,
+    { version, payload: IssuePayload },
+    Effect.fn(function* (issue: PoolRunPayload) {
+      yield* title(`${config.repo}#${issue.number} ${issue.title}`);
+      yield* subject(issue.url);
+      const repo = (yield* repositoryStep()) as RepositoryInfo;
+      const ctx: WorkerBriefContext = {
+        ...issueContext(repo, issue),
+        branch: workerBranchName(branchPrefix, issue.number),
+      };
+      const outcome = (yield* within(
+        agentPool,
+        { limit: maxWorkers },
+        Effect.gen(function* () {
+          const admission = (yield* admit()) as AdmissionDecision;
+          if (!admission.admitted) {
+            return { stopped: `host resources insufficient: ${admission.reasons.join(", ")}` };
+          }
+          const availability = yield* step(
+            "availability",
+            { returns: AvailabilitySchema, retry },
+            withServices(({ tracker }) => tracker.isAvailable(issue.number, "worker", sourceEnrollment(issue))),
+          );
+          if (!availability.available) return { stopped: `issue not available: ${availability.reason}` };
+          yield* step(
+            "claim-label",
+            { returns: S.Null, retry },
+            withServices(async ({ tracker }) => {
+              await tracker.ensureClaimLabel();
+              return null;
+            }),
+          );
+          yield* labelStep("claim", issue.number, labels.claim, "add");
+          yield* agent("work", {
+            project: projectRoot,
+            issue: { project: projectRoot, url: issue.url },
+            title: config.worker.title(ctx),
+            workspace,
+            brief: config.worker.brief(ctx),
+            ...agentSettings(config.worker),
+          });
+          return { stopped: null };
+        }),
+      )) as { stopped: string | null };
+      if (outcome.stopped !== null) return yield* stop(outcome.stopped);
+      return { issue: issue.number };
+    }),
+  );
+
+  // ---- approval ------------------------------------------------------------------
+  const approvalConfig = config.approval;
+  const approval = approvalConfig === undefined ? null : workflow(
+    names.approval,
+    { version, payload: IssuePayload, asks: { approval: "Issue approval required" } },
+    Effect.fn(function* (issue: PoolRunPayload, run: { id: string }) {
+      const approvalLabel = labels.approvalNeeded as string;
+      const releasedLabel = labels.released as string;
+      yield* title(`${config.repo}#${issue.number} approval: ${issue.title}`);
+      yield* subject(issue.url);
+      const repo = (yield* repositoryStep()) as RepositoryInfo;
+      const ctx: ApprovalBriefContext = { ...issueContext(repo, issue), humanName };
+      const decided = (yield* within(
+        agentPool,
+        { limit: maxWorkers },
+        Effect.gen(function* () {
+          const admission = (yield* admit()) as AdmissionDecision;
+          if (!admission.admitted) {
+            return { stopped: `host resources insufficient: ${admission.reasons.join(", ")}` };
+          }
+          const availability = yield* step(
+            "availability",
+            { returns: AvailabilitySchema, retry },
+            withServices(({ tracker }) => tracker.isAvailable(issue.number, "approval", sourceEnrollment(issue))),
+          );
+          if (!availability.available) return { stopped: `approval not pending: ${availability.reason}` };
+          const result = yield* agent("decide", {
+            project: projectRoot,
+            issue: { project: projectRoot, url: issue.url },
+            title: `${config.repo}#${issue.number} approval`,
+            workspace,
+            brief: `${approvalConfig.brief(ctx)}\n\n${approvalVerdictGuide(humanName)}`,
+            returns: ApprovalVerdict,
+            ...agentSettings({ ...approvalConfig, timeout: undefined }),
+          });
+          return { stopped: null, verdict: result.value };
+        }),
+      )) as { stopped: string | null; verdict?: Record<string, Any> };
+      if (decided.stopped !== null) return yield* stop(decided.stopped);
+      const verdict = decided.verdict as {
+        classification: string;
+        outcome: string;
+        decision: string;
+        summary: string;
+        recommendation: string;
+        approvalRequired: string;
+      };
+      const record = (kind: string, extra: Record<string, unknown>) =>
+        `<!-- issue-pool-${kind} ${JSON.stringify({ repoId: repo.id, issue: issue.number, run: run.id, ...extra })} -->`;
+
+      if (
+        verdict.classification === "agent-decision" &&
+        verdict.outcome === "council-consensus" &&
+        verdict.decision.trim() !== ""
+      ) {
+        yield* commentOnceStep(
+          "record-council",
+          issue.number,
+          record("council", {}),
+          `Council consensus recorded by the issue pool.\n\n${verdict.decision.trim()}`,
+        );
+        yield* labelStep("release", issue.number, releasedLabel, "add");
+        yield* labelStep("unrequest", issue.number, approvalLabel, "remove");
+        return { issue: issue.number, approved: "council" };
+      }
+
+      const answer = yield* ask("human-approval", {
+        title: `${humanName}: approve ${config.repo}#${issue.number} ${issue.title}?`.slice(0, 200),
+        kind: "approval",
+        choices: ["approve", "reject", "defer"],
+        data: verdict,
+        timeout: approvalConfig.timeout ?? "7 days",
+      });
+      if (Option.isNone(answer)) return yield* stop("approval question timed out");
+      const { choice, reason } = answer.value as { choice: string; reason?: string };
+      const note = reason === undefined || reason.trim() === "" ? "" : `\n\n${humanName}'s note: ${reason.trim()}`;
+      if (choice === "defer") return yield* stop("approval deferred");
+      if (choice === "reject") {
+        yield* commentOnceStep(
+          "record-rejection",
+          issue.number,
+          record("human-rejected", {}),
+          `${humanName} rejected this request in T3 Code.${note}`,
+        );
+        return yield* stop("approval rejected");
+      }
+      const scope = verdict.decision.trim() || verdict.recommendation.trim() || verdict.summary.trim();
+      yield* commentOnceStep(
+        "record-human",
+        issue.number,
+        record("human", {}),
+        `${humanName} approved this in T3 Code.\n\n${scope}${note}`,
+      );
+      yield* labelStep("release", issue.number, releasedLabel, "add");
+      yield* labelStep("unrequest", issue.number, approvalLabel, "remove");
+      return { issue: issue.number, approved: "human" };
+    }),
+  );
+
+  // ---- intake ----------------------------------------------------------------------
+  const linkKey = (key: string) => `${storePrefix}links/${shortHash(key)}`;
+  const readLinks = (keys: ReadonlyArray<string>) =>
+    Effect.gen(function* () {
+      const links: Record<string, ReadonlyArray<number>> = {};
+      for (const key of new Set(keys)) {
+        const found = yield* store.entry(linkKey(key), Links).get;
+        if (Option.isSome(found)) links[key] = found.value.issues;
+      }
+      return links;
+    });
+  const addLinks = (key: string, numbers: ReadonlyArray<number>) =>
+    store.entry(linkKey(key), Links).update((current: Any) => {
+      const merged = new Set<number>([...(Option.isSome(current) ? current.value.issues : []), ...numbers]);
+      return { key, issues: [...merged].sort((a, b) => a - b) };
+    });
+
+  const executeAction = (action: IntakeAction, runId: string) => {
+    if (action.kind === "append") {
+      return commentOnceStep(
+        `append/${action.issue}/${shortHash(action.evidence.marker)}`,
+        action.issue,
+        action.evidence.marker,
+        action.evidence.body,
+      );
+    }
+    const recordKey = `${storePrefix}intake/${shortHash(action.key)}/${action.previous}`;
+    const runMarker = `<!-- issue-pool-intake-run:${shortHash(`${runId}\n${action.key}`)} -->`;
+    return step(
+      `file/${shortHash(action.key)}`,
+      { returns: Filed },
+      Effect.gen(function* () {
+        const entry = store.entry(recordKey, IntakeRecord);
+        const recorded = yield* entry.get;
+        if (Option.isSome(recorded)) return { number: recorded.value.issue, url: recorded.value.url };
+        const filed = yield* withServices(async ({ tracker }) => {
+          // A retry after a crash finds the issue this step already created.
+          const existing = await tracker.findIssueWithMarkers([sourceMarker(action.key), runMarker]);
+          return existing ?? await tracker.createIssue({
+            title: action.title,
+            body: `${action.body}\n\n${runMarker}`,
+            labels: action.labels,
+          });
+        });
+        yield* store.transaction(
+          Effect.gen(function* () {
+            yield* entry.set({ issue: filed.number, url: filed.url });
+            yield* addLinks(action.key, [filed.number]);
+          }),
+        );
+        return { number: filed.number, url: filed.url };
+      }),
+    );
+  };
+
+  const intake = workflow(
+    names.intake,
+    {
+      version,
+      payload: Tick,
+      triggers: [every(config.workflow.schedule ?? "5 minutes")],
+      concurrency: 1,
+    },
+    Effect.fn(function* (tick: { scheduledAt: string }, run: { id: string }) {
+      yield* title(`${config.repo} intake ${tick.scheduledAt.slice(0, 16)}`);
+      const repo = (yield* repositoryStep()) as RepositoryInfo;
+
+      const signals: Signal[] = [];
+      const failedSources: string[] = [];
+      for (const collector of config.intake?.collectors ?? []) {
+        const collected = yield* step.try(
+          `collect/${collector.name}`,
+          { returns: S.Array(SignalSchema) },
+          withServices(async ({ run: command }) =>
+            normalizeSignals(await collector.collect({ repo, projectRoot, run: command }))
+          ),
+        );
+        if (collected.outcome === "done") signals.push(...collected.value);
+        else failedSources.push(collector.name);
+      }
+
+      let filed = 0;
+      let appended = 0;
+      let deferred: ReadonlyArray<string> = [];
+      if (config.intake !== undefined) {
+        const plan = (yield* step(
+          "intake-plan",
+          { returns: IntakePlanSchema, retry },
+          Effect.gen(function* () {
+            const known = yield* readLinks(signals.map((signal) => signal.key));
+            const planned = yield* withServices(async ({ tracker }) =>
+              planIntake({ signals, issues: await tracker.listIssues(), links: known, config, tracker })
+            );
+            yield* store.transaction(
+              Effect.gen(function* () {
+                for (const [key, numbers] of Object.entries(planned.links as SourceLinks)) {
+                  const before = known[key] ?? [];
+                  if (numbers.some((n) => !before.includes(n))) yield* addLinks(key, numbers);
+                }
+              }),
+            );
+            return { actions: planned.actions, deferred: planned.deferred };
+          }),
+        )) as { actions: ReadonlyArray<IntakeAction>; deferred: ReadonlyArray<string> };
+        deferred = plan.deferred;
+        for (const action of plan.actions) {
+          yield* executeAction(action, run.id);
+          if (action.kind === "file") filed += 1;
+          else appended += 1;
+        }
+      }
+
+      const dispatch = (yield* step(
+        "dispatch-plan",
+        { returns: DispatchSchema, retry },
+        Effect.gen(function* () {
+          const issues = yield* withServices(({ tracker }) => tracker.listIssues());
+          const links = yield* readAllLinks();
+          const plan = yield* withServices(({ tracker }) => planDispatch({ issues, links, config, tracker }));
+          const active = (status: { status: string }) => activeStatuses.has(status.status);
+          const workerRuns = ((yield* runs({ workflow: worker })) as Array<Any>).filter(active);
+          const approvalRuns = approval === null ? [] : ((yield* runs({ workflow: approval })) as Array<Any>).filter(active);
+          const awaitingHuman = approval === null
+            ? 0
+            : ((yield* runs({ workflow: approval, kind: "approval" })) as Array<Any>).filter(active).length;
+          const occupied = workerRuns.length + approvalRuns.length - awaitingHuman;
+          let capacity = Math.max(0, maxWorkers - occupied);
+          const busy = new Set<string>([...workerRuns, ...approvalRuns].map((r) => String(r.key)));
+          const hasActiveRun = (issue: number) =>
+            [...busy].some((key) => key.startsWith(runKeys.issuePrefix(issue)));
+          const selected: Array<Record<string, unknown>> = [];
+          const skipped: string[] = [];
+          for (const candidate of plan.candidates) {
+            if (capacity <= 0) break;
+            if (hasActiveRun(candidate.number)) continue;
+            if (candidate.kind === "approval") {
+              if (approval === null) continue;
+              const event = yield* withServices(({ tracker }) => tracker.approvalRequestEvent(candidate.number));
+              if (event === null) continue;
+              const key = runKeys.approval(candidate.number, event);
+              const previous = (yield* runs({ workflow: approval, keyPrefix: key })) as Array<Any>;
+              // One approval run per approval request: re-add the label to ask again.
+              if (previous.some((r) => r.key === key)) {
+                skipped.push(`#${candidate.number}: approval request ${event} already handled`);
+                continue;
+              }
+              const availability = yield* withServices(({ tracker }) =>
+                tracker.isAvailable(candidate.number, "approval", sourceEnrollment(candidate))
+              );
+              if (!availability.available) {
+                skipped.push(`#${candidate.number}: ${availability.reason}`);
+                continue;
+              }
+              selected.push({
+                kind: "approval",
+                number: candidate.number,
+                title: candidate.title,
+                url: candidate.url,
+                key,
+                enrolledBySource: candidate.enrolledBySource,
+              });
+            } else {
+              const availability = yield* withServices(({ tracker }) =>
+                tracker.isAvailable(candidate.number, "worker", sourceEnrollment(candidate))
+              );
+              if (!availability.available) {
+                skipped.push(`#${candidate.number}: ${availability.reason}`);
+                continue;
+              }
+              selected.push({
+                kind: "worker",
+                number: candidate.number,
+                title: candidate.title,
+                url: candidate.url,
+                key: runKeys.worker(candidate.number, run.id),
+                enrolledBySource: candidate.enrolledBySource,
+              });
+            }
+            capacity -= 1;
+          }
+          return { selected, capacity, blocked: [...plan.blocked], skipped };
+        }),
+      )) as {
+        selected: ReadonlyArray<
+          { kind: "approval" | "worker"; number: number; title: string; url: string; key: string; enrolledBySource: boolean }
+        >;
+        capacity: number;
+        blocked: ReadonlyArray<number>;
+        skipped: ReadonlyArray<string>;
+      };
+
+      const started: number[] = [];
+      for (const item of dispatch.selected) {
+        const target = item.kind === "approval" ? approval : worker;
+        yield* step(
+          `start/${item.kind}/${item.number}`,
+          { returns: Started },
+          start(
+            target,
+            { number: item.number, title: item.title, url: item.url, enrolledBySource: item.enrolledBySource },
+            { key: item.key, subject: item.url },
+          ),
+        );
+        started.push(item.number);
+      }
+
+      if (filed === 0 && appended === 0 && started.length === 0 && failedSources.length === 0) {
+        return yield* skip("no new work");
+      }
+      return { filed, appended, started, deferred, failedSources, blocked: dispatch.blocked, skipped: dispatch.skipped };
+    }),
+  );
+
+  function readAllLinks() {
+    return Effect.gen(function* () {
+      const rows = (yield* store.entries(`${storePrefix}links/`, Links)) as Array<
+        { key: string; value: { key: string; issues: number[] } }
+      >;
+      const links: Record<string, ReadonlyArray<number>> = {};
+      for (const row of rows) links[row.value.key] = row.value.issues;
+      return links;
+    });
+  }
+
+  return { names, intake, approval, worker };
+}
