@@ -1,0 +1,92 @@
+import { resolve } from "node:path";
+import { PoolError } from "../errors.js";
+const commentIdPattern = /^[A-Za-z0-9_-]{1,128}$/;
+const commentLinkPattern = /^https:\/\/vercel\.com(?:\/[A-Za-z0-9_-]{1,128}){1,4}\/c\/[A-Za-z0-9_-]{1,128}$/;
+const timestampPattern = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+function record(value, context) {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        throw new PoolError(`${context} returned a malformed object`);
+    }
+    return value;
+}
+function observedAt(value, context) {
+    if (typeof value === "string" && timestampPattern.test(value)) {
+        const day = value.slice(0, 10);
+        const midnight = new Date(`${day}T00:00:00Z`);
+        if (Number.isFinite(midnight.getTime()) &&
+            midnight.toISOString().startsWith(day) &&
+            Number.isFinite(Date.parse(value))) {
+            return new Date(value).toISOString();
+        }
+    }
+    throw new PoolError(`${context} returned an invalid timestamp`);
+}
+export function vercelCollector(options) {
+    const titlePrefix = options.titlePrefix ?? "[Vercel]";
+    return {
+        name: options.name ?? "vercel",
+        collect: async ({ projectRoot, run }) => {
+            const context = "Vercel feedback";
+            const targetDir = resolve(projectRoot, options.directory);
+            const output = await run({
+                executable: "bash",
+                args: [options.fetchScript, targetDir],
+            });
+            try {
+                return parseThreads(output, context, titlePrefix);
+            }
+            catch (e) {
+                throw e instanceof PoolError ? e : new PoolError(`${context} returned invalid JSON`);
+            }
+        },
+    };
+}
+function parseThreads(output, context, titlePrefix) {
+    const page = record(JSON.parse(output), context);
+    const rawThreads = page["threads"];
+    if (!Array.isArray(rawThreads)) {
+        throw new PoolError(`${context} returned a malformed thread list`);
+    }
+    const rawCount = page["count"];
+    if (typeof rawCount !== "number" ||
+        !Number.isSafeInteger(rawCount) ||
+        rawCount !== rawThreads.length) {
+        throw new PoolError(`${context} returned an incomplete thread list`);
+    }
+    const signals = new Map();
+    for (const value of rawThreads) {
+        const thread = record(value, context);
+        const rawId = thread["id"];
+        if (typeof rawId !== "string" || !commentIdPattern.test(rawId)) {
+            throw new PoolError(`${context} returned an invalid thread ID`);
+        }
+        const id = rawId;
+        const timestamp = observedAt(thread["createdAt"], context);
+        const rawLink = thread["link"];
+        const link = rawLink == null
+            ? undefined
+            : typeof rawLink === "string" && commentLinkPattern.test(rawLink)
+                ? rawLink
+                : (() => {
+                    throw new PoolError("Vercel feedback link is invalid");
+                })();
+        const previous = signals.get(id);
+        const previousLink = previous?.legacyMarkers?.[0];
+        if (previous &&
+            (previous.observedAt !== timestamp ||
+                (link !== undefined && previousLink !== undefined && link !== previousLink))) {
+            throw new PoolError(`${context} returned conflicting rows for a thread`);
+        }
+        const threadLink = link ?? previousLink;
+        signals.set(id, {
+            source: "vercel",
+            key: `vercel:comment:${id}`,
+            title: `${titlePrefix} Unresolved Toolbar comment ${id}`,
+            evidence: `Vercel Toolbar thread ID: ${id}.${threadLink ? ` [Open comment](${threadLink})` : ""}`,
+            legacyMarkers: threadLink ? [threadLink] : [],
+            observedAt: timestamp,
+            priority: "normal",
+        });
+    }
+    return [...signals.values()].sort((a, b) => a.key.localeCompare(b.key));
+}

@@ -1,92 +1,119 @@
-import * as Arr from "effect/Array";
-import * as Effect from "effect/Effect";
-import * as Schema from "effect/Schema";
-import * as Str from "effect/String";
-import { PoolError } from "./errors";
-import { defaultSuppressionMarkers, workerBranchName } from "./protocol";
-import type { ApprovalRemoval, IssueTrackerShape } from "./services";
-import type {
-  AppendEvidence,
-  Command,
-  PoolConfig,
-  RepositoryInfo,
-  ResolvedLabels,
-  TrackedIssue,
-} from "./types";
-import { resolveLabels } from "./types";
+/**
+ * `IssueTracker` over `gh api`. Loaded by T3 Code workflows under Node's type
+ * stripping: erasable TypeScript only, no `effect`, no Bun APIs.
+ */
+import { PoolError } from "./errors.ts";
+import type { Availability, IssueTracker, PoolIssue } from "./tracker.ts";
+import type { Command, PoolConfig, RepositoryInfo, ResolvedLabels } from "./types.ts";
+import { defaultSuppressionMarkers, resolveLabels, workerBranchName } from "./types.ts";
 
 const repoSlugPattern = /^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}\/(?!\.{1,2}$)[a-zA-Z0-9_.-]{1,100}$/;
 const githubSshOrigin = /^(?:[^@/:]+@)?github\.com:([^?#]+)$/i;
 const pathSlashes = /^\/|\/$/g;
 const gitSuffix = /\.git$/i;
 
+/** Body markers that enroll an issue for intake pools without a pool label. */
+export const poolMarkerPattern =
+  /<!-- (?:issue-pool-source:[0-9a-f]{64}|posthog-(?:log-uuid|error-issue|error-event|manual-issue):[^<>]+) -->/;
+
+/** Recently created issues scanned by `findIssueWithMarkers`. */
+const recentIssueWindow = 50;
+
 export function isGitHubRepositorySlug(value: string): boolean {
   return repoSlugPattern.test(value) && value.trim() === value;
 }
 
-const RepositorySchema = Schema.Struct({
-  id: Schema.Int,
-  full_name: Schema.String,
-  owner: Schema.Struct({
-    id: Schema.Int,
-    type: Schema.optionalKey(Schema.String),
-  }),
-});
+export interface TrackerActor {
+  readonly id: number;
+  readonly login: string;
+  readonly type: string;
+}
 
-const LabelSchema = Schema.Struct({ name: Schema.String });
-const LabelEventSchema = Schema.Struct({
-  id: Schema.Int,
-  event: Schema.String,
-  label: Schema.optionalKey(LabelSchema),
-  actor: Schema.optionalKey(
-    Schema.NullOr(
-      Schema.Struct({
-        id: Schema.Int,
-        login: Schema.optionalKey(Schema.String),
-        type: Schema.optionalKey(Schema.String),
-      }),
-    ),
-  ),
-});
-const RestIssueSchema = Schema.Struct({
-  number: Schema.Int,
-  state: Schema.Literals(["open", "closed"]),
-  created_at: Schema.String,
-  closed_at: Schema.NullOr(Schema.String),
-  body: Schema.NullOr(Schema.String),
-  labels: Schema.Array(LabelSchema),
-  assignees: Schema.Array(Schema.Struct({ login: Schema.String })),
-  user: Schema.NullOr(Schema.Struct({ id: Schema.Int })),
-  pull_request: Schema.optionalKey(Schema.JsonObject),
-  issue_dependencies_summary: Schema.optionalKey(Schema.NullOr(Schema.Struct({
-    blocked_by: Schema.Int,
-    blocking: Schema.Int,
-    total_blocked_by: Schema.Int,
-    total_blocking: Schema.Int,
-  }))),
-});
-type RestIssue = typeof RestIssueSchema.Type;
+interface RestLabel {
+  readonly name: string;
+}
 
-const IssueCommentSchema = Schema.Struct({
-  id: Schema.Int,
-  body: Schema.NullOr(Schema.String),
-  user: Schema.NullOr(Schema.Struct({ id: Schema.Int })),
-});
+interface RestIssue {
+  readonly number: number;
+  readonly title: string;
+  readonly html_url: string;
+  readonly state: "open" | "closed";
+  readonly created_at: string;
+  readonly closed_at: string | null;
+  readonly body: string | null;
+  readonly labels: ReadonlyArray<RestLabel>;
+  readonly assignees: ReadonlyArray<{ readonly login: string }>;
+  readonly user: { readonly id: number } | null;
+  readonly pull_request?: unknown;
+  readonly issue_dependencies_summary?: { readonly blocked_by: number } | null;
+}
 
-const ClosingReferencesSchema = Schema.Struct({
-  data: Schema.Struct({
-    repository: Schema.Struct({
-      issue: Schema.NullOr(
-        Schema.Struct({
-          state: Schema.String,
-          closedByPullRequestsReferences: Schema.Struct({
-            nodes: Schema.Array(Schema.Struct({ state: Schema.String })),
-          }),
-        }),
-      ),
-    }),
-  }),
-});
+interface RestComment {
+  readonly body: string | null;
+  readonly user: { readonly id: number } | null;
+}
+
+interface RestLabelEvent {
+  readonly id: number;
+  readonly event: string;
+  readonly label?: RestLabel | undefined;
+}
+
+type Json = unknown;
+
+const isRecord = (value: Json): value is Record<string, Json> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+const isInt = (value: Json): value is number => Number.isSafeInteger(value);
+const isString = (value: Json): value is string => typeof value === "string";
+const isNullOr = <A>(check: (value: Json) => value is A) => (value: Json): value is A | null =>
+  value === null || check(value);
+const isArrayOf = <A>(check: (value: Json) => value is A) => (value: Json): value is A[] =>
+  Array.isArray(value) && value.every(check);
+
+const isLabel = (value: Json): value is RestLabel => isRecord(value) && isString(value["name"]);
+const isUser = (value: Json): value is { id: number } => isRecord(value) && isInt(value["id"]);
+
+const isRepository = (value: Json): value is RepositoryInfo =>
+  isRecord(value) &&
+  isInt(value["id"]) &&
+  isString(value["full_name"]) &&
+  isRecord(value["owner"]) &&
+  isInt(value["owner"]["id"]) &&
+  (value["owner"]["type"] === undefined || isString(value["owner"]["type"]));
+
+const isIssue = (value: Json): value is RestIssue => {
+  if (!isRecord(value)) return false;
+  const summary = value["issue_dependencies_summary"];
+  return (
+    isInt(value["number"]) &&
+    isString(value["title"]) &&
+    isString(value["html_url"]) &&
+    (value["state"] === "open" || value["state"] === "closed") &&
+    isString(value["created_at"]) &&
+    isNullOr(isString)(value["closed_at"]) &&
+    isNullOr(isString)(value["body"]) &&
+    isArrayOf(isLabel)(value["labels"]) &&
+    isArrayOf((item): item is { login: string } => isRecord(item) && isString(item["login"]))(
+      value["assignees"],
+    ) &&
+    isNullOr(isUser)(value["user"]) &&
+    (summary === undefined || summary === null || (isRecord(summary) && isInt(summary["blocked_by"])))
+  );
+};
+
+const isComment = (value: Json): value is RestComment =>
+  isRecord(value) && isNullOr(isString)(value["body"]) && isNullOr(isUser)(value["user"]);
+
+const isLabelEvent = (value: Json): value is RestLabelEvent =>
+  isRecord(value) &&
+  isInt(value["id"]) &&
+  isString(value["event"]) &&
+  (value["label"] === undefined || value["label"] === null || isLabel(value["label"]));
+
+interface ClosingReferences {
+  readonly state: string;
+  readonly nodes: ReadonlyArray<{ readonly state: string }>;
+}
 
 const closingPullRequestsQuery = `query ($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
@@ -97,569 +124,377 @@ const closingPullRequestsQuery = `query ($owner: String!, $name: String!, $numbe
   }
 }`;
 
+function decode<A>(body: string, check: (value: Json) => value is A, message: string): A {
+  let value: Json;
+  try {
+    value = JSON.parse(body);
+  } catch {
+    throw new PoolError(message);
+  }
+  if (!check(value)) throw new PoolError(message);
+  return value;
+}
+
 const api = (run: Command, args: ReadonlyArray<string>, input?: string) =>
   run({ executable: "gh", args: ["api", "--hostname", "github.com", ...args], input });
 
-const decode =
-  <A>(schema: Schema.Codec<A, unknown, never, never>, message: string) =>
-  (body: string) =>
-    Schema.decodeEffect(Schema.fromJsonString(schema))(body).pipe(
-      Effect.mapError(() => PoolError.make({ message })),
-    );
+const hasLabel = (issue: RestIssue, label: string) => issue.labels.some(({ name }) => name === label);
 
-const decodeRepository = decode(RepositorySchema, "Unexpected GitHub repository identity");
-const decodeIssue = decode(RestIssueSchema, "Unexpected GitHub issue response");
-const decodeLabels = decode(Schema.Array(LabelSchema), "Unexpected GitHub label response");
-const decodeClosingReferences = decode(
-  ClosingReferencesSchema,
-  "Unexpected GitHub closing reference response",
-);
-const decodePullRequests = decode(
-  Schema.Array(Schema.Unknown),
-  "Unexpected GitHub pull request response",
-);
-
-export const resolveRepository = Effect.fn("IssuePool.resolveRepository")(function* ({
-  run,
-  slug,
-  expectedRepoId,
-  expectedOwnerId,
-  expectedOwnerType,
-  reporterId,
-  authenticatedActorId,
-}: {
-  readonly run: Command;
-  readonly slug: string;
-  readonly expectedRepoId?: number | undefined;
-  readonly expectedOwnerId?: number | undefined;
-  readonly expectedOwnerType?: "Organization" | "User" | undefined;
-  readonly reporterId?: number | undefined;
-  /** The dispatcher's resolved GitHub actor ID; required when `reporterId` is set. */
-  readonly authenticatedActorId?: number | undefined;
-}) {
-  if (!isGitHubRepositorySlug(slug)) {
-    return yield* PoolError.make({ message: "--repo must be a GitHub owner/name" });
-  }
-  const repository = yield* api(run, [`repos/${slug}`]).pipe(Effect.flatMap(decodeRepository));
-  if (repository.id < 1 || !isGitHubRepositorySlug(repository.full_name)) {
-    return yield* PoolError.make({ message: "Unexpected GitHub repository identity" });
-  }
-  if (expectedRepoId !== undefined && repository.id !== expectedRepoId) {
-    return yield* PoolError.make({
-      message: `GitHub repository ID ${repository.id} does not match expected ${expectedRepoId}`,
-    });
-  }
-  if (expectedOwnerId !== undefined && repository.owner.id !== expectedOwnerId) {
-    return yield* PoolError.make({
-      message: `GitHub repository owner ID ${repository.owner.id} does not match expected ${expectedOwnerId}`,
-    });
-  }
-  if (expectedOwnerType !== undefined && repository.owner.type !== expectedOwnerType) {
-    return yield* PoolError.make({
-      message: `GitHub repository owner type ${repository.owner.type ?? "unknown"} does not match expected ${expectedOwnerType}`,
-    });
-  }
-  if (reporterId !== undefined) {
-    if (authenticatedActorId === undefined) {
-      return yield* PoolError.make({
-        message: "reporterId is configured but the authenticated GitHub actor was not resolved",
-      });
-    }
-    if (authenticatedActorId !== reporterId) {
-      return yield* PoolError.make({
-        message: "Authenticated GitHub account does not match the configured reporterId",
-      });
-    }
-  }
-  return repository satisfies RepositoryInfo;
-});
-
-const matchesRepository = Effect.fn("IssuePool.matchesRepository")(function* (
-  run: Command,
-  repository: RepositoryInfo,
-  slug: string,
-) {
-  if (!isGitHubRepositorySlug(slug)) return false;
-  if (Str.toLowerCase(slug) === Str.toLowerCase(repository.full_name)) return true;
-  return yield* resolveRepository({ run, slug }).pipe(
-    Effect.map((candidate) => candidate.id === repository.id),
-    Effect.orElseSucceed(() => false),
-  );
-});
-
-export const verifyProjectOrigin = Effect.fn("IssuePool.verifyProjectOrigin")(function* ({
-  run,
-  project,
-  repository,
-}: {
-  readonly run: Command;
-  readonly project: string;
-  readonly repository: RepositoryInfo;
-}) {
-  const origin = yield* run({
-    executable: "git",
-    args: ["-C", project, "remote", "get-url", "origin"],
-  }).pipe(Effect.map(Str.trim));
-  const sshPath = githubSshOrigin.exec(origin)?.[1];
-  const url = URL.parse(sshPath === undefined ? origin : `ssh://github.com/${sshPath}`);
-  if (
-    url === null ||
-    !Arr.some(["https:", "ssh:", "git:"], (protocol) => protocol === url.protocol) ||
-    !Arr.some(["github.com", "ssh.github.com"], (host) => host === url.hostname)
-  ) {
-    return yield* PoolError.make({
-      message: "The project origin does not match the resolved GitHub repository",
-    });
-  }
-  const slug = Str.replace(gitSuffix, "")(Str.replace(pathSlashes, "")(url.pathname));
-  if (!(yield* matchesRepository(run, repository, slug))) {
-    return yield* PoolError.make({
-      message: "The project origin does not match the resolved GitHub repository",
-    });
-  }
-});
-
-const hasLabel = (issue: RestIssue, label: string) =>
-  Arr.some(issue.labels, ({ name }) => name === label);
-
-const toTrackedIssue = (issue: RestIssue, labels: ResolvedLabels): TrackedIssue => {
-  const labelNames = issue.labels.map((l) => l.name);
-  const enrolledByLabel = Arr.some(labelNames, (name) => labels.pool.includes(name));
+function toPoolIssue(issue: RestIssue, labels: ResolvedLabels): PoolIssue {
+  const names = issue.labels.map(({ name }) => name);
   return {
     number: issue.number,
+    title: issue.title,
+    url: issue.html_url,
     state: issue.state,
     createdAt: issue.created_at,
     closedAt: issue.closed_at,
     body: issue.body ?? "",
-    labels: labelNames,
-    assignees: issue.assignees.map((a) => a.login),
-    claimed: labelNames.includes(labels.claim),
-    priority: Arr.some(labelNames, (name) => labels.priority.includes(name)),
-    approval: labels.approvalNeeded !== null && labelNames.includes(labels.approvalNeeded),
-    parked: labels.awaitingApproval !== null && labelNames.includes(labels.awaitingApproval),
-    enrolledByLabel,
+    labels: names,
+    assignees: issue.assignees.map(({ login }) => login),
+    claimed: names.includes(labels.claim),
+    priority: names.some((name) => labels.priority.includes(name)),
+    approval: labels.approvalNeeded !== null && names.includes(labels.approvalNeeded),
+    enrolledByLabel: names.some((name) => labels.pool.includes(name)),
     blockedBy: issue.issue_dependencies_summary?.blocked_by ?? 0,
   };
-};
+}
 
-export const createGitHubTracker = Effect.fn("IssuePool.createGitHubTracker")(function* ({
-  repository,
-  config,
-  run,
-  actorId,
-}: {
-  readonly repository: RepositoryInfo;
+const unavailable = (reason: string, blocked = false): Availability => ({ available: false, blocked, reason });
+
+export function createIssueTracker(options: {
   readonly config: PoolConfig;
   readonly run: Command;
-  /**
-   * The dispatcher's own GitHub actor ID. Its comments count as trusted, so
-   * marker dedupe (evidence and approval audits) sees what the dispatcher
-   * already posted even when it is not listed in trustedAuthors.
-   */
-  readonly actorId?: number | undefined;
-}) {
+  /** The dispatcher's own GitHub identity; its comments count as trusted. */
+  readonly actor: TrackerActor | null;
+}): IssueTracker {
+  const { config, run, actor } = options;
   const labels = resolveLabels(config);
   const branchPrefix = config.branchPrefix ?? "issue-pool";
   const hasIntake = config.intake !== undefined && config.intake.collectors.length > 0;
   const suppressionMarkers = config.intake?.suppressionMarkers ?? defaultSuppressionMarkers;
-  const trustedSet =
-    config.trustedAuthors !== undefined && config.trustedAuthors.length > 0
-      ? new Set(config.trustedAuthors)
-      : null;
-  const isTrustedAuthor = (authorId: number | null | undefined) =>
-    trustedSet === null || (authorId != null && trustedSet.has(authorId));
-  const isTrustedCommenter = (authorId: number | null | undefined) =>
-    isTrustedAuthor(authorId) || (actorId !== undefined && authorId === actorId);
+  const trusted = config.trustedAuthors !== undefined && config.trustedAuthors.length > 0
+    ? new Set(config.trustedAuthors)
+    : null;
+  const isTrustedAuthor = (id: number | undefined) => trusted === null || (id !== undefined && trusted.has(id));
+  const isTrustedCommenter = (id: number | undefined) =>
+    isTrustedAuthor(id) || (actor !== null && id === actor.id);
 
-  const base = `repos/${repository.full_name}`;
-  const [owner = "", name = ""] = Str.split(repository.full_name, "/");
+  const slugValid = isGitHubRepositorySlug(config.repo);
+  const repoSlug = () => {
+    if (!slugValid) throw new PoolError("--repo must be a GitHub owner/name");
+    return config.repo;
+  };
+  const base = () => `repos/${repoSlug()}`;
+  const [owner = "", name = ""] = config.repo.split("/");
 
-  const pages = <A>(path: string, schema: Schema.Codec<A, unknown, never, never>) =>
-    api(run, ["--paginate", "--slurp", path]).pipe(
-      Effect.flatMap(
-        decode(schema.pipe(Schema.Array, Schema.Array), "Unexpected GitHub pagination response"),
-      ),
-      Effect.map(Arr.flatten),
+  async function pages<A>(path: string, check: (value: Json) => value is A): Promise<A[]> {
+    const body = await api(run, ["--paginate", "--slurp", path]);
+    return decode(body, isArrayOf(isArrayOf(check)), "Unexpected GitHub pagination response").flat();
+  }
+
+  const getIssue = async (number: number) =>
+    decode(await api(run, [`${base()}/issues/${number}`]), isIssue, "Unexpected GitHub issue response");
+
+  const fetchRepository = async (slug: string) => {
+    const repository = decode(
+      await api(run, [`repos/${slug}`]),
+      isRepository,
+      "Unexpected GitHub repository identity",
     );
-
-  const claimLabelExists = pages(`${base}/labels?per_page=100`, LabelSchema).pipe(
-    Effect.map((all) => Arr.some(all, ({ name: labelName }) => labelName === labels.claim)),
-  );
-
-  const ensureClaimLabel = yield* Effect.cached(
-    Effect.gen(function* () {
-      if (yield* claimLabelExists) return;
-      yield* api(run, [
-        "--method",
-        "POST",
-        `${base}/labels`,
-        "-f",
-        `name=${labels.claim}`,
-        "-f",
-        `color=${labels.claimColor}`,
-        "-f",
-        `description=${labels.claimDescription}`,
-      ]).pipe(
-        Effect.asVoid,
-        Effect.catch((error) =>
-          claimLabelExists.pipe(
-            Effect.flatMap((found) => (found ? Effect.void : Effect.fail(error))),
-          ),
-        ),
-      );
-    }),
-  );
-
-  const issueComments = Effect.fn("IssuePool.issueComments")(function* (
-    number: number,
-    includeOwn = false,
-  ) {
-    const rows = yield* pages(`${base}/issues/${number}/comments?per_page=100`, IssueCommentSchema);
-    return rows.filter((row) =>
-      includeOwn ? isTrustedCommenter(row.user?.id) : isTrustedAuthor(row.user?.id),
-    );
-  });
-
-  const addLabel = (number: number, label: string) =>
-    api(run, ["--method", "POST", `${base}/issues/${number}/labels`, "-f", `labels[]=${label}`]).pipe(
-      Effect.flatMap(decodeLabels),
-    );
-
-  const deleteLabel = (number: number, label: string) =>
-    api(run, [
-      "--method",
-      "DELETE",
-      `${base}/issues/${number}/labels/${encodeURIComponent(label)}`,
-    ]).pipe(Effect.asVoid);
-
-  const approvalRequest = Effect.fn("IssuePool.approvalRequest")(function* (number: number) {
-    if (labels.approvalNeeded === null) {
-      return yield* PoolError.make({ message: "Approval workflow is not enabled" });
+    if (repository.id < 1 || !isGitHubRepositorySlug(repository.full_name)) {
+      throw new PoolError("Unexpected GitHub repository identity");
     }
-    const events = yield* pages(`${base}/issues/${number}/events?per_page=100`, LabelEventSchema);
-    const event = Arr.findLast(
-      events,
-      (item) => item.event === "labeled" && item.label?.name === labels.approvalNeeded,
-    );
-    if (event._tag === "None") {
-      return yield* PoolError.make({ message: "Missing approval label event" });
-    }
-    return event.value.id;
-  });
-
-  const approvalRemoval = Effect.fn("IssuePool.approvalRemoval")(function* (
-    number: number,
-    requestEventId: number,
-  ) {
-    if (labels.approvalNeeded === null) {
-      return yield* PoolError.make({ message: "Approval workflow is not enabled" });
-    }
-    // One fetch, matched by position: the removal must follow the latest
-    // approval request, and that request must still be `requestEventId`. A
-    // re-add after the removal makes a newer request, so this returns null and
-    // the engine fails closed instead of approving a request nobody removed.
-    const events = yield* pages(`${base}/issues/${number}/events?per_page=100`, LabelEventSchema);
-    const isApprovalLabel = (item: typeof events[number], kind: "labeled" | "unlabeled") =>
-      item.event === kind && item.label?.name === labels.approvalNeeded;
-    const request = Arr.findLastIndex(events, (item) => isApprovalLabel(item, "labeled"));
-    if (request._tag === "None" || events[request.value]?.id !== requestEventId) return null;
-    const removal = Arr.findLast(
-      events.slice(request.value + 1),
-      (item) => item.id > requestEventId && isApprovalLabel(item, "unlabeled"),
-    );
-    if (removal._tag === "None") return null;
-    const actor = removal.value.actor ?? null;
     return {
-      eventId: removal.value.id,
-      actorId: actor?.id ?? null,
-      ...(actor?.login === undefined ? {} : { actorLogin: actor.login }),
-      ...(actor?.type === undefined ? {} : { actorType: actor.type }),
-    } satisfies ApprovalRemoval;
-  });
-
-  const currentApproval = Effect.fn("IssuePool.currentApproval")(function* (
-    number: number,
-    event: number,
-    parked: boolean,
-  ) {
-    if (labels.approvalNeeded === null || labels.awaitingApproval === null) return false;
-    const issue = yield* api(run, [`${base}/issues/${number}`]).pipe(Effect.flatMap(decodeIssue));
-    if (issue.state !== "open" || !hasLabel(issue, labels.approvalNeeded)) return false;
-    if (hasLabel(issue, labels.awaitingApproval) !== parked) return false;
-    return (yield* approvalRequest(number)) === event;
-  });
-
-  const parkingState = Effect.fn("IssuePool.parkingState")(function* (
-    number: number,
-    event: number,
-  ) {
-    if (labels.approvalNeeded === null || labels.awaitingApproval === null) {
-      return "superseded" as const;
-    }
-    const issue = yield* api(run, [`${base}/issues/${number}`]).pipe(Effect.flatMap(decodeIssue));
-    if (issue.state !== "open") return "closed" as const;
-    const parked = hasLabel(issue, labels.awaitingApproval);
-    if (!hasLabel(issue, labels.approvalNeeded) || (yield* approvalRequest(number)) !== event) {
-      return parked ? ("superseded-park" as const) : ("superseded" as const);
-    }
-    return parked ? ("parked" as const) : ("open" as const);
-  });
-
-  const isEligiblePoolIssue = (issue: RestIssue, enrolled: boolean): boolean => {
-    if (issue.pull_request !== undefined || issue.state !== "open") return false;
-    if (!isTrustedAuthor(issue.user?.id)) return false;
-    const hasPoolLabel = Arr.some(issue.labels, ({ name: labelName }) =>
-      labels.pool.includes(labelName),
-    );
-    if (hasPoolLabel || enrolled) return true;
-    if (hasIntake) {
-      return /<!-- (?:issue-pool-source:[0-9a-f]{64}|posthog-(?:log-uuid|error-issue|error-event|manual-issue):[^<>]+) -->/.test(
-        issue.body ?? "",
-      );
-    }
-    return false;
+      id: repository.id,
+      full_name: repository.full_name,
+      owner: repository.owner.type === undefined
+        ? { id: repository.owner.id }
+        : { id: repository.owner.id, type: repository.owner.type },
+    } satisfies RepositoryInfo;
   };
 
-  const getIssue = (number: number) =>
-    api(run, [`${base}/issues/${number}`]).pipe(Effect.flatMap(decodeIssue));
+  async function resolveRepository(): Promise<RepositoryInfo> {
+    const repository = await fetchRepository(repoSlug());
+    if (config.expectedRepoId !== undefined && repository.id !== config.expectedRepoId) {
+      throw new PoolError(
+        `GitHub repository ID ${repository.id} does not match expected ${config.expectedRepoId}`,
+      );
+    }
+    if (config.expectedOwnerId !== undefined && repository.owner.id !== config.expectedOwnerId) {
+      throw new PoolError(
+        `GitHub repository owner ID ${repository.owner.id} does not match expected ${config.expectedOwnerId}`,
+      );
+    }
+    if (config.expectedOwnerType !== undefined && repository.owner.type !== config.expectedOwnerType) {
+      throw new PoolError(
+        `GitHub repository owner type ${repository.owner.type ?? "unknown"} does not match expected ${config.expectedOwnerType}`,
+      );
+    }
+    if (config.reporterId !== undefined) {
+      if (actor === null) {
+        throw new PoolError("reporterId is configured but the authenticated GitHub actor was not resolved");
+      }
+      if (actor.id !== config.reporterId) {
+        throw new PoolError("Authenticated GitHub account does not match the configured reporterId");
+      }
+    }
+    return repository;
+  }
+
+  async function verifyProjectOrigin(projectRoot: string): Promise<void> {
+    const mismatch = () => new PoolError("The project origin does not match the resolved GitHub repository");
+    const origin = (await run({ executable: "git", args: ["-C", projectRoot, "remote", "get-url", "origin"] }))
+      .trim();
+    const sshPath = githubSshOrigin.exec(origin)?.[1];
+    const url = URL.parse(sshPath === undefined ? origin : `ssh://github.com/${sshPath}`);
+    if (
+      url === null ||
+      !["https:", "ssh:", "git:"].includes(url.protocol) ||
+      !["github.com", "ssh.github.com"].includes(url.hostname)
+    ) {
+      throw mismatch();
+    }
+    const slug = url.pathname.replace(pathSlashes, "").replace(gitSuffix, "");
+    if (!isGitHubRepositorySlug(slug)) throw mismatch();
+    const repository = await resolveRepository();
+    if (slug.toLowerCase() === repository.full_name.toLowerCase()) return;
+    // A renamed or transferred repository still resolves to the same ID.
+    const candidate = await fetchRepository(slug).catch(() => null);
+    if (candidate?.id !== repository.id) throw mismatch();
+  }
+
+  async function listIssues(): Promise<ReadonlyArray<PoolIssue>> {
+    if (hasIntake) {
+      const all = await pages(`${base()}/issues?state=all&per_page=100`, isIssue);
+      return all
+        .filter((issue) => issue.pull_request === undefined && isTrustedAuthor(issue.user?.id))
+        .map((issue) => toPoolIssue(issue, labels));
+    }
+    const seen = new Set<number>();
+    const result: PoolIssue[] = [];
+    for (const label of labels.pool) {
+      const issues = await pages(
+        `${base()}/issues?state=open&labels=${encodeURIComponent(label)}&per_page=100`,
+        isIssue,
+      );
+      for (const issue of issues) {
+        if (issue.pull_request !== undefined || issue.state !== "open") continue;
+        if (!isTrustedAuthor(issue.user?.id) || seen.has(issue.number)) continue;
+        seen.add(issue.number);
+        result.push(toPoolIssue(issue, labels));
+      }
+    }
+    return result;
+  }
+
+  async function closingReferences(number: number): Promise<ClosingReferences | null> {
+    const body = await api(run, [
+      "graphql",
+      "-f",
+      `query=${closingPullRequestsQuery}`,
+      "-f",
+      `owner=${owner}`,
+      "-f",
+      `name=${name}`,
+      "-F",
+      `number=${number}`,
+    ]);
+    const message = "Unexpected GitHub closing reference response";
+    const parsed = decode(body, isRecord, message);
+    const data = parsed["data"];
+    const repository = isRecord(data) ? data["repository"] : undefined;
+    if (!isRecord(repository)) throw new PoolError(message);
+    const issue = repository["issue"];
+    if (issue === null) return null;
+    if (!isRecord(issue) || !isString(issue["state"])) throw new PoolError(message);
+    const refs = issue["closedByPullRequestsReferences"];
+    const nodes = isRecord(refs) ? refs["nodes"] : undefined;
+    if (!isArrayOf((node): node is { state: string } => isRecord(node) && isString(node["state"]))(nodes)) {
+      throw new PoolError(message);
+    }
+    return { state: issue["state"], nodes };
+  }
+
+  async function isAvailable(
+    number: number,
+    kind: "worker" | "approval",
+    availabilityOptions?: { readonly enrolledBySource?: boolean | undefined },
+  ): Promise<Availability> {
+    const issue = await getIssue(number);
+    if (issue.pull_request !== undefined) return unavailable("pull request");
+    if (issue.state !== "open") return unavailable("closed");
+    if (!isTrustedAuthor(issue.user?.id)) return unavailable("untrusted author");
+    const enrolled = issue.labels.some(({ name: label }) => labels.pool.includes(label)) ||
+      availabilityOptions?.enrolledBySource === true ||
+      (hasIntake && poolMarkerPattern.test(issue.body ?? ""));
+    if (!enrolled) return unavailable("not enrolled");
+    if (hasLabel(issue, labels.claim)) return unavailable("claimed");
+    if (issue.assignees.length > 0) return unavailable("assigned");
+    const approval = labels.approvalNeeded !== null && hasLabel(issue, labels.approvalNeeded);
+    if (kind === "approval" && !approval) return unavailable("approval label missing");
+    if (kind === "worker" && approval) return unavailable("awaiting approval");
+    if ((issue.issue_dependencies_summary?.blocked_by ?? 0) > 0) return unavailable("blocked", true);
+    if (kind === "approval") return { available: true, blocked: false, reason: "available" };
+
+    const references = await closingReferences(number);
+    if ((references?.nodes ?? []).some((pr) => pr.state === "OPEN")) {
+      return unavailable("open closing pull request");
+    }
+    const head = encodeURIComponent(`${owner}:${workerBranchName(branchPrefix, number)}`);
+    const branchPulls = decode(
+      await api(run, [`${base()}/pulls?state=open&head=${head}&per_page=1`]),
+      Array.isArray,
+      "Unexpected GitHub pull request response",
+    );
+    if (branchPulls.length > 0) return unavailable("open worker branch pull request");
+    return { available: true, blocked: false, reason: "available" };
+  }
+
+  async function hasOpenBlockers(number: number): Promise<boolean> {
+    const issue = await getIssue(number);
+    return issue.state === "open" && (issue.issue_dependencies_summary?.blocked_by ?? 0) > 0;
+  }
+
+  async function approvalRequestEvent(number: number): Promise<number | null> {
+    if (labels.approvalNeeded === null) throw new PoolError("Approval workflow is not enabled");
+    const events = await pages(`${base()}/issues/${number}/events?per_page=100`, isLabelEvent);
+    const event = events.findLast((item) => item.event === "labeled" && item.label?.name === labels.approvalNeeded);
+    return event?.id ?? null;
+  }
+
+  const claimLabelExists = async () =>
+    (await pages(`${base()}/labels?per_page=100`, isLabel)).some(({ name: label }) => label === labels.claim);
+
+  let claimLabelReady: Promise<void> | null = null;
+  function ensureClaimLabel(): Promise<void> {
+    claimLabelReady ??= (async () => {
+      if (await claimLabelExists()) return;
+      try {
+        await api(run, [
+          "--method",
+          "POST",
+          `${base()}/labels`,
+          "-f",
+          `name=${labels.claim}`,
+          "-f",
+          `color=${labels.claimColor}`,
+          "-f",
+          `description=${labels.claimDescription}`,
+        ]);
+      } catch (error) {
+        // Another run may have created it concurrently.
+        if (!(await claimLabelExists())) throw error;
+      }
+    })().catch((error: unknown) => {
+      claimLabelReady = null;
+      throw error;
+    });
+    return claimLabelReady;
+  }
+
+  async function addLabel(number: number, label: string): Promise<void> {
+    const updated = decode(
+      await api(run, ["--method", "POST", `${base()}/issues/${number}/labels`, "-f", `labels[]=${label}`]),
+      isArrayOf(isLabel),
+      "Unexpected GitHub label response",
+    );
+    if (!updated.some(({ name: current }) => current === label)) {
+      throw new PoolError(`GitHub did not confirm the ${label} label`);
+    }
+  }
+
+  async function removeLabel(number: number, label: string): Promise<void> {
+    if (!hasLabel(await getIssue(number), label)) return;
+    try {
+      await api(run, ["--method", "DELETE", `${base()}/issues/${number}/labels/${encodeURIComponent(label)}`]);
+    } catch (error) {
+      // A 404 (already removed) is indistinguishable from other failures here; re-check.
+      if (hasLabel(await getIssue(number), label)) throw error;
+    }
+  }
+
+  async function comment(number: number, body: string): Promise<void> {
+    await api(
+      run,
+      ["--method", "POST", `${base()}/issues/${number}/comments`, "--input", "-"],
+      JSON.stringify({ body }),
+    );
+  }
+
+  async function trustedComments(number: number, includeOwn: boolean): Promise<RestComment[]> {
+    const rows = await pages(`${base()}/issues/${number}/comments?per_page=100`, isComment);
+    return rows.filter((row) => includeOwn ? isTrustedCommenter(row.user?.id) : isTrustedAuthor(row.user?.id));
+  }
+
+  async function hasComment(number: number, marker: string): Promise<boolean> {
+    return (await trustedComments(number, true)).some(({ body }) => (body ?? "").includes(marker));
+  }
+
+  async function createIssue(input: {
+    readonly title: string;
+    readonly body: string;
+    readonly labels: ReadonlyArray<string>;
+  }): Promise<PoolIssue> {
+    const payload: Record<string, unknown> = { title: input.title, body: input.body };
+    if (input.labels.length > 0) payload["labels"] = [...input.labels];
+    const created = decode(
+      await api(run, ["--method", "POST", `${base()}/issues`, "--input", "-"], JSON.stringify(payload)),
+      isIssue,
+      "Unexpected GitHub issue response",
+    );
+    if (config.reporterId !== undefined && created.user?.id !== config.reporterId) {
+      throw new PoolError("Created issue did not have the authenticated author");
+    }
+    if ((created.body ?? "") !== input.body) {
+      throw new PoolError("Created issue did not retain the pool source marker");
+    }
+    return toPoolIssue(created, labels);
+  }
+
+  async function findIssueWithMarkers(markers: ReadonlyArray<string>): Promise<PoolIssue | null> {
+    if (markers.length === 0) return null;
+    const recent = decode(
+      await api(run, [`${base()}/issues?state=all&sort=created&direction=desc&per_page=${recentIssueWindow}`]),
+      isArrayOf(isIssue),
+      "Unexpected GitHub issue response",
+    );
+    const author = config.reporterId;
+    const found = recent.find((issue) =>
+      issue.pull_request === undefined &&
+      (author === undefined ? isTrustedCommenter(issue.user?.id) : issue.user?.id === author) &&
+      markers.every((marker) => (issue.body ?? "").includes(marker))
+    );
+    return found === undefined ? null : toPoolIssue(found, labels);
+  }
+
+  async function hasClosedWork(number: number): Promise<boolean> {
+    const issue = await closingReferences(number);
+    if (issue?.state !== "CLOSED") return false;
+    return issue.nodes.some((pr) => pr.state === "MERGED");
+  }
+
+  async function suppressesRecurrence(number: number): Promise<boolean> {
+    const comments = await trustedComments(number, false);
+    return comments.some(({ body }) => suppressionMarkers.some((marker) => (body ?? "").includes(marker)));
+  }
 
   return {
-    list: Effect.gen(function* () {
-      if (hasIntake) {
-        const all = yield* pages(`${base}/issues?state=all&per_page=100`, RestIssueSchema);
-        return all
-          .filter((issue) => issue.pull_request === undefined && isTrustedAuthor(issue.user?.id))
-          .map((issue) => toTrackedIssue(issue, labels));
-      }
-
-      const seen = new Set<number>();
-      const result: TrackedIssue[] = [];
-      // Parked issues are listed too, so a pool whose only pool label was the
-      // removed approval label can still reconcile a manual override.
-      const listed = labels.awaitingApproval === null ? labels.pool : [...labels.pool, labels.awaitingApproval];
-      for (const label of listed) {
-        const issues = yield* pages(
-          `${base}/issues?state=open&labels=${encodeURIComponent(label)}&per_page=100`,
-          RestIssueSchema,
-        );
-        for (const issue of issues) {
-          if (issue.pull_request !== undefined || issue.state !== "open") continue;
-          if (!isTrustedAuthor(issue.user?.id)) continue;
-          if (seen.has(issue.number)) continue;
-          seen.add(issue.number);
-          result.push(toTrackedIssue(issue, labels));
-        }
-      }
-      return result;
-    }),
-
+    resolveRepository,
+    verifyProjectOrigin,
+    listIssues,
+    readIssue: async (number) => toPoolIssue(await getIssue(number), labels),
+    isAvailable,
+    hasOpenBlockers,
+    approvalRequestEvent,
     ensureClaimLabel,
-
-    isAvailable: Effect.fn("IssuePool.isIssueAvailable")(function* (
-      number: number,
-      approval: boolean,
-      enrolled = false,
-      claimed = false,
-    ) {
-      const issue = yield* getIssue(number);
-      if (
-        !isEligiblePoolIssue(issue, enrolled) ||
-        (labels.awaitingApproval !== null && hasLabel(issue, labels.awaitingApproval)) ||
-        hasLabel(issue, labels.claim) !== claimed ||
-        issue.assignees.length > 0
-      ) {
-        return false;
-      }
-
-      const hasApprovalLabel =
-        labels.approvalNeeded !== null && hasLabel(issue, labels.approvalNeeded);
-      if (hasApprovalLabel !== approval) return false;
-      if ((issue.issue_dependencies_summary?.blocked_by ?? 0) > 0) return "blocked" as const;
-      if (approval || claimed) return true;
-
-      const references = yield* api(run, [
-        "graphql",
-        "-f",
-        `query=${closingPullRequestsQuery}`,
-        "-f",
-        `owner=${owner}`,
-        "-f",
-        `name=${name}`,
-        "-F",
-        `number=${number}`,
-      ]).pipe(Effect.flatMap(decodeClosingReferences));
-
-      const closingNodes =
-        references.data.repository.issue?.closedByPullRequestsReferences.nodes ?? [];
-      if (closingNodes.some((pr) => pr.state === "OPEN")) return false;
-
-      const head = encodeURIComponent(`${owner}:${workerBranchName(branchPrefix, number)}`);
-      const branchPRs = yield* api(run, [`${base}/pulls?state=open&head=${head}&per_page=1`]).pipe(
-        Effect.flatMap(decodePullRequests),
-      );
-      return branchPRs.length === 0;
-    }),
-
-    hasOpenBlockers: (number: number) =>
-      getIssue(number).pipe(
-        Effect.map((issue) =>
-          issue.state === "open" && (issue.issue_dependencies_summary?.blocked_by ?? 0) > 0),
-      ),
-
-    claim: Effect.fn("IssuePool.claimIssue")(function* (number: number) {
-      const updated = yield* addLabel(number, labels.claim);
-      if (!Arr.some(updated, ({ name: labelName }) => labelName === labels.claim)) {
-        return yield* PoolError.make({ message: "GitHub did not confirm the issue claim label" });
-      }
-      const blockedByApproval = Arr.some(
-        updated,
-        ({ name: labelName }) =>
-          (labels.approvalNeeded !== null && labelName === labels.approvalNeeded) ||
-          (labels.awaitingApproval !== null && labelName === labels.awaitingApproval),
-      );
-      return !blockedByApproval;
-    }),
-
-    releaseClaim: Effect.fn("IssuePool.releaseIssueClaim")(function* (number: number) {
-      const issue = yield* api(run, [`${base}/issues/${number}`]).pipe(Effect.flatMap(decodeIssue));
-      if (!hasLabel(issue, labels.claim)) return;
-      yield* deleteLabel(number, labels.claim);
-    }),
-
-    comment: (number: number, body: string) =>
-      api(
-        run,
-        ["--method", "POST", `${base}/issues/${number}/comments`, "--input", "-"],
-        JSON.stringify({ body }),
-      ).pipe(Effect.asVoid),
-
-    file: Effect.fn("IssuePool.fileIssue")(function* (
-      title: string,
-      body: string,
-      issueLabels?: ReadonlyArray<string>,
-    ) {
-      const payload: Record<string, unknown> = { title, body };
-      if (issueLabels !== undefined && issueLabels.length > 0) {
-        payload["labels"] = [...issueLabels];
-      }
-      const created = yield* api(
-        run,
-        ["--method", "POST", `${base}/issues`, "--input", "-"],
-        JSON.stringify(payload),
-      ).pipe(Effect.flatMap(decodeIssue));
-      if (config.reporterId !== undefined && created.user?.id !== config.reporterId) {
-        return yield* PoolError.make({
-          message: "Created issue did not have the authenticated author",
-        });
-      }
-      if ((created.body ?? "") !== body) {
-        return yield* PoolError.make({
-          message: "Created issue did not retain the pool source marker",
-        });
-      }
-      return toTrackedIssue(created, labels);
-    }),
-
-    hasClosedWork: Effect.fn("IssuePool.hasClosedWork")(function* (number: number) {
-      const references = yield* api(run, [
-        "graphql",
-        "-f",
-        `query=${closingPullRequestsQuery}`,
-        "-f",
-        `owner=${owner}`,
-        "-f",
-        `name=${name}`,
-        "-F",
-        `number=${number}`,
-      ]).pipe(Effect.flatMap(decodeClosingReferences));
-      const issue = references.data.repository.issue;
-      if (issue?.state !== "CLOSED") return false;
-      return issue.closedByPullRequestsReferences.nodes.some((pr) => pr.state === "MERGED");
-    }),
-
-    suppressesRecurrence: Effect.fn("IssuePool.suppressesRecurrence")(function* (number: number) {
-      const comments = yield* issueComments(number);
-      return comments.some(({ body }) =>
-        suppressionMarkers.some((marker) => (body ?? "").includes(marker)),
-      );
-    }),
-
-    appendEvidence: Effect.fn("IssuePool.appendEvidence")(function* (
-      issue: TrackedIssue,
-      items: ReadonlyArray<AppendEvidence>,
-    ) {
-      if (items.length === 0) return;
-      const comments = yield* issueComments(issue.number, true);
-      const known = [issue.body, ...comments.map(({ body }) => body ?? "")];
-      const unseen = items.filter((item) => !known.some((text) => text.includes(item.marker)));
-      if (unseen.length === 0) return;
-      const body = unseen.map((item) => `${item.body}\n${item.marker}`).join("\n");
-      yield* api(
-        run,
-        ["--method", "POST", `${base}/issues/${issue.number}/comments`, "--input", "-"],
-        JSON.stringify({ body }),
-      ).pipe(Effect.asVoid);
-    }),
-
-    approvalRequest,
-
-    approvalRemoval,
-
-    parkApproval: Effect.fn("IssuePool.parkApproval")(function* (number: number, event: number) {
-      if (labels.awaitingApproval === null) return "superseded" as const;
-      const current = yield* parkingState(number, event);
-      if (current === "superseded-park") return "superseded" as const;
-      if (current === "open") yield* addLabel(number, labels.awaitingApproval);
-      const confirmed = current === "open" ? yield* parkingState(number, event) : current;
-      if (confirmed === "superseded-park") {
-        yield* deleteLabel(number, labels.awaitingApproval);
-        return "superseded" as const;
-      }
-      if (confirmed === "parked" || confirmed === "superseded") return confirmed;
-      return "pending" as const;
-    }),
-
-    releaseApproval: Effect.fn("IssuePool.releaseApproval")(function* (
-      number: number,
-      event: number,
-      parked = false,
-    ) {
-      if (labels.approvalNeeded === null || labels.released === null) return;
-      if (!(yield* currentApproval(number, event, parked))) return;
-      const updated = yield* addLabel(number, labels.released);
-      if (!Arr.some(updated, ({ name: labelName }) => labelName === labels.released)) {
-        return yield* PoolError.make({
-          message: `GitHub did not confirm the ${labels.released} label`,
-        });
-      }
-      if (!(yield* currentApproval(number, event, parked))) return;
-      yield* deleteLabel(number, labels.approvalNeeded);
-    }),
-
-    clearSupersededParking: Effect.fn("IssuePool.clearSupersededParking")(function* (
-      number: number,
-      event: number,
-    ) {
-      if (labels.approvalNeeded === null || labels.awaitingApproval === null) return;
-      const issue = yield* api(run, [`${base}/issues/${number}`]).pipe(Effect.flatMap(decodeIssue));
-      if (
-        issue.state !== "open" ||
-        !hasLabel(issue, labels.approvalNeeded) ||
-        !hasLabel(issue, labels.awaitingApproval) ||
-        (yield* approvalRequest(number)) !== event
-      ) {
-        return;
-      }
-      yield* deleteLabel(number, labels.awaitingApproval);
-    }),
-
-    clearParking: Effect.fn("IssuePool.clearParking")(function* (number: number) {
-      if (labels.approvalNeeded === null || labels.awaitingApproval === null) return;
-      const issue = yield* api(run, [`${base}/issues/${number}`]).pipe(Effect.flatMap(decodeIssue));
-      if (hasLabel(issue, labels.approvalNeeded) || !hasLabel(issue, labels.awaitingApproval)) {
-        return;
-      }
-      yield* deleteLabel(number, labels.awaitingApproval);
-    }),
-  } satisfies IssueTrackerShape;
-});
+    addLabel,
+    removeLabel,
+    comment,
+    hasComment,
+    createIssue,
+    findIssueWithMarkers,
+    hasClosedWork,
+    suppressesRecurrence,
+  };
+}

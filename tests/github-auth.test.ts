@@ -1,27 +1,21 @@
-import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { generateKeyPairSync, verify } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import * as BunServices from "@effect/platform-bun/BunServices";
-import * as ConfigProvider from "effect/ConfigProvider";
-import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
-import { childEnvironment, runCommand } from "../src/command";
-import { resolveRepository } from "../src/github";
+import { childEnvironment, createCommandRunner } from "../src/command.ts";
+import { isPoolError, PoolError } from "../src/errors.ts";
 import {
   type GitHubFetch,
   githubAppEnv,
+  isGitHubRepositorySlug,
+  readGitHubAppSettings,
   resolveGitHubAuth,
   signGitHubAppJwt,
   withGitHubAuth,
   withoutGitHubTokens,
-} from "../src/github-auth";
-import { approveEvent, runPool } from "../src/runner";
-import { IssueTracker, type IssueTrackerShape, WorkerRunner, type WorkerRunnerShape } from "../src/services";
-import { renderSystemdUnits } from "../src/systemd";
-import { type Command, type CommandOptions, definePool, type PoolConfig } from "../src/types";
+} from "../src/github-auth.ts";
+import type { Command, CommandOptions } from "../src/types.ts";
 
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
@@ -85,13 +79,22 @@ const appEnv = (extra: Record<string, string | undefined> = {}) => ({
   ...extra,
 });
 
-const noCommands: Command = ({ executable, args }) =>
-  Effect.die(new Error(`Unexpected command ${executable} ${args.join(" ")}`));
+const noCommands: Command = async ({ executable, args }) => {
+  throw new Error(`Unexpected command ${executable} ${args.join(" ")}`);
+};
 
-const failureMessage = async <A>(effect: Effect.Effect<A, unknown>) => {
-  const exit = await Effect.runPromiseExit(effect);
-  if (Exit.isSuccess(exit)) throw new Error("expected failure");
-  return JSON.stringify(exit.cause);
+/** Awaits an expected failure, requires a PoolError, and serializes everything it would expose. */
+const failureMessage = async (promise: Promise<unknown>) => {
+  let error: unknown;
+  try {
+    await promise;
+  } catch (cause) {
+    error = cause;
+  }
+  if (error === undefined) throw new Error("expected failure");
+  expect(isPoolError(error)).toBe(true);
+  const failure = error as PoolError;
+  return JSON.stringify({ message: failure.message, cause: String(failure.cause), stack: failure.stack });
 };
 
 describe("GitHub App JWT", () => {
@@ -110,10 +113,8 @@ describe("GitHub App JWT", () => {
 describe("resolveGitHubAuth in App mode", () => {
   test("mints an installation token and resolves the bot actor", async () => {
     const github = fakeGitHub();
-    const auth = await Effect.runPromise(
-      resolveGitHubAuth({ env: appEnv(), run: noCommands, fetch: github.fetch, now: () => now }),
-    );
-    expect(auth).toEqual({ mode: "app", env: { GH_TOKEN: installationToken }, actor: bot });
+    const auth = await resolveGitHubAuth({ env: appEnv(), run: noCommands, fetch: github.fetch, now: () => now });
+    expect(auth).toEqual({ mode: "app", env: { GH_TOKEN: installationToken }, actor: bot, expiresAt: "2026-01-01T13:00:00Z" });
     expect(github.calls.map((call) => `${call.method} ${call.url}`)).toEqual([
       "POST https://api.github.com/app/installations/77/access_tokens",
       "GET https://api.github.com/app",
@@ -132,16 +133,14 @@ describe("resolveGitHubAuth in App mode", () => {
 
   test("resolves the installation for the repository when no installation ID is set", async () => {
     const github = fakeGitHub();
-    const auth = await Effect.runPromise(
-      resolveGitHubAuth({
-        env: appEnv({ [githubAppEnv.installationId]: undefined }),
-        run: noCommands,
-        repo: "Acme/App",
-        fetch: github.fetch,
-        now: () => now,
-      }),
-    );
-    expect(auth).toEqual({ mode: "app", env: { GH_TOKEN: installationToken }, actor: bot });
+    const auth = await resolveGitHubAuth({
+      env: appEnv({ [githubAppEnv.installationId]: undefined }),
+      run: noCommands,
+      repo: "Acme/App",
+      fetch: github.fetch,
+      now: () => now,
+    });
+    expect(auth).toEqual({ mode: "app", env: { GH_TOKEN: installationToken }, actor: bot, expiresAt: "2026-01-01T13:00:00Z" });
     expect(github.calls.map((call) => `${call.method} ${call.url}`)).toEqual([
       "GET https://api.github.com/repos/Acme/App/installation",
       "POST https://api.github.com/app/installations/77/access_tokens",
@@ -160,9 +159,7 @@ describe("resolveGitHubAuth in App mode", () => {
     const github = fakeGitHub({
       status: { "GET https://api.github.com/repos/Acme/App/installation": 500 },
     });
-    const auth = await Effect.runPromise(
-      resolveGitHubAuth({ env: appEnv(), run: noCommands, repo: "Acme/App", fetch: github.fetch }),
-    );
+    const auth = await resolveGitHubAuth({ env: appEnv(), run: noCommands, repo: "Acme/App", fetch: github.fetch });
     expect(auth.actor).toEqual(bot);
     expect(github.calls.map((call) => call.url)).not.toContain(
       "https://api.github.com/repos/Acme/App/installation",
@@ -213,13 +210,11 @@ describe("resolveGitHubAuth in App mode", () => {
 
   test("accepts an inline key with literal \\n escapes", async () => {
     const github = fakeGitHub();
-    const auth = await Effect.runPromise(
-      resolveGitHubAuth({
-        env: appEnv({ [githubAppEnv.privateKey]: pem.replaceAll("\n", "\\n") }),
-        run: noCommands,
-        fetch: github.fetch,
-      }),
-    );
+    const auth = await resolveGitHubAuth({
+      env: appEnv({ [githubAppEnv.privateKey]: pem.replaceAll("\n", "\\n") }),
+      run: noCommands,
+      fetch: github.fetch,
+    });
     expect(auth.actor).toEqual(bot);
   });
 
@@ -229,9 +224,7 @@ describe("resolveGitHubAuth in App mode", () => {
     writeFileSync(keyPath, pem);
     chmodSync(keyPath, 0o600);
     const env = appEnv({ [githubAppEnv.privateKey]: undefined, [githubAppEnv.privateKeyFile]: keyPath });
-    const ok = await Effect.runPromise(
-      resolveGitHubAuth({ env, run: noCommands, fetch: fakeGitHub().fetch }),
-    );
+    const ok = await resolveGitHubAuth({ env, run: noCommands, fetch: fakeGitHub().fetch });
     expect(ok.mode).toBe("app");
 
     chmodSync(keyPath, 0o640);
@@ -308,21 +301,16 @@ describe("resolveGitHubAuth configuration", () => {
 describe("resolveGitHubAuth in ambient mode", () => {
   test("uses gh api user only when the actor is requested", async () => {
     const calls: CommandOptions[] = [];
-    const run: Command = (options) =>
-      Effect.sync(() => {
-        calls.push(options);
-        return JSON.stringify({ id: 7, login: "filip", type: "User", name: "ignored" });
-      });
+    const run: Command = async (options) => {
+      calls.push(options);
+      return JSON.stringify({ id: 7, login: "filip", type: "User", name: "ignored" });
+    };
     const github = fakeGitHub();
-    const lazy = await Effect.runPromise(
-      resolveGitHubAuth({ env: { GH_TOKEN: "gho_x", [githubAppEnv.appId]: "" }, run, fetch: github.fetch }),
-    );
+    const lazy = await resolveGitHubAuth({ env: { GH_TOKEN: "gho_x", [githubAppEnv.appId]: "" }, run, fetch: github.fetch });
     expect(lazy).toEqual({ mode: "ambient", env: {}, actor: null });
     expect(calls).toEqual([]);
 
-    const eager = await Effect.runPromise(
-      resolveGitHubAuth({ env: {}, run, fetch: github.fetch, resolveActor: true }),
-    );
+    const eager = await resolveGitHubAuth({ env: {}, run, fetch: github.fetch, resolveActor: true });
     expect(eager).toEqual({ mode: "ambient", env: {}, actor: { id: 7, login: "filip", type: "User" } });
     expect(calls.map((c) => [c.executable, ...c.args])).toEqual([
       ["gh", "api", "--hostname", "github.com", "user"],
@@ -334,12 +322,12 @@ describe("resolveGitHubAuth in ambient mode", () => {
 describe("withGitHubAuth", () => {
   test("adds the auth environment to gh only", async () => {
     const calls: CommandOptions[] = [];
-    const run: Command = (options) => Effect.sync(() => (calls.push(options), ""));
+    const run: Command = async (options) => (calls.push(options), "");
     const wrapped = withGitHubAuth(run, { GH_TOKEN: installationToken });
-    await Effect.runPromise(wrapped({ executable: "gh", args: ["api", "x"], env: { GH_TOKEN: "other", A: "1" } }));
-    await Effect.runPromise(wrapped({ executable: "/usr/bin/gh", args: ["api", "y"] }));
-    await Effect.runPromise(wrapped({ executable: "git", args: ["status"] }));
-    await Effect.runPromise(wrapped({ executable: "t3", args: ["thread"], env: { B: "2" } }));
+    await wrapped({ executable: "gh", args: ["api", "x"], env: { GH_TOKEN: "other", A: "1" } });
+    await wrapped({ executable: "/usr/bin/gh", args: ["api", "y"] });
+    await wrapped({ executable: "git", args: ["status"] });
+    await wrapped({ executable: "t3", args: ["thread"], env: { B: "2" } });
     expect(calls.map((c) => c.env)).toEqual([
       { GH_TOKEN: installationToken, A: "1" },
       { GH_TOKEN: installationToken },
@@ -351,8 +339,8 @@ describe("withGitHubAuth", () => {
 
   test("withoutGitHubTokens removes ambient tokens from every command", async () => {
     const calls: CommandOptions[] = [];
-    const run: Command = (options) => Effect.sync(() => (calls.push(options), ""));
-    await Effect.runPromise(withoutGitHubTokens(run)({ executable: "t3", args: [], env: { A: "1" } }));
+    const run: Command = async (options) => (calls.push(options), "");
+    await withoutGitHubTokens(run)({ executable: "t3", args: [], env: { A: "1" } });
     expect(calls[0]?.env).toEqual({ A: "1", GH_TOKEN: undefined, GITHUB_TOKEN: undefined });
   });
 });
@@ -366,13 +354,15 @@ describe("child process environment", () => {
     expect(env).toEqual({ PATH: "/bin", GH_TOKEN: "gho_x", GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0", B: "2" });
   });
 
-  test("runCommand never hands App credentials to a spawned child", async () => {
+  test("the command runner never hands App credentials to a spawned child", async () => {
     const saved = { ...process.env };
     try {
       Object.assign(process.env, appEnv(), { [githubAppEnv.privateKeyFile]: "/k.pem", GH_TOKEN: "gho_ambient" });
-      const out = await Effect.runPromise(
-        runCommand({ executable: "env", args: [], env: { GH_TOKEN: undefined, EXTRA: "1" } }),
-      );
+      const out = await createCommandRunner()({
+        executable: "env",
+        args: [],
+        env: { GH_TOKEN: undefined, EXTRA: "1" },
+      });
       expect(out).toContain("EXTRA=1");
       expect(out).not.toContain("ISSUE_POOL_GITHUB");
       expect(out).not.toContain("PRIVATE KEY");
@@ -384,278 +374,53 @@ describe("child process environment", () => {
   });
 });
 
-describe("resolveRepository reporterId", () => {
-  const run: Command = ({ executable, args }) =>
-    Effect.sync(() => {
-      if (executable === "gh" && args.includes("repos/Acme/App")) {
-        return JSON.stringify({ id: 1, full_name: "Acme/App", owner: { id: 2, type: "Organization" } });
-      }
-      throw new Error(`Unexpected command ${executable} ${args.join(" ")}`);
+describe("GitHub App settings and helpers", () => {
+  test("readGitHubAppSettings returns settings synchronously, null when unset, and throws PoolError", () => {
+    expect(readGitHubAppSettings({ GH_TOKEN: "gho_x" })).toBeNull();
+    expect(readGitHubAppSettings(appEnv({ [githubAppEnv.installationId]: " 77 " }))).toEqual({
+      appId: 12,
+      installationId: 77,
+      privateKey: { kind: "inline", pem },
     });
-
-  test("matches the resolved actor ID", async () => {
-    const repo = await Effect.runPromise(
-      resolveRepository({ run, slug: "Acme/App", reporterId: bot.id, authenticatedActorId: bot.id }),
-    );
-    expect(repo.id).toBe(1);
+    expect(
+      readGitHubAppSettings({ [githubAppEnv.appId]: "12", [githubAppEnv.privateKeyFile]: "/k.pem" }),
+    ).toEqual({ appId: 12, installationId: undefined, privateKey: { kind: "file", path: "/k.pem" } });
+    expect(() => readGitHubAppSettings({ [githubAppEnv.appId]: "12" })).toThrow(PoolError);
   });
 
-  test("rejects a different actor", async () => {
-    const message = await failureMessage(
-      resolveRepository({ run, slug: "Acme/App", reporterId: bot.id, authenticatedActorId: 7 }),
-    );
-    expect(message).toContain("does not match the configured reporterId");
+  test("isGitHubRepositorySlug accepts owner/name only", () => {
+    expect(isGitHubRepositorySlug("Acme/App")).toBe(true);
+    expect(isGitHubRepositorySlug("acme-co/my.repo_1")).toBe(true);
+    for (const slug of ["Acme", "Acme/App/x", "-acme/App", "Acme/..", "Acme/.", " Acme/App", "Acme/App\n"]) {
+      expect(isGitHubRepositorySlug(slug)).toBe(false);
+    }
   });
 
-  test("fails closed when no actor was resolved", async () => {
-    const message = await failureMessage(resolveRepository({ run, slug: "Acme/App", reporterId: bot.id }));
-    expect(message).toContain("authenticated GitHub actor was not resolved");
-  });
-
-  test("ignores the actor when reporterId is unset", async () => {
-    const repo = await Effect.runPromise(resolveRepository({ run, slug: "Acme/App" }));
-    expect(repo.full_name).toBe("Acme/App");
-  });
-});
-
-describe("runner GitHub authentication", () => {
-  const makeProject = () => {
-    const root = makeTempDir();
-    mkdirSync(join(root, "userdata"));
-    const db = new Database(join(root, "userdata", "statev2.sqlite"));
-    db.exec("CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, deleted_at TEXT, archived_at TEXT)");
-    db.query("INSERT INTO projection_projects VALUES ('project', ?, NULL, NULL)").run(root);
-    db.close();
-    return root;
-  };
-  const recordingRun = (calls: CommandOptions[]): Command => (options) =>
-    Effect.sync(() => {
-      calls.push(options);
-      const { executable, args } = options;
-      if (executable === "gh" && args.includes("repos/Acme/App")) {
-        return JSON.stringify({ id: 1, full_name: "Acme/App", owner: { id: 2, type: "Organization" } });
-      }
-      if (executable === "git" && args.includes("get-url")) return "git@github.com:Acme/App.git";
-      if (executable === "git" && args.includes("fetch")) return "";
-      if (executable === "t3") return "";
-      throw new Error(`Unexpected command ${executable} ${args.join(" ")}`);
+  test("omits expiresAt when the token response has none and reports fetch failures", async () => {
+    const github = fakeGitHub({
+      body: { "POST https://api.github.com/app/installations/77/access_tokens": JSON.stringify({ token: installationToken }) },
     });
-  const config = (extra: Partial<PoolConfig> = {}) =>
-    definePool({
-      repo: "Acme/App",
-      labels: ["planned"],
-      worker: { title: ({ issue }) => `#${issue}`, brief: () => "go" },
-      ...extra,
-    });
-  const provideHome = (root: string) =>
-    <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-      effect.pipe(
-        Effect.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ T3CODE_HOME: root }))),
-        Effect.provide(BunServices.layer),
-        Effect.scoped,
-      );
-  const unused = <T extends object>(name: string, members: Partial<T>) =>
-    new Proxy(members, {
-      get: (target, key) =>
-        key in target ? target[key as keyof T] : () => Effect.die(new Error(`${name}.${String(key)} called`)),
-    }) as T;
+    const auth = await resolveGitHubAuth({ env: appEnv(), run: noCommands, fetch: github.fetch });
+    expect(auth).toEqual({ mode: "app", env: { GH_TOKEN: installationToken }, actor: bot });
+    expect("expiresAt" in auth).toBe(false);
 
-  test("runPool gives the installation token to GitHub commands and collectors, not to git or T3", async () => {
-    const root = makeProject();
-    const calls: CommandOptions[] = [];
-    const github = fakeGitHub();
-    const result = await Effect.runPromise(
-      runPool({
-        apply: false,
-        projectPath: root,
-        config: config({
-          reporterId: bot.id,
-          intake: {
-            collectors: [
-              {
-                name: "probe",
-                collect: ({ run }) =>
-                  Effect.gen(function* () {
-                    yield* run({ executable: "gh", args: ["api", "--hostname", "github.com", "repos/Acme/App"] });
-                    yield* run({ executable: "t3", args: ["noop"] });
-                    return [];
-                  }),
-              },
-            ],
-          },
-        }),
-        env: appEnv({ GH_TOKEN: "gho_ambient" }),
-        fetch: github.fetch,
-        run: recordingRun(calls),
-      }).pipe(
-        Effect.provideService(IssueTracker, unused<IssueTrackerShape>("tracker", { list: Effect.succeed([]), ensureClaimLabel: Effect.void })),
-        Effect.provideService(WorkerRunner, unused<WorkerRunnerShape>("runner", {})),
-        provideHome(root),
-      ),
-    );
-    expect(result.repo).toBe("Acme/App");
-    expect(github.calls).toHaveLength(3);
-    const gh = calls.filter((c) => c.executable === "gh");
-    expect(gh.length).toBeGreaterThanOrEqual(2);
-    for (const call of gh) expect(call.env).toEqual({ GH_TOKEN: installationToken });
-    for (const call of calls.filter((c) => c.executable !== "gh")) expect(call.env).toBeUndefined();
-    expect(calls.some((c) => c.executable === "t3")).toBe(true);
-  });
-
-  test("approveEvent checks reporterId against the App bot", async () => {
-    const root = makeProject();
-    const statePath = join(root, "state", "pool.sqlite");
-    const approve = (reporterId: number) =>
-      approveEvent({
-        config: config({ reporterId }),
-        projectPath: root,
-        statePath,
-        eventId: 5,
-        env: appEnv(),
-        fetch: fakeGitHub().fetch,
-        run: recordingRun([]),
-      }).pipe(provideHome(root));
-    expect(await failureMessage(approve(bot.id + 1))).toContain("does not match the configured reporterId");
-    expect(await failureMessage(approve(bot.id))).toContain("not parked in this pool");
-  });
-
-  test("approveEvent resolves the App installation for the configured repository", async () => {
-    const root = makeProject();
-    const github = fakeGitHub();
-    const message = await failureMessage(
-      approveEvent({
-        config: config({ reporterId: bot.id }),
-        projectPath: root,
-        statePath: join(root, "state", "pool.sqlite"),
-        eventId: 5,
-        env: appEnv({ [githubAppEnv.installationId]: undefined }),
-        fetch: github.fetch,
-        run: recordingRun([]),
-      }).pipe(provideHome(root)),
-    );
-    expect(message).toContain("not parked in this pool");
-    expect(github.calls[0]?.url).toBe("https://api.github.com/repos/Acme/App/installation");
-  });
-
-  test("verifies a stale pre-rename origin through gh with the installation token", async () => {
-    const root = makeProject();
-    const calls: CommandOptions[] = [];
-    const base = recordingRun(calls);
-    const run: Command = (options) => {
-      const { executable, args } = options;
-      if (executable === "git" && args.includes("get-url")) {
-        return Effect.sync(() => (calls.push(options), "git@github.com:Acme/OldApp.git"));
-      }
-      if (executable === "gh" && args.includes("repos/Acme/OldApp")) {
-        return Effect.sync(() => {
-          calls.push(options);
-          if (options.env?.["GH_TOKEN"] !== installationToken) throw new Error("no credential");
-          return JSON.stringify({ id: 1, full_name: "Acme/App", owner: { id: 2, type: "Organization" } });
-        });
-      }
-      return base(options);
+    const broken: GitHubFetch = async () => {
+      throw new Error("socket hang up with secret detail");
     };
-    const message = await failureMessage(
-      approveEvent({
-        config: config(),
-        projectPath: root,
-        statePath: join(root, "state", "pool.sqlite"),
-        eventId: 5,
-        env: appEnv(),
-        fetch: fakeGitHub().fetch,
-        run,
-      }).pipe(provideHome(root)),
-    );
-    expect(message).toContain("not parked in this pool");
-    expect(calls.some((c) => c.args.includes("repos/Acme/OldApp"))).toBe(true);
-    expect(calls.filter((c) => c.executable === "git").every((c) => c.env === undefined)).toBe(true);
+    const message = await failureMessage(resolveGitHubAuth({ env: appEnv(), run: noCommands, fetch: broken }));
+    expect(message).toContain("GitHub API POST /app/installations/77/access_tokens failed to respond");
+    expect(message).not.toContain("secret detail");
+
+    const malformed = fakeGitHub({ body: { "GET https://api.github.com/app": JSON.stringify({ id: "12", slug: "acme-pool" }) } });
+    expect(
+      await failureMessage(resolveGitHubAuth({ env: appEnv(), run: noCommands, fetch: malformed.fetch })),
+    ).toContain("GitHub API GET /app returned an unexpected response");
   });
 
-  test("ambient mode resolves the actor when only trustedHumanActorIds is set", async () => {
-    const root = makeProject();
-    const calls: CommandOptions[] = [];
-    const base = recordingRun(calls);
-    const run: Command = (options) =>
-      options.executable === "gh" && options.args.at(-1) === "user"
-        ? Effect.sync(() => (calls.push(options), JSON.stringify({ id: 7, login: "filip", type: "User" })))
-        : base(options);
-    await Effect.runPromise(
-      runPool({
-        apply: false,
-        projectPath: root,
-        config: config({
-          approval: { humanName: "Filip", trustedHumanActorIds: [9], brief: () => "approve" },
-        }),
-        env: {},
-        run,
-      }).pipe(
-        Effect.provideService(IssueTracker, unused<IssueTrackerShape>("tracker", { list: Effect.succeed([]), ensureClaimLabel: Effect.void })),
-        Effect.provideService(WorkerRunner, unused<WorkerRunnerShape>("runner", {})),
-        provideHome(root),
-      ),
-    );
-    expect(calls.filter((c) => c.args.at(-1) === "user")).toHaveLength(1);
+  test("github-auth imports neither effect nor Bun runtime APIs", () => {
+    const source = readFileSync(new URL("../src/github-auth.ts", import.meta.url), "utf8");
+    expect(source).not.toMatch(/from\s+["']effect/);
+    expect(source).not.toContain("bun:");
+    expect(source).not.toContain("Bun.spawn");
   });
-
-  test("ambient mode resolves the actor with gh api user when reporterId is set", async () => {
-    const root = makeProject();
-    const calls: CommandOptions[] = [];
-    const base = recordingRun(calls);
-    const run: Command = (options) =>
-      options.executable === "gh" && options.args.at(-1) === "user"
-        ? Effect.sync(() => (calls.push(options), JSON.stringify({ id: 7, login: "filip", type: "User" })))
-        : base(options);
-    const message = await failureMessage(
-      approveEvent({
-        config: config({ reporterId: 8 }),
-        projectPath: root,
-        statePath: join(root, "state", "pool.sqlite"),
-        eventId: 5,
-        env: {},
-        run,
-      }).pipe(provideHome(root)),
-    );
-    expect(message).toContain("does not match the configured reporterId");
-    expect(calls[0]?.args).toEqual(["api", "--hostname", "github.com", "user"]);
-    expect(calls.every((c) => c.env === undefined)).toBe(true);
-  });
-});
-
-describe("systemd EnvironmentFile", () => {
-  const config = (environmentFile?: string) =>
-    definePool({
-      repo: "Acme/App",
-      labels: ["planned"],
-      worker: { title: ({ issue }) => `#${issue}`, brief: () => "go" },
-      systemd: { serviceName: "acme-issue-pool", ...(environmentFile === undefined ? {} : { environmentFile }) },
-    });
-
-  test("renders EnvironmentFile from config", () => {
-    const units = renderSystemdUnits(config("/etc/issue-pool/acme 100%.env"), { projectRoot: "/srv/acme" });
-    expect(units.serviceContent).toContain("\nEnvironmentFile=/etc/issue-pool/acme 100%%.env\n");
-    expect(units.serviceContent).not.toContain("EnvironmentFile=-");
-  });
-
-  test("the option overrides the config path", () => {
-    const units = renderSystemdUnits(config("/etc/issue-pool/config.env"), {
-      projectRoot: "/srv/acme",
-      environmentFile: "/run/secrets/acme.env",
-    });
-    expect(units.serviceContent).toContain("\nEnvironmentFile=/run/secrets/acme.env\n");
-    expect(units.serviceContent).not.toContain("config.env");
-  });
-
-  test("omits EnvironmentFile when unset", () => {
-    const units = renderSystemdUnits(config(), { projectRoot: "/srv/acme" });
-    expect(units.serviceContent).not.toContain("EnvironmentFile");
-  });
-
-  test.each(["relative.env", "-/etc/acme.env", "/etc/acme.env\nExecStartPre=/bin/sh", "/etc/acme.env ", "/etc/acme.env\\"])(
-    "rejects unsafe path %j",
-    (path) => {
-      expect(() => renderSystemdUnits(config(), { projectRoot: "/srv/acme", environmentFile: path })).toThrow(
-        "systemd environment file must be an absolute path",
-      );
-    },
-  );
 });

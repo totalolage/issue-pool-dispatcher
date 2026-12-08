@@ -3,4 +3,3 @@ node_modules/
 *.sqlite-wal
 *.sqlite-shm
 *.lock
-dist/

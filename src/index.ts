@@ -1,107 +1,65 @@
-export { alwaysAdmit, createAdmissionControl, readThreshold } from "./admission";
+// Public API. Loaded by T3 Code workflow files under Node: no `effect` or `bun:*` imports anywhere below.
+export * from "./types.ts";
+export type * from "./tracker.ts";
+export { failureReason, isPoolError, PoolError } from "./errors.ts";
 export {
-  type GitHubActionAnnotation,
-  type GitHubActionsCollectorOptions,
-  githubActionsCollector,
-  type ParsedActionAnnotation,
-} from "./collectors/github-actions";
-export { type PostHogCollectorOptions, posthogCollector } from "./collectors/posthog";
-export { type VercelCollectorOptions, vercelCollector } from "./collectors/vercel";
-export { runCommand } from "./command";
-export { feedbackCommentIds, findCoveredIssues, groupIssues } from "./dedup";
-export { type PassOptions, runPass } from "./engine";
-export { failureReason, PoolError } from "./errors";
+  childEnvironment,
+  createCommandRunner,
+  defaultCommandTimeoutMs,
+  type Environment,
+  expandHome,
+  parseEnvFile,
+  poolEnvironment,
+} from "./command.ts";
 export {
-  createGitHubTracker,
-  isGitHubRepositorySlug,
-  resolveRepository,
-  verifyProjectOrigin,
-} from "./github";
+  type AdmissionDecision,
+  checkHostAdmission,
+  decideAdmission,
+  defaultDiskPath,
+  type HostMeasurements,
+  type HostProbe,
+  nodeHostProbe,
+  readAvailableDiskMiB,
+  readAvailableMemoryMiB,
+  readLoadPercent,
+} from "./admission.ts";
+export {
+  activeStatuses,
+  approvalVerdictGuide,
+  normalizeSignals,
+  type PoolWorkflowNames,
+  poolWorkflowNames,
+  type RegisteredPoolWorkflows,
+  registerPoolWorkflows,
+  type RegisterOptions,
+  runKeys,
+  validatePoolConfig,
+  type WorkflowGlobals,
+} from "./workflows.ts";
+export { createServicesFactory, defaultServices, type PoolServices, type ServicesFactory } from "./runtime.ts";
+export { defaultWorkflowsDir, renderWorkflowFile, type RenderWorkflowOptions, resolveDispatcherEntry } from "./render.ts";
+export { createIssueTracker } from "./github.ts";
+export { planDispatch, planIntake, sourceMarker } from "./planning.ts";
 export {
   type GitHubActor,
   type GitHubAppSettings,
   type GitHubAuth,
-  type GitHubAuthEnv,
-  type GitHubFetch,
-  type GitHubPrivateKeySource,
   githubAppEnv,
-  type ReadPrivateKeyFile,
+  isGitHubRepositorySlug,
   readGitHubAppSettings,
   readPrivateKeyFile,
   resolveAmbientActor,
   resolveGitHubAuth,
   signGitHubAppJwt,
   withGitHubAuth,
-} from "./github-auth";
-export { acquireStateLock } from "./lock";
+  withoutGitHubTokens,
+} from "./github-auth.ts";
+export { posthogCollector, type PostHogCollectorOptions } from "./collectors/posthog.ts";
+export { vercelCollector, type VercelCollectorOptions } from "./collectors/vercel.ts";
 export {
-  approvalBranchName,
-  approvalTokens,
-  branchForSlot,
-  defaultSuppressionMarkers,
-  type ParsedBriefEnvelope,
-  parseBriefEnvelope,
-  sourceMarker,
-  workerBranchName,
-  wrapApprovalBrief,
-  wrapWorkerBrief,
-} from "./protocol";
-export {
-  approveEvent,
-  type GitHubAuthOptions,
-  type PoolStatusReport,
-  readPoolStatus,
-  runPool,
-  type RunPoolOptions,
-  type RunPoolOutput,
-} from "./runner";
-export {
-  AdmissionControl,
-  type AdmissionControlShape,
-  type LaunchReservation,
-  type ApprovalEvidence,
-  type ApprovalRemoval,
-  CommandRunner,
-  IssueTracker,
-  type IssueTrackerShape,
-  WorkerRunner,
-  type WorkerRunnerShape,
-} from "./services";
-export {
-  type Assignment,
-  type ManualOverride,
-  type OrphanObservation,
-  PoolStore,
-  type StoreStatus,
-} from "./store";
-export { renderSystemdUnits, type SystemdUnits } from "./systemd";
-export { activePoolWorkers, createT3Runner, resolveT3Project, type T3Project } from "./t3";
-export {
-  type AdmissionConfig,
-  type AdmissionLimits,
-  type AppendEvidence,
-  type ApprovalBriefContext,
-  type ApprovalConfig,
-  type ApprovalTokens,
-  type CollectorContext,
-  type Command,
-  type CommandOptions,
-  defaultAdmissionLimits,
-  definePool,
-  type IntakeConfig,
-  type OrphanedLaunch,
-  type OrphanNoticeContext,
-  type PassFailure,
-  type PassResult,
-  type PoolConfig,
-  type RepositoryInfo,
-  type ResolvedLabels,
-  resolveAdmissionLimits,
-  resolveLabels,
-  type Signal,
-  type SignalCollector,
-  type SystemdConfig,
-  type TrackedIssue,
-  type WorkerBriefContext,
-  type WorkerConfig,
-} from "./types";
+  type GitHubActionAnnotation,
+  githubActionsBotId,
+  githubActionsCollector,
+  type GitHubActionsCollectorOptions,
+  type ParsedActionAnnotation,
+} from "./collectors/github-actions.ts";
