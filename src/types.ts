@@ -1,12 +1,15 @@
-import type * as Effect from "effect/Effect";
-import type { PoolError } from "./errors";
+/**
+ * Config contract and shared data types. This module is loaded by T3 Code
+ * workflow files under Node's type stripping: keep it erasable TypeScript
+ * and never import `effect` at runtime.
+ */
 
 export interface RepositoryInfo {
   readonly id: number;
   readonly full_name: string;
   readonly owner: {
     readonly id: number;
-    readonly type?: string;
+    readonly type?: string | undefined;
   };
 }
 
@@ -14,11 +17,14 @@ export interface CommandOptions {
   readonly executable: string;
   readonly args: ReadonlyArray<string>;
   readonly input?: string | undefined;
+  /** Overrides on top of the runner's base environment; `undefined` removes a variable. */
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly timeoutMs?: number | undefined;
+  readonly cwd?: string | undefined;
 }
 
-export type Command = (options: CommandOptions) => Effect.Effect<string, PoolError>;
+/** Runs a command and resolves with its stdout, or rejects with a `PoolError`. */
+export type Command = (options: CommandOptions) => Promise<string>;
 
 export interface AppendEvidence {
   readonly marker: string;
@@ -32,8 +38,8 @@ export interface Signal {
   readonly evidence: string;
   readonly observedAt: string;
   readonly priority: "high" | "normal";
-  readonly legacyMarkers?: ReadonlyArray<string>;
-  readonly appendEvidence?: ReadonlyArray<AppendEvidence>;
+  readonly legacyMarkers?: ReadonlyArray<string> | undefined;
+  readonly appendEvidence?: ReadonlyArray<AppendEvidence> | undefined;
 }
 
 export interface CollectorContext {
@@ -44,68 +50,130 @@ export interface CollectorContext {
 
 export interface SignalCollector {
   readonly name: string;
-  readonly collect: (ctx: CollectorContext) => Effect.Effect<ReadonlyArray<Signal>, PoolError>;
-}
-
-export interface ApprovalTokens {
-  readonly councilConsensus: string;
-  readonly humanApproval: string;
-  readonly humanApproved: string;
+  readonly collect: (ctx: CollectorContext) => Promise<ReadonlyArray<Signal>>;
 }
 
 export interface WorkerBriefContext {
   readonly repo: RepositoryInfo;
   readonly issue: number;
+  readonly title: string;
+  readonly url: string;
+  /** Suggested branch name, `<branchPrefix>/issue-<n>`. */
   readonly branch: string;
 }
 
 export interface ApprovalBriefContext {
   readonly repo: RepositoryInfo;
   readonly issue: number;
-  readonly eventId: number;
-  readonly branch: string;
-  readonly tokens: ApprovalTokens;
+  readonly title: string;
+  readonly url: string;
   readonly humanName: string;
 }
 
-export interface OrphanNoticeContext {
-  readonly repo: RepositoryInfo;
-  readonly issue: number;
-  readonly slot: number;
-  readonly humanName: string;
+/** T3 agent model selection, passed through to `agent({ model })`. */
+export interface AgentModel {
+  readonly instanceId: string;
+  readonly model: string;
+  readonly options?: ReadonlyArray<{ readonly id: string; readonly value: unknown }> | undefined;
+}
+
+export type RuntimeMode = "full-access" | "auto" | "auto-accept-edits" | "approval-required";
+export type InteractionMode = "default" | "plan";
+
+export interface AgentSettings {
+  readonly model?: AgentModel | undefined;
+  readonly runtimeMode?: RuntimeMode | undefined;
+  readonly interactionMode?: InteractionMode | undefined;
+  /** Time limit per agent attempt, e.g. `"6 hours"`. */
+  readonly timeout?: string | undefined;
+  /** Idle grace period for agents that wait across turns, e.g. `"45 minutes"`. */
+  readonly quiet?: string | undefined;
+}
+
+export interface WorkflowConfig {
+  /** Workflow name prefix; registers `<name>-intake`, `<name>-approval`, `<name>-worker`. */
+  readonly name: string;
+  /** Intake interval for `every(...)`. Default `"5 minutes"`. */
+  readonly schedule?: string | undefined;
+  /** Workflow version. Raise it whenever the generated bodies change. Default 1. */
+  readonly version?: number | undefined;
 }
 
 export interface IntakeConfig {
-  readonly maxIssuesPerPass?: number;
-  readonly poolLabel?: string;
-  readonly suppressionMarkers?: ReadonlyArray<string>;
+  /** Issues filed per intake pass. Default 3. */
+  readonly maxIssuesPerPass?: number | undefined;
+  /** Label added to issues filed from signals. */
+  readonly poolLabel?: string | undefined;
+  readonly suppressionMarkers?: ReadonlyArray<string> | undefined;
   readonly collectors: ReadonlyArray<SignalCollector>;
 }
 
-export interface ApprovalConfig {
-  readonly label?: string;
-  readonly parkedLabel?: string;
-  readonly releasedLabel?: string;
-  readonly maxRetries?: number;
-  readonly minCouncilMembers?: number;
-  readonly humanName?: string;
-  /**
-   * GitHub user IDs whose manual removal of the approval label in the GitHub UI
-   * counts as an authoritative approval override. Each ID must belong to a human
-   * account that is distinct from the dispatcher's authenticated GitHub actor
-   * (for example a dedicated GitHub App bot). A pass fails closed when the
-   * dispatcher's own actor ID appears here, because then a label removal by the
-   * dispatcher could not be told apart from one by the human.
-   */
-  readonly trustedHumanActorIds?: ReadonlyArray<number>;
+export interface ApprovalConfig extends AgentSettings {
+  /** Label that requests an approval decision. Default `"approval-needed"`. */
+  readonly label?: string | undefined;
+  /** Label added once approved; it enrolls the issue for workers. Default `"planned"`. */
+  readonly releasedLabel?: string | undefined;
+  /** How briefs and questions address the approver. Default `"Maintainer"`. */
+  readonly humanName?: string | undefined;
+  /** How long the human approval question stays open. Default `"7 days"`. */
+  readonly timeout?: string | undefined;
   readonly brief: (ctx: ApprovalBriefContext) => string;
 }
 
-export interface WorkerConfig {
-  readonly title: (ctx: { readonly repo: RepositoryInfo; readonly issue: number }) => string;
+export interface WorkerConfig extends AgentSettings {
+  readonly title: (ctx: WorkerBriefContext) => string;
   readonly brief: (ctx: WorkerBriefContext) => string;
-  readonly orphanNotice?: (ctx: OrphanNoticeContext) => string;
-  readonly orphanGraceMs?: number;
+}
+
+export interface AdmissionConfig {
+  /** Concurrent worker and approval-decision agents. Default 2. */
+  readonly maxWorkers?: number | undefined;
+  readonly minMemoryMiB?: number | undefined;
+  readonly maxLoadPercent?: number | undefined;
+  readonly minDiskMiB?: number | undefined;
+  /** Path whose filesystem must keep `minDiskMiB` free. Default `~/.t3`. */
+  readonly diskPath?: string | undefined;
+  /** Durable sleep between admission checks. Default `"5 minutes"`. */
+  readonly retryDelay?: string | undefined;
+  /** Admission checks after the first before the run stops. Default 6. */
+  readonly maxRetries?: number | undefined;
+}
+
+export interface PoolConfig {
+  readonly repo: string;
+  readonly expectedRepoId?: number | undefined;
+  readonly expectedOwnerId?: number | undefined;
+  readonly expectedOwnerType?: "Organization" | "User" | undefined;
+  readonly reporterId?: number | undefined;
+  readonly trustedAuthors?: ReadonlyArray<number> | undefined;
+  readonly labels: ReadonlyArray<string>;
+  readonly priorityLabels?: ReadonlyArray<string> | undefined;
+  readonly claimLabel?: string | undefined;
+  readonly claimLabelColor?: string | undefined;
+  readonly claimLabelDescription?: string | undefined;
+  readonly baseBranch?: string | undefined;
+  readonly branchPrefix?: string | undefined;
+  /** `KEY=VALUE` file loaded into the environment of `gh` and collectors. */
+  readonly envFile?: string | undefined;
+  /** Directories prepended to `PATH`; `~/` and `%h/` expand to the home directory. */
+  readonly extraPath?: ReadonlyArray<string> | undefined;
+  readonly workflow: WorkflowConfig;
+  readonly intake?: IntakeConfig | undefined;
+  readonly approval?: ApprovalConfig | undefined;
+  readonly worker: WorkerConfig;
+  readonly admission?: AdmissionConfig | false | undefined;
+}
+
+export interface ResolvedLabels {
+  /** Every label that enrolls an issue: `labels`, approval, released and intake labels. */
+  readonly pool: ReadonlyArray<string>;
+  readonly priority: ReadonlyArray<string>;
+  readonly claim: string;
+  readonly claimColor: string;
+  readonly claimDescription: string;
+  readonly approvalNeeded: string | null;
+  readonly released: string | null;
+  readonly intakePool: string | null;
 }
 
 export interface AdmissionLimits {
@@ -113,127 +181,9 @@ export interface AdmissionLimits {
   readonly minMemoryMiB: number;
   readonly maxLoadPercent: number;
   readonly minDiskMiB: number;
-  readonly reservationMemoryMiB?: number | undefined;
-  readonly reservationLoadPercent?: number | undefined;
-  readonly reservationTtlSeconds?: number | undefined;
-  readonly reservationPath?: string | undefined;
-}
-
-export interface AdmissionConfig {
-  readonly maxWorkers?: number | undefined;
-  readonly minMemoryMiB?: number | undefined;
-  readonly maxLoadPercent?: number | undefined;
-  readonly minDiskMiB?: number | undefined;
-  readonly reservationMemoryMiB?: number | undefined;
-  readonly reservationLoadPercent?: number | undefined;
-  readonly reservationTtlSeconds?: number | undefined;
-  readonly reservationPath?: string | undefined;
-}
-
-export interface SystemdConfig {
-  readonly serviceName: string;
-  readonly description?: string;
-  readonly onCalendar?: string;
-  readonly timeoutStartSec?: string;
-  readonly configPath?: string;
-  readonly extraPath?: ReadonlyArray<string>;
-  /**
-   * Absolute path of a systemd `EnvironmentFile=` holding GitHub App credentials
-   * (or `GH_TOKEN`). Keep the file mode 0600. Secrets never belong in the pool
-   * config itself.
-   */
-  readonly environmentFile?: string;
-}
-
-export interface PoolConfig {
-  readonly repo: string;
-  readonly expectedRepoId?: number;
-  readonly expectedOwnerId?: number;
-  readonly expectedOwnerType?: "Organization" | "User";
-  readonly reporterId?: number;
-  readonly trustedAuthors?: ReadonlyArray<number>;
-  readonly labels: ReadonlyArray<string>;
-  readonly priorityLabels?: ReadonlyArray<string>;
-  readonly claimLabel?: string;
-  readonly claimLabelColor?: string;
-  readonly claimLabelDescription?: string;
-  readonly baseBranch?: string;
-  readonly branchPrefix?: string;
-  readonly intake?: IntakeConfig;
-  readonly approval?: ApprovalConfig;
-  readonly worker: WorkerConfig;
-  readonly admission?: AdmissionConfig | false;
-  readonly systemd?: SystemdConfig;
-}
-
-export interface ResolvedLabels {
-  readonly pool: ReadonlyArray<string>;
-  readonly priority: ReadonlyArray<string>;
-  readonly claim: string;
-  readonly claimColor: string;
-  readonly claimDescription: string;
-  readonly approvalNeeded: string | null;
-  readonly awaitingApproval: string | null;
-  readonly released: string | null;
-  readonly intakePool: string | null;
-}
-
-export interface TrackedIssue {
-  readonly number: number;
-  readonly state: "open" | "closed";
-  readonly createdAt: string;
-  readonly closedAt: string | null;
-  readonly body: string;
-  readonly labels: ReadonlyArray<string>;
-  readonly assignees: ReadonlyArray<string>;
-  readonly claimed: boolean;
-  readonly priority: boolean;
-  readonly approval: boolean;
-  readonly parked: boolean;
-  readonly enrolledByLabel: boolean;
-  readonly blockedBy: number;
-}
-
-export interface OrphanedLaunch {
-  readonly issue: number;
-  readonly slot: number;
-  capacityReclaimed: boolean;
-  readonly branchExists: boolean;
-}
-
-export interface PassFailure {
-  readonly issue: number;
-  readonly operation: "assignment" | "intake";
-  readonly reason: string;
-}
-
-export interface ManualApprovalOverride {
-  readonly issue: number;
-  readonly event: number;
-  readonly removalEvent: number;
-  readonly actorId: number;
-  /** False in a dry run, where the override is only planned. */
-  readonly applied: boolean;
-}
-
-export interface PassResult {
-  readonly failedSources: string[];
-  readonly signalCount: number;
-  readonly filed: number[];
-  readonly plannedIntake: string[];
-  readonly pendingIntake: string[];
-  readonly duplicateGroups: number[][];
-  readonly blockedIssues: number[];
-  readonly orphanedLaunches: OrphanedLaunch[];
-  readonly plannedAssignments: number[];
-  readonly started: number[];
-  readonly adopted: number[];
-  readonly manualOverrides: ManualApprovalOverride[];
-  readonly failures: PassFailure[];
-}
-
-export function definePool(config: PoolConfig): PoolConfig {
-  return config;
+  readonly diskPath: string | undefined;
+  readonly retryDelay: string;
+  readonly maxRetries: number;
 }
 
 export const defaultAdmissionLimits = {
@@ -241,16 +191,22 @@ export const defaultAdmissionLimits = {
   minMemoryMiB: 8192,
   maxLoadPercent: 75,
   minDiskMiB: 30720,
-  reservationMemoryMiB: 2048,
-  reservationLoadPercent: 15,
-  reservationTtlSeconds: 300,
-} satisfies AdmissionLimits;
+  diskPath: undefined,
+  retryDelay: "5 minutes",
+  maxRetries: 6,
+} as const satisfies AdmissionLimits;
+
+export const defaultSuppressionMarkers = [
+  "<!-- issue-pool:triage-non-actionable -->",
+  "<!-- posthog-agent:triage-non-actionable -->",
+] as const;
+
+export function definePool<const Config extends PoolConfig>(config: Config): Config {
+  return config;
+}
 
 export function resolveLabels(config: PoolConfig): ResolvedLabels {
   const approvalNeeded = config.approval ? (config.approval.label ?? "approval-needed") : null;
-  const awaitingApproval = config.approval
-    ? (config.approval.parkedLabel ?? "awaiting-approval")
-    : null;
   const released = config.approval ? (config.approval.releasedLabel ?? "planned") : null;
   const intakePool = config.intake?.poolLabel ?? null;
 
@@ -266,29 +222,32 @@ export function resolveLabels(config: PoolConfig): ResolvedLabels {
     claimColor: config.claimLabelColor ?? "5319e7",
     claimDescription: config.claimLabelDescription ?? "Issue picked up by the autonomous issue pool",
     approvalNeeded,
-    awaitingApproval,
     released,
     intakePool,
   };
 }
 
-export function resolveAdmissionLimits(
-  config: PoolConfig,
-  overrides?: AdmissionConfig,
-): AdmissionLimits | null {
+/** Admission limits, or `null` when `admission: false` turns the host guard off. */
+export function resolveAdmissionLimits(config: PoolConfig): AdmissionLimits | null {
   const admission = config.admission;
   if (admission === false) return null;
   return {
-    maxWorkers: overrides?.maxWorkers ?? admission?.maxWorkers ?? defaultAdmissionLimits.maxWorkers,
-    minMemoryMiB: overrides?.minMemoryMiB ?? admission?.minMemoryMiB ?? defaultAdmissionLimits.minMemoryMiB,
-    maxLoadPercent: overrides?.maxLoadPercent ?? admission?.maxLoadPercent ?? defaultAdmissionLimits.maxLoadPercent,
-    minDiskMiB: overrides?.minDiskMiB ?? admission?.minDiskMiB ?? defaultAdmissionLimits.minDiskMiB,
-    reservationMemoryMiB:
-      overrides?.reservationMemoryMiB ?? admission?.reservationMemoryMiB ?? defaultAdmissionLimits.reservationMemoryMiB,
-    reservationLoadPercent:
-      overrides?.reservationLoadPercent ?? admission?.reservationLoadPercent ?? defaultAdmissionLimits.reservationLoadPercent,
-    reservationTtlSeconds:
-      overrides?.reservationTtlSeconds ?? admission?.reservationTtlSeconds ?? defaultAdmissionLimits.reservationTtlSeconds,
-    reservationPath: overrides?.reservationPath ?? admission?.reservationPath,
+    maxWorkers: admission?.maxWorkers ?? defaultAdmissionLimits.maxWorkers,
+    minMemoryMiB: admission?.minMemoryMiB ?? defaultAdmissionLimits.minMemoryMiB,
+    maxLoadPercent: admission?.maxLoadPercent ?? defaultAdmissionLimits.maxLoadPercent,
+    minDiskMiB: admission?.minDiskMiB ?? defaultAdmissionLimits.minDiskMiB,
+    diskPath: admission?.diskPath,
+    retryDelay: admission?.retryDelay ?? defaultAdmissionLimits.retryDelay,
+    maxRetries: admission?.maxRetries ?? defaultAdmissionLimits.maxRetries,
   };
+}
+
+/** Concurrent agents allowed; applies even with `admission: false`. */
+export function resolveMaxWorkers(config: PoolConfig): number {
+  return (config.admission === false ? undefined : config.admission?.maxWorkers) ??
+    defaultAdmissionLimits.maxWorkers;
+}
+
+export function workerBranchName(prefix: string, issue: number): string {
+  return `${prefix}/issue-${issue}`;
 }

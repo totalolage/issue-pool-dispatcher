@@ -1,25 +1,32 @@
 {
   "name": "issue-pool-dispatcher",
-  "version": "0.1.0",
-  "description": "General autonomous GitHub issue-pool dispatcher for T3 Code workers",
+  "version": "0.2.0",
+  "description": "GitHub issue-pool intake, approval and worker dispatch as T3 Code workflows",
   "type": "module",
   "license": "MIT",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./src/index.ts",
+      "bun": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
   },
   "bin": {
     "issue-pool": "./bin/issue-pool.ts"
   },
+  "files": [
+    "bin",
+    "dist",
+    "src"
+  ],
   "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
     "test": "bun test",
     "typecheck": "bunx tsc --noEmit"
   },
-  "dependencies": {
-    "@effect/platform-bun": "4.2.0",
-    "effect": "4.2.0"
-  },
   "devDependencies": {
     "@types/bun": "latest",
-    "typescript": "^5.8.0"
+    "effect": "4.2.0",
+    "typescript": "^5.9.0"
   }
 }
