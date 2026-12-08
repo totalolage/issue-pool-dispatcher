@@ -45,7 +45,14 @@ export interface IssueTracker {
   listIssues(): Promise<ReadonlyArray<PoolIssue>>;
   readIssue(number: number): Promise<PoolIssue>;
   /** Live re-check before a claim or approval: open, enrolled, unclaimed, unassigned, unblocked, no open closing PR or branch PR. */
-  isAvailable(number: number, kind: "worker" | "approval"): Promise<Availability>;
+  isAvailable(
+    number: number,
+    kind: "worker" | "approval",
+    options?: {
+      /** Enrolled through intake source links (`DispatchCandidate.enrolledBySource`), not only by label or marker. */
+      readonly enrolledBySource?: boolean | undefined;
+    },
+  ): Promise<Availability>;
   hasOpenBlockers(number: number): Promise<boolean>;
   /** Id of the latest `labeled` event for the approval label, or null when absent. */
   approvalRequestEvent(number: number): Promise<number | null>;
@@ -106,6 +113,8 @@ export interface DispatchCandidate {
   readonly url: string;
   readonly kind: "approval" | "worker";
   readonly priority: boolean;
+  /** Matched to an intake signal through source links; pass to `isAvailable`. */
+  readonly enrolledBySource: boolean;
 }
 
 export interface DispatchPlan {
