@@ -4,7 +4,7 @@ import { sourceMarker } from "../src/planning.ts";
 import type { PoolServices } from "../src/runtime.ts";
 import type { Availability, IssueTracker, PoolIssue } from "../src/tracker.ts";
 import { definePool, type PoolConfig, type Signal } from "../src/types.ts";
-import { registerPoolWorkflows, runKeys, validatePoolConfig } from "../src/workflows.ts";
+import { registerPoolWorkflows, runKeys, validatePoolConfig, workerResultGuide } from "../src/workflows.ts";
 import { createFakeT3, type JournalEntry } from "./support/fake-t3.ts";
 
 const projectRoot = "/work/app";
@@ -153,6 +153,7 @@ const verdict = (overrides: Record<string, unknown> = {}) => ({
   councilInput: "unanimous",
   ...overrides,
 });
+const workDone = { agents: { work: () => ({ status: "completed", summary: "fixed", pullRequests: ["https://github.com/acme/app/pull/1"] }) } };
 const agentCall = (journal: ReadonlyArray<JournalEntry>, name: string) =>
   journal.find((e) => e.kind === "agent" && e.name === name);
 
@@ -193,7 +194,7 @@ describe("registration", () => {
 describe("worker", () => {
   test("admits, re-checks, claims and launches an isolated worktree agent inside the pool", async () => {
     const { t3, tracker } = setup();
-    const result = await t3.execute("acme-worker", payload(12));
+    const result = await t3.execute("acme-worker", payload(12), workDone);
     expect(result.outcome).toBe("completed");
     expect(result.steps).toEqual(["repository", "admission/0", "availability", "claim-label", "claim"]);
     expect(result.journal.find((e) => e.kind === "within")).toMatchObject({ name: "acme:agents", options: { limit: 2 } });
@@ -203,14 +204,16 @@ describe("worker", () => {
       "ensure-claim-label",
       "add 12 pool:claimed",
     ]);
-    const work = agentCall(result.journal, "work")?.options;
+    const { returns, ...work } = agentCall(result.journal, "work")?.options;
+    expect(returns).toBeDefined();
     expect(work).toEqual({
       project: projectRoot,
       issue: { project: projectRoot, url: "https://github.com/acme/app/issues/12" },
       title: "Acme #12",
       workspace: { type: "worktree", baseRef: "origin/main", startFromOrigin: true },
-      brief: "Fix acme/app#12 on issue-pool/issue-12",
+      brief: `Fix acme/app#12 on issue-pool/issue-12\n\n${workerResultGuide}`,
       timeout: "6 hours",
+      quiet: "45 minutes",
     });
     expect(result.journal.find((e) => e.kind === "subject")?.value).toBe("https://github.com/acme/app/issues/12");
   });
@@ -232,7 +235,7 @@ describe("worker", () => {
 
   test("skips the host guard with admission: false but keeps the pool limit", async () => {
     const { t3 } = setup(baseConfig({ admission: false }));
-    const result = await t3.execute("acme-worker", payload(12));
+    const result = await t3.execute("acme-worker", payload(12), workDone);
     expect(result.outcome).toBe("completed");
     expect(result.steps).not.toContain("admission/0");
     expect(result.journal.find((e) => e.kind === "within")?.options).toEqual({ limit: 2 });
@@ -258,6 +261,7 @@ describe("approval", () => {
       "repository",
       "admission/0",
       "availability",
+      "recheck",
       "record-council",
       "release",
       "unrequest",
@@ -421,7 +425,9 @@ describe("intake", () => {
       [{ agents: { decide: () => human } }, "timeout"],
     ];
     for (const [script, outcome] of cases) {
-      const { t3 } = setup();
+      const tracker = new FakeTracker();
+      tracker.events.set(5, 9);
+      const { t3 } = setup(baseConfig(), tracker);
       const result = await t3.execute("acme-approval", { ...payload(5), event: 9 }, script);
       expect({ outcome, value: t3.store.get("issue-pool/acme/approval/5/9") }).toEqual({
         outcome,
@@ -431,7 +437,7 @@ describe("intake", () => {
     const { t3 } = setup();
     const manual = await t3.execute("acme-approval", payload(5), { agents: { decide: () => verdict() } });
     expect(manual.outcome).toBe("completed");
-    expect([...t3.store.keys()]).toEqual([]);
+    expect([...t3.store.keys()].filter((key) => key.includes("/approval/"))).toEqual([]);
   });
 
   test("runs each collector in its own step, files capped issues once, and survives a failing collector", async () => {
@@ -459,7 +465,7 @@ describe("intake", () => {
     const value = first.value as { filed: number; deferred: string[]; failedSources: string[] };
     expect(value.filed).toBe(2);
     expect(value.deferred).toEqual(["c"]);
-    expect(value.failedSources).toEqual(["broken"]);
+    expect(value.failedSources).toEqual(["broken: boom"]);
     const created = tracker.issues.map((i) => i.title);
     expect(created).toEqual(["Error a", "Error b"]);
     expect(tracker.issues[0]?.body).toContain(sourceMarker("a"));
@@ -470,7 +476,7 @@ describe("intake", () => {
     expect((second.value as { filed: number }).filed).toBe(1);
   });
 
-  test("a retried filing step reuses the issue it already created", async () => {
+  test("a filing whose response was lost does not pause intake or file twice", async () => {
     const tracker = new FakeTracker();
     const config = baseConfig({
       intake: { collectors: [{ name: "posthog", collect: async () => [signal("a")] }] },
@@ -487,12 +493,34 @@ describe("intake", () => {
       return created;
     };
     const first = await t3.execute("acme-intake", tick);
-    expect(first.outcome).toBe("paused");
-    expect(first.steps).toContain("intake-plan");
-    // T3 resumes the same run: completed steps replay, the failed filing step runs again.
-    const retried = await t3.execute("acme-intake", tick, {}, first);
-    expect(retried.outcome).toBe("completed");
+    expect(first.outcome).toBe("completed");
+    expect((first.value as { failures: string[] }).failures).toEqual(["file a: lost response"]);
+    const second = await t3.execute("acme-intake", { scheduledAt: "2026-12-08T10:05:00.000Z" });
+    expect(second.outcome).not.toBe("paused");
     expect(tracker.issues.map((i) => i.title)).toEqual(["Error a"]);
+  });
+
+  test("a filing step reuses an open issue for the same source filed after planning", async () => {
+    const tracker = new FakeTracker();
+    const config = baseConfig({
+      intake: { collectors: [{ name: "posthog", collect: async () => [signal("a")] }] },
+    });
+    const { t3 } = setup(config, tracker);
+    const list = tracker.listIssues.bind(tracker);
+    let planned = false;
+    tracker.listIssues = async () => {
+      const issues = await list();
+      if (!planned) {
+        planned = true;
+        // Someone files the same source right after this pass planned.
+        tracker.issues = [...tracker.issues, issue(77, { body: sourceMarker("a"), labels: ["issue-pool"] })];
+      }
+      return issues;
+    };
+    const result = await t3.execute("acme-intake", tick);
+    expect(result.outcome).toBe("completed");
+    expect(tracker.calls.filter((c) => c.startsWith("create"))).toEqual([]);
+    expect(t3.store.get(`issue-pool/acme/intake/${[...t3.store.keys()].find((k) => k.includes("/intake/"))?.split("/intake/")[1]}`)).toMatchObject({ issue: 77 });
   });
 
   test("posts unseen append evidence once on the open match", async () => {
@@ -522,5 +550,110 @@ describe("intake", () => {
     expect(tracker.comments).toEqual([{ issue: 40, body: "<!-- run:1 -->\n- run 1" }]);
     await t3.execute("acme-intake", tick);
     expect(tracker.comments).toHaveLength(1);
+  });
+});
+
+describe("capacity, outages and rechecks", () => {
+  const tick = { scheduledAt: "2026-12-08T11:00:00.000Z" };
+  const human = verdict({ classification: "human-required", outcome: "human-required" });
+
+  test("a host-wide launch gap holds back a second agent until the first shows in host readings", async () => {
+    const { t3, tracker } = setup();
+    expect((await t3.execute("acme-worker", payload(1), workDone)).outcome).toBe("completed");
+    const second = await t3.execute("acme-worker", payload(2), workDone);
+    expect(second).toMatchObject({ outcome: "stopped" });
+    expect(second.reason).toContain("another agent started less than 120s ago");
+    expect(t3.store.has("issue-pool/host/last-launch")).toBe(true);
+    expect(tracker.calls).not.toContain("add 2 pool:claimed");
+    const relaxed = setup(baseConfig({ admission: { minLaunchGapSeconds: 0 } }));
+    await relaxed.t3.execute("acme-worker", payload(1), workDone);
+    expect((await relaxed.t3.execute("acme-worker", payload(2), workDone)).outcome).toBe("completed");
+  });
+
+  test("a busy host makes intake start nothing", async () => {
+    const busy: HostProbe = { ...roomyHost, loadPercent: async () => 99 };
+    const { t3 } = setup(baseConfig(), new FakeTracker([issue(3)]), busy);
+    const result = await t3.execute("acme-intake", tick);
+    expect(result).toMatchObject({ outcome: "skipped" });
+    expect(t3.registry).toEqual([]);
+  });
+
+  test("paused runs block their issue but give their capacity back", async () => {
+    const { t3 } = setup(baseConfig(), new FakeTracker([issue(3), issue(4), issue(5)]));
+    t3.registry.push({ id: "p", workflow: "acme-worker", key: "issue/3/worker/x/", status: "paused", payload: {} });
+    const result = await t3.execute("acme-intake", tick);
+    expect(result.steps).toEqual(["repository", "dispatch-plan", "start/worker/4", "start/worker/5"]);
+  });
+
+  test("intake stops instead of pausing when GitHub is unreachable", async () => {
+    const tracker = new FakeTracker([issue(3)]);
+    tracker.resolveRepository = async () => {
+      throw new Error("gh api failed with exit status 1");
+    };
+    const { t3 } = setup(baseConfig(), tracker);
+    expect(await t3.execute("acme-intake", tick)).toMatchObject({
+      outcome: "stopped",
+      reason: "repository check failed: gh api failed with exit status 1",
+    });
+    const listing = new FakeTracker([issue(3)]);
+    listing.listIssues = async () => {
+      throw new Error("timeout");
+    };
+    const second = setup(baseConfig(), listing);
+    expect(await second.t3.execute("acme-intake", tick)).toMatchObject({
+      outcome: "stopped",
+      reason: "dispatch failed: timeout",
+    });
+  });
+
+  test("a failed step drops the cached services so the next step rebuilds them", async () => {
+    const t3 = createFakeT3();
+    const tracker = new FakeTracker();
+    tracker.isAvailable = async () => {
+      throw new Error("401");
+    };
+    const invalidated: PoolConfig[] = [];
+    const services = Object.assign(async () => ({ run: async () => "", tracker, actor: null }), {
+      invalidate: (config: PoolConfig) => void invalidated.push(config),
+    });
+    const config = baseConfig();
+    registerPoolWorkflows(t3.globals, config, { projectRoot, services, hostProbe: roomyHost });
+    expect((await t3.execute("acme-worker", payload(1), workDone)).outcome).toBe("paused");
+    expect(invalidated).toEqual([config]);
+  });
+
+  test("consensus without Council input goes to the human", async () => {
+    const { t3 } = setup();
+    const result = await t3.execute("acme-approval", payload(5), {
+      agents: { decide: () => verdict({ councilInput: "" }) },
+      asks: { "human-approval": { choice: "defer" } },
+    });
+    expect(result).toMatchObject({ outcome: "stopped", reason: "approval deferred" });
+    expect(result.journal.some((e) => e.kind === "ask")).toBe(true);
+  });
+
+  test("approval does not release when the request changed while the human decided", async () => {
+    const tracker = new FakeTracker();
+    tracker.events.set(5, 10);
+    const { t3 } = setup(baseConfig(), tracker);
+    const result = await t3.execute("acme-approval", { ...payload(5), event: 9 }, {
+      agents: { decide: () => human },
+      asks: { "human-approval": { choice: "approve" } },
+    });
+    expect(result).toMatchObject({ outcome: "stopped", reason: "approval request changed before release" });
+    expect(tracker.calls.some((c) => c.startsWith("add") || c.startsWith("remove") || c.startsWith("comment"))).toBe(
+      false,
+    );
+    expect(t3.store.get("issue-pool/acme/approval/5/9")).toMatchObject({ outcome: "superseded" });
+  });
+
+  test("the decide agent gets finite timing defaults and the ask keeps its own timeout", async () => {
+    const { t3 } = setup(baseConfig({ approval: { brief: () => "b", timeout: "3 days", agentTimeout: "1 hour" } }));
+    const result = await t3.execute("acme-approval", payload(5), {
+      agents: { decide: () => human },
+      asks: { "human-approval": { choice: "defer" } },
+    });
+    expect(agentCall(result.journal, "decide")?.options).toMatchObject({ timeout: "1 hour", quiet: "45 minutes" });
+    expect(result.journal.find((e) => e.kind === "ask")?.options.timeout).toBe("3 days");
   });
 });

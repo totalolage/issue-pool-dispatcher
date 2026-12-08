@@ -9,8 +9,9 @@ export const defaultAdmissionLimits = {
     maxLoadPercent: 75,
     minDiskMiB: 30720,
     diskPath: undefined,
-    retryDelay: "5 minutes",
-    maxRetries: 6,
+    retryDelay: "2 minutes",
+    maxRetries: 2,
+    minLaunchGapSeconds: 120,
 };
 export const defaultSuppressionMarkers = [
     "<!-- issue-pool:triage-non-actionable -->",
@@ -54,6 +55,7 @@ export function resolveAdmissionLimits(config) {
         diskPath: admission?.diskPath,
         retryDelay: admission?.retryDelay ?? defaultAdmissionLimits.retryDelay,
         maxRetries: admission?.maxRetries ?? defaultAdmissionLimits.maxRetries,
+        minLaunchGapSeconds: admission?.minLaunchGapSeconds ?? defaultAdmissionLimits.minLaunchGapSeconds,
     };
 }
 /** Concurrent agents allowed; applies even with `admission: false`. */
@@ -64,3 +66,11 @@ export function resolveMaxWorkers(config) {
 export function workerBranchName(prefix, issue) {
     return `${prefix}/issue-${issue}`;
 }
+/** Default workflow version; raised by this package whenever the generated bodies change. */
+export const poolWorkflowsVersion = 1;
+/** Agent defaults: workers and decide agents wait across turns (PR checks, Council) before submitting. */
+export const defaultAgentTiming = {
+    workerTimeout: "24 hours",
+    decideTimeout: "4 hours",
+    quiet: "45 minutes",
+};

@@ -17,7 +17,9 @@ import type { IntakeAction, SourceLinks } from "./tracker.ts";
 import {
   type AgentSettings,
   type ApprovalBriefContext,
+  defaultAgentTiming,
   type PoolConfig,
+  poolWorkflowsVersion,
   type RepositoryInfo,
   resolveAdmissionLimits,
   resolveLabels,
@@ -164,6 +166,12 @@ export function normalizeSignals(signals: ReadonlyArray<Signal>): Signal[] {
   }));
 }
 
+/** Library-owned instructions appended to the worker brief. */
+export const workerResultGuide = `Submit the structured result only when your work on this issue is finished:
+- status: "completed" (fixed, merged or closed with a verified disposition), "not-actionable", "needs-human" (handed to a person), or "blocked".
+- summary: what you did and the outcome. pullRequests: URLs of the pull requests you opened.
+While you wait for checks, reviews, Council or a person, end your turn without submitting; the pool keeps your agent slot until you submit.`;
+
 /** Library-owned instructions appended to the approval brief. */
 export function approvalVerdictGuide(humanName: string): string {
   return `Submit your verdict as the structured result:
@@ -172,7 +180,7 @@ export function approvalVerdictGuide(humanName: string): string {
 - summary: what the issue asks for. decision: the agreed decision and scope (empty unless council-consensus).
 - recommendation, options, risks: your recommendation, the options considered, and the risks.
 - approvalRequired: the exact approval ${humanName} must give (empty for council-consensus).
-- councilInput: Council's verdict or dissent, if any.
+- councilInput: Council's verdict or dissent. Required for council-consensus: it is recorded on the issue.
 The pool records the verdict on the issue, asks ${humanName} when needed, and moves the labels. Never edit issue labels yourself.`;
 }
 
@@ -201,18 +209,21 @@ export function registerPoolWorkflows(
     throw new Error("registerPoolWorkflows needs an absolute projectRoot");
   }
   const { T3, Effect, Schema: S, Option, Schedule } = globals;
-  const { workflow, step, agent, ask, sleep, title, subject, stop, skip, within, store, start, runs, every, Tick } = T3;
+  const { workflow, step, agent, ask, sleep, title, subject, tags, stop, skip, within, store, start, runs, every, Tick } =
+    T3;
 
   const projectRoot = options.projectRoot;
   const services: ServicesFactory = options.services ?? defaultServices;
   const probe = options.hostProbe;
   const names = poolWorkflowNames(config.workflow.name);
-  const version = config.workflow.version ?? 1;
+  const version = config.workflow.version ?? poolWorkflowsVersion;
   const labels = resolveLabels(config);
   const limits = resolveAdmissionLimits(config);
   const maxWorkers = resolveMaxWorkers(config);
   const agentPool = `${config.workflow.name}:agents`;
   const storePrefix = `issue-pool/${config.workflow.name}/`;
+  /** Shared by every pool on this T3 server: they share the host. */
+  const lastLaunchKey = "issue-pool/host/last-launch";
   const humanName = config.approval?.humanName ?? "Maintainer";
   const branchPrefix = config.branchPrefix ?? "issue-pool";
   const baseBranch = config.baseBranch ?? "main";
@@ -282,11 +293,17 @@ export function registerPoolWorkflows(
   });
   const AvailabilitySchema = S.Struct({ available: S.Boolean, blocked: S.Boolean, reason: S.String });
   const Started = S.Struct({ runId: S.String });
+  const LastLaunch = S.Struct({ at: S.Number, token: S.String });
   const Links = S.Struct({ key: S.String, issues: S.Array(S.Number) });
   const IntakeRecord = S.Struct({ issue: S.Number, url: S.String });
   const ApprovalHandled = S.Struct({ outcome: S.String, run: S.String });
   /** Set once an approval request is decided (released, rejected, deferred or timed out). */
   const approvalHandledKey = (issue: number, event: number) => `${storePrefix}approval/${issue}/${event}`;
+  const WorkerResult = S.Struct({
+    status: S.Literals(["completed", "not-actionable", "needs-human", "blocked"]),
+    summary: S.String,
+    pullRequests: S.Array(S.String),
+  });
   const ApprovalVerdict = S.Struct({
     classification: S.Literals(["agent-decision", "human-required"]),
     outcome: S.Literals(["council-consensus", "human-required"]),
@@ -302,24 +319,55 @@ export function registerPoolWorkflows(
   // ---- shared helpers --------------------------------------------------------
   /** Wraps async work for a step; a rejection fails the step with a safe message. */
   const io = <A>(work: () => Promise<A>) => Effect.tryPromise({ try: work, catch: toError });
-  const withServices = <A>(work: (s: PoolServices) => Promise<A>) => io(async () => work(await services(config)));
+  const withServices = <A>(work: (s: PoolServices) => Promise<A>) =>
+    io(async () => {
+      try {
+        return await work(await services(config));
+      } catch (cause) {
+        // A stale token or env file change should not outlive one failed step.
+        services.invalidate?.(config);
+        throw cause;
+      }
+    });
 
-  const repositoryStep = () =>
-    step(
-      "repository",
-      { returns: Repository, retry },
-      withServices(async ({ tracker }) => {
-        const repo = await tracker.resolveRepository();
-        await tracker.verifyProjectOrigin(projectRoot);
-        return plainRepository(repo);
-      }),
-    );
+  const verifyRepository = () =>
+    withServices(async ({ tracker }) => {
+      const repo = await tracker.resolveRepository();
+      await tracker.verifyProjectOrigin(projectRoot);
+      return plainRepository(repo);
+    });
+  const repositoryStep = () => step("repository", { returns: Repository, retry }, verifyRepository());
+
+  /**
+   * One admission check: host readings, then (when they pass) an atomic claim
+   * of the host-wide launch gap in `store`, which stands in for the reservation
+   * the readings cannot show yet for an agent that just started.
+   */
+  const admitOnce = (admission: NonNullable<typeof limits>, token: string) =>
+    Effect.gen(function* () {
+      const decision = (yield* io(() => checkHostAdmission(admission, probe))) as AdmissionDecision;
+      const gapMs = admission.minLaunchGapSeconds * 1000;
+      if (!decision.admitted || gapMs <= 0) return decision;
+      const now = Date.now();
+      // The token (run and attempt) tells this claim apart from another in the same millisecond.
+      const claimed = yield* store.entry(lastLaunchKey, LastLaunch).update((current: Any) =>
+        Option.isSome(current) && current.value.token !== token && now - current.value.at < gapMs
+          ? current.value
+          : { at: now, token }
+      );
+      if (Option.isSome(claimed) && claimed.value.token === token) return decision;
+      return {
+        ...decision,
+        admitted: false,
+        reasons: [`another agent started less than ${admission.minLaunchGapSeconds}s ago`],
+      };
+    });
 
   /**
    * Host admission: checks, then durable sleeps between up to `maxRetries`
    * re-checks. Returns the last decision; the caller stops when not admitted.
    */
-  const admit = () =>
+  const admit = (runId: string) =>
     Effect.gen(function* () {
       if (limits === null) {
         return { admitted: true, reasons: [], memoryMiB: 0, loadPercent: 0, diskMiB: 0 } as AdmissionDecision;
@@ -327,11 +375,7 @@ export function registerPoolWorkflows(
       let decision: AdmissionDecision | undefined;
       for (let attempt = 0; attempt <= limits.maxRetries; attempt++) {
         if (attempt > 0) yield* sleep(`admission-wait/${attempt}`, limits.retryDelay);
-        decision = (yield* step(
-          `admission/${attempt}`,
-          { returns: Admission },
-          io(() => checkHostAdmission(limits, probe)),
-        )) as AdmissionDecision;
+        decision = (yield* step(`admission/${attempt}`, { returns: Admission }, admitOnce(limits, `${runId}/${attempt}`))) as AdmissionDecision;
         if (decision.admitted) break;
       }
       return decision as AdmissionDecision;
@@ -369,7 +413,7 @@ export function registerPoolWorkflows(
   const worker = workflow(
     names.worker,
     { version, payload: IssuePayload },
-    Effect.fn(function* (issue: PoolRunPayload) {
+    Effect.fn(function* (issue: PoolRunPayload, run: { id: string }) {
       yield* title(`${config.repo}#${issue.number} ${issue.title}`);
       yield* subject(issue.url);
       const repo = (yield* repositoryStep()) as RepositoryInfo;
@@ -381,7 +425,7 @@ export function registerPoolWorkflows(
         agentPool,
         { limit: maxWorkers },
         Effect.gen(function* () {
-          const admission = (yield* admit()) as AdmissionDecision;
+          const admission = (yield* admit(run.id)) as AdmissionDecision;
           if (!admission.admitted) {
             return { stopped: `host resources insufficient: ${admission.reasons.join(", ")}` };
           }
@@ -405,8 +449,13 @@ export function registerPoolWorkflows(
             issue: { project: projectRoot, url: issue.url },
             title: config.worker.title(ctx),
             workspace,
-            brief: config.worker.brief(ctx),
-            ...agentSettings(config.worker),
+            brief: `${config.worker.brief(ctx)}\n\n${workerResultGuide}`,
+            returns: WorkerResult,
+            ...agentSettings({
+              ...config.worker,
+              timeout: config.worker.timeout ?? defaultAgentTiming.workerTimeout,
+              quiet: config.worker.quiet ?? defaultAgentTiming.quiet,
+            }),
           });
           return { stopped: null };
         }),
@@ -432,7 +481,7 @@ export function registerPoolWorkflows(
         agentPool,
         { limit: maxWorkers },
         Effect.gen(function* () {
-          const admission = (yield* admit()) as AdmissionDecision;
+          const admission = (yield* admit(run.id)) as AdmissionDecision;
           if (!admission.admitted) {
             return { stopped: `host resources insufficient: ${admission.reasons.join(", ")}` };
           }
@@ -449,7 +498,11 @@ export function registerPoolWorkflows(
             workspace,
             brief: `${approvalConfig.brief(ctx)}\n\n${approvalVerdictGuide(humanName)}`,
             returns: ApprovalVerdict,
-            ...agentSettings({ ...approvalConfig, timeout: undefined }),
+            ...agentSettings({
+              ...approvalConfig,
+              timeout: approvalConfig.agentTimeout ?? defaultAgentTiming.decideTimeout,
+              quiet: approvalConfig.quiet ?? defaultAgentTiming.quiet,
+            }),
           });
           return { stopped: null, verdict: result.value };
         }),
@@ -462,7 +515,19 @@ export function registerPoolWorkflows(
         summary: string;
         recommendation: string;
         approvalRequired: string;
+        councilInput: string;
       };
+      /** Before releasing: the issue still awaits approval for this same request (label not re-added or removed). */
+      const stillRequested = () =>
+        step(
+          "recheck",
+          { returns: S.Boolean, retry },
+          withServices(async ({ tracker }) => {
+            const availability = await tracker.isAvailable(issue.number, "approval", sourceEnrollment(issue));
+            if (!availability.available) return false;
+            return issue.event === undefined || (await tracker.approvalRequestEvent(issue.number)) === issue.event;
+          }),
+        );
       // A run stopped before a decision (busy host, issue not pending) leaves the request open for a later pass.
       const settle = (outcome: string) =>
         step(
@@ -484,13 +549,18 @@ export function registerPoolWorkflows(
       if (
         verdict.classification === "agent-decision" &&
         verdict.outcome === "council-consensus" &&
-        verdict.decision.trim() !== ""
+        verdict.decision.trim() !== "" &&
+        verdict.councilInput.trim() !== ""
       ) {
+        if (!(yield* stillRequested())) {
+          yield* settle("superseded");
+          return yield* stop("approval request changed before release");
+        }
         yield* commentOnceStep(
           "record-council",
           issue.number,
           record("council", {}),
-          `Council consensus recorded by the issue pool.\n\n${verdict.decision.trim()}`,
+          `Council consensus recorded by the issue pool.\n\n${verdict.decision.trim()}\n\nCouncil input:\n${verdict.councilInput.trim()}`,
         );
         yield* labelStep("release", issue.number, releasedLabel, "add");
         yield* labelStep("unrequest", issue.number, approvalLabel, "remove");
@@ -525,6 +595,10 @@ export function registerPoolWorkflows(
         yield* settle("reject");
         return yield* stop("approval rejected");
       }
+      if (!(yield* stillRequested())) {
+        yield* settle("superseded");
+        return yield* stop("approval request changed before release");
+      }
       const scope = verdict.decision.trim() || verdict.recommendation.trim() || verdict.summary.trim();
       yield* commentOnceStep(
         "record-human",
@@ -556,18 +630,23 @@ export function registerPoolWorkflows(
       return { key, issues: [...merged].sort((a, b) => a - b) };
     });
 
+  /** Intake steps never pause (a paused intake would hold the workflow's only place): failures become data. */
   const executeAction = (action: IntakeAction, runId: string) => {
     if (action.kind === "append") {
-      return commentOnceStep(
+      return step.try(
         `append/${action.issue}/${shortHash(action.evidence.marker)}`,
-        action.issue,
-        action.evidence.marker,
-        action.evidence.body,
+        { returns: S.Null, retry },
+        withServices(async ({ tracker }) => {
+          if (!(await tracker.hasComment(action.issue, action.evidence.marker))) {
+            await tracker.comment(action.issue, `${action.evidence.marker}\n${action.evidence.body}`);
+          }
+          return null;
+        }),
       );
     }
     const recordKey = `${storePrefix}intake/${shortHash(action.key)}/${action.previous}`;
     const runMarker = `<!-- issue-pool-intake-run:${shortHash(`${runId}\n${action.key}`)} -->`;
-    return step(
+    return step.try(
       `file/${shortHash(action.key)}`,
       { returns: Filed },
       Effect.gen(function* () {
@@ -575,9 +654,13 @@ export function registerPoolWorkflows(
         const recorded = yield* entry.get;
         if (Option.isSome(recorded)) return { number: recorded.value.issue, url: recorded.value.url };
         const filed = yield* withServices(async ({ tracker }) => {
-          // A retry after a crash finds the issue this step already created.
-          const existing = await tracker.findIssueWithMarkers([sourceMarker(action.key), runMarker]);
-          return existing ?? await tracker.createIssue({
+          // A retry after a crash finds the issue this step already created, and an open issue for
+          // the same source filed meanwhile (by another pass or a person) is reused, not duplicated.
+          const retried = await tracker.findIssueWithMarkers([sourceMarker(action.key), runMarker]);
+          if (retried !== null) return retried;
+          const open = await tracker.findIssueWithMarkers([sourceMarker(action.key)]);
+          if (open !== null && open.state === "open") return open;
+          return await tracker.createIssue({
             title: action.title,
             body: `${action.body}\n\n${runMarker}`,
             labels: action.labels,
@@ -604,27 +687,30 @@ export function registerPoolWorkflows(
     },
     Effect.fn(function* (tick: { scheduledAt: string }, run: { id: string }) {
       yield* title(`${config.repo} intake ${tick.scheduledAt.slice(0, 16)}`);
-      const repo = (yield* repositoryStep()) as RepositoryInfo;
+      const identity = yield* step.try("repository", { returns: Repository, retry }, verifyRepository());
+      if (identity.outcome === "failed") return yield* stop(`repository check failed: ${identity.reason}`);
+      const repo = identity.value as RepositoryInfo;
 
       const signals: Signal[] = [];
       const failedSources: string[] = [];
+      const failures: string[] = [];
       for (const collector of config.intake?.collectors ?? []) {
         const collected = yield* step.try(
           `collect/${collector.name}`,
-          { returns: S.Array(SignalSchema) },
+          { returns: S.Array(SignalSchema), retry },
           withServices(async ({ run: command }) =>
             normalizeSignals(await collector.collect({ repo, projectRoot, run: command }))
           ),
         );
         if (collected.outcome === "done") signals.push(...collected.value);
-        else failedSources.push(collector.name);
+        else failedSources.push(`${collector.name}: ${collected.reason}`);
       }
 
       let filed = 0;
       let appended = 0;
       let deferred: ReadonlyArray<string> = [];
       if (config.intake !== undefined) {
-        const plan = (yield* step(
+        const planned = yield* step.try(
           "intake-plan",
           { returns: IntakePlanSchema, retry },
           Effect.gen(function* () {
@@ -642,7 +728,12 @@ export function registerPoolWorkflows(
             );
             return { actions: planned.actions, deferred: planned.deferred };
           }),
-        )) as { actions: ReadonlyArray<IntakeAction>; deferred: ReadonlyArray<string> };
+        );
+        if (planned.outcome === "failed") failures.push(`intake-plan: ${planned.reason}`);
+        const plan = (planned.outcome === "done" ? planned.value : { actions: [], deferred: [] }) as {
+          actions: ReadonlyArray<IntakeAction>;
+          deferred: ReadonlyArray<string>;
+        };
         deferred = plan.deferred;
         const appendedTo = new Set<string>();
         for (const action of plan.actions) {
@@ -652,26 +743,43 @@ export function registerPoolWorkflows(
             if (appendedTo.has(id)) continue;
             appendedTo.add(id);
           }
-          yield* executeAction(action, run.id);
-          if (action.kind === "file") filed += 1;
+          const done = yield* executeAction(action, run.id);
+          if (done.outcome === "failed") failures.push(`${action.kind} ${action.key}: ${done.reason}`);
+          else if (action.kind === "file") filed += 1;
           else appended += 1;
         }
       }
 
-      const dispatch = (yield* step(
+      const dispatched = yield* step.try(
         "dispatch-plan",
         { returns: DispatchSchema, retry },
         Effect.gen(function* () {
+          // A busy host starts nothing; started runs re-check inside the agent pool.
+          if (limits !== null) {
+            const host = (yield* io(() => checkHostAdmission(limits, probe))) as AdmissionDecision;
+            if (!host.admitted) {
+              return { selected: [], capacity: 0, blocked: [], skipped: [`host busy: ${host.reasons.join(", ")}`] };
+            }
+          }
           const issues = yield* withServices(({ tracker }) => tracker.listIssues());
           const links = yield* readAllLinks();
           const plan = yield* withServices(({ tracker }) => planDispatch({ issues, links, config, tracker }));
-          const active = (status: { status: string }) => activeStatuses.has(status.status);
-          const workerRuns = ((yield* runs({ workflow: worker })) as Array<Any>).filter(active);
-          const approvalRuns = approval === null ? [] : ((yield* runs({ workflow: approval })) as Array<Any>).filter(active);
-          const awaitingHuman = approval === null
-            ? 0
-            : ((yield* runs({ workflow: approval, kind: "approval" })) as Array<Any>).filter(active).length;
-          const occupied = workerRuns.length + approvalRuns.length - awaitingHuman;
+          // Listed per status (each listing caps at 500 rows). Paused runs gave their pool place back,
+          // so they block their issue but not capacity; approvals waiting on a human hold no place.
+          const listActive = (target: Any) =>
+            Effect.gen(function* () {
+              const rows: Array<Any> = [];
+              for (const status of activeStatuses) rows.push(...((yield* runs({ workflow: target, status })) as Array<Any>));
+              return rows;
+            });
+          const workerRuns = (yield* listActive(worker)) as Array<Any>;
+          const approvalRuns = approval === null ? [] : (yield* listActive(approval)) as Array<Any>;
+          const askingHuman = new Set<string>(
+            approval === null ? [] : ((yield* runs({ workflow: approval, kind: "approval" })) as Array<Any>).map((r) => String(r.id)),
+          );
+          const occupied = [...workerRuns, ...approvalRuns].filter((r) =>
+            r.status !== "paused" && !askingHuman.has(String(r.id))
+          ).length;
           let capacity = Math.max(0, maxWorkers - occupied);
           const busy = new Set<string>([...workerRuns, ...approvalRuns].map((r) => String(r.key)));
           const hasActiveRun = (issue: number) =>
@@ -729,7 +837,12 @@ export function registerPoolWorkflows(
           }
           return { selected, capacity, blocked: [...plan.blocked], skipped };
         }),
-      )) as {
+      );
+      if (dispatched.outcome === "failed") {
+        if (failedSources.length > 0 || failures.length > 0) yield* tags(["intake-failed"]);
+        return yield* stop(`dispatch failed: ${dispatched.reason}`);
+      }
+      const dispatch = dispatched.value as {
         selected: ReadonlyArray<
           {
             kind: "approval" | "worker";
@@ -767,10 +880,22 @@ export function registerPoolWorkflows(
         started.push(item.number);
       }
 
-      if (filed === 0 && appended === 0 && started.length === 0 && failedSources.length === 0) {
+      if (filed === 0 && appended === 0 && started.length === 0 && failedSources.length === 0 && failures.length === 0) {
         return yield* skip("no new work");
       }
-      return { filed, appended, started, deferred, failedSources, blocked: dispatch.blocked, skipped: dispatch.skipped };
+      if (failedSources.length > 0 || failures.length > 0) {
+        yield* tags([...(failedSources.length > 0 ? ["collector-failed"] : []), ...(failures.length > 0 ? ["intake-failed"] : [])]);
+      }
+      return {
+        filed,
+        appended,
+        started,
+        deferred,
+        failedSources,
+        failures,
+        blocked: dispatch.blocked,
+        skipped: dispatch.skipped,
+      };
     }),
   );
 

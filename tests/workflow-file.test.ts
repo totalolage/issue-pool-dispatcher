@@ -155,6 +155,34 @@ describe("rendered workflow file", () => {
   });
 });
 
+describe("consumer typecheck", () => {
+  test("a consumer project typechecks its config against the published declarations", async () => {
+    await writeFile(
+      join(project, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          target: "ES2023",
+          module: "NodeNext",
+          moduleResolution: "NodeNext",
+          strict: true,
+          noEmit: true,
+          allowImportingTsExtensions: true,
+          typeRoots: [join(repo, "node_modules", "@types")],
+          types: ["node"],
+        },
+        files: ["issue-pool.config.ts"],
+      }),
+    );
+    const tsc = join(repo, "node_modules", ".bin", "tsc");
+    await run(tsc, ["-p", "."], { cwd: project });
+    await writeFile(join(project, "typo.config.ts"), fixtureConfig.replace("({ url }) => `Fix ${url}`", "({ nope }) => nope"));
+    const typo = await run(tsc, ["--noEmit", "--module", "NodeNext", "--moduleResolution", "NodeNext", "--strict",
+      "--allowImportingTsExtensions", "--typeRoots", join(repo, "node_modules", "@types"), "--types", "node",
+      "typo.config.ts"], { cwd: project }).catch((error: { stdout: string }) => error);
+    expect(typo.stdout).toContain("Property 'nope' does not exist on type 'WorkerBriefContext'");
+  }, 60_000);
+});
+
 describe("CLI", () => {
   const io = (out: string[], err: string[]) => ({
     stdout: (t: string) => void out.push(t),

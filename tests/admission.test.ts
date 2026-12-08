@@ -87,8 +87,9 @@ describe("admission config", () => {
       maxLoadPercent: 75,
       minDiskMiB: 30720,
       diskPath: undefined,
-      retryDelay: "5 minutes",
-      maxRetries: 6,
+      retryDelay: "2 minutes",
+      maxRetries: 2,
+      minLaunchGapSeconds: 120,
     });
   });
 

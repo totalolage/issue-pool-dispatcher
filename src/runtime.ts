@@ -13,7 +13,11 @@ export interface PoolServices {
   readonly actor: GitHubActor | null;
 }
 
-export type ServicesFactory = (config: PoolConfig) => Promise<PoolServices>;
+export interface ServicesFactory {
+  (config: PoolConfig): Promise<PoolServices>;
+  /** Drops cached services (and their token) after a failure, so the next step rebuilds them. */
+  readonly invalidate?: ((config: PoolConfig) => void) | undefined;
+}
 
 /** App installation tokens are refreshed this long before they expire. */
 const refreshMarginMs = 10 * 60_000;
@@ -28,7 +32,7 @@ const ambientTtlMs = 15 * 60_000;
  */
 export function createServicesFactory(now: () => number = Date.now): ServicesFactory {
   const cache = new WeakMap<PoolConfig, { services: Promise<PoolServices>; until: number }>();
-  return (config) => {
+  const factory = (config: PoolConfig): Promise<PoolServices> => {
     const cached = cache.get(config);
     if (cached !== undefined && now() < cached.until) return cached.services;
     const entry = { services: Promise.resolve(null as unknown as PoolServices), until: now() + ambientTtlMs };
@@ -39,8 +43,9 @@ export function createServicesFactory(now: () => number = Date.now): ServicesFac
         env,
         run: base,
         repo: config.repo,
-        // Some ambient tokens cannot read /user; the actor is needed only to verify reporterId.
-        resolveActor: config.reporterId !== undefined,
+        // Some ambient tokens cannot read /user. The actor verifies reporterId and counts as a
+        // trusted commenter (so the pool finds its own markers) when trustedAuthors is set.
+        resolveActor: config.reporterId !== undefined || (config.trustedAuthors?.length ?? 0) > 0,
       });
       const run = withGitHubAuth(base, auth.env);
       const expires = auth.expiresAt === undefined ? Number.NaN : Date.parse(auth.expiresAt);
@@ -53,6 +58,7 @@ export function createServicesFactory(now: () => number = Date.now): ServicesFac
     });
     return entry.services;
   };
+  return Object.assign(factory, { invalidate: (config: PoolConfig) => void cache.delete(config) });
 }
 
 export const defaultServices: ServicesFactory = createServicesFactory();

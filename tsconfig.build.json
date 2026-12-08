@@ -5,7 +5,7 @@
     "allowImportingTsExtensions": false,
     "outDir": "dist",
     "rootDir": "src",
-    "declaration": false,
+    "declaration": true,
     "sourceMap": false,
     "types": ["node"]
   },

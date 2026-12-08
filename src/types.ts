@@ -95,7 +95,11 @@ export interface WorkflowConfig {
   readonly name: string;
   /** Intake interval for `every(...)`. Default `"5 minutes"`. */
   readonly schedule?: string | undefined;
-  /** Workflow version. Raise it whenever the generated bodies change. Default 1. */
+  /**
+   * Workflow version. Default `poolWorkflowsVersion`, which this package raises
+   * whenever the generated bodies change. Config edits (briefs, labels) need no
+   * new version. Drain unfinished runs before the version changes.
+   */
   readonly version?: number | undefined;
 }
 
@@ -117,6 +121,8 @@ export interface ApprovalConfig extends Omit<AgentSettings, "timeout"> {
   readonly humanName?: string | undefined;
   /** How long the human approval question stays open. Default `"7 days"`. */
   readonly timeout?: string | undefined;
+  /** Time limit per decide-agent attempt. Default `"4 hours"`. */
+  readonly agentTimeout?: string | undefined;
   readonly brief: (ctx: ApprovalBriefContext) => string;
 }
 
@@ -133,9 +139,11 @@ export interface AdmissionConfig {
   readonly minDiskMiB?: number | undefined;
   /** Path whose filesystem must keep `minDiskMiB` free. Default `~/.t3`. */
   readonly diskPath?: string | undefined;
-  /** Durable sleep between admission checks. Default `"5 minutes"`. */
+  /** Durable sleep between admission checks. Default `"2 minutes"`. */
   readonly retryDelay?: string | undefined;
-  /** Admission checks after the first before the run stops. Default 6. */
+  /** Host-wide minimum gap between admitted agent launches, so memory and load reflect the last one. Default 120. */
+  readonly minLaunchGapSeconds?: number | undefined;
+  /** Admission checks after the first before the run stops. Default 2. */
   readonly maxRetries?: number | undefined;
 }
 
@@ -184,6 +192,7 @@ export interface AdmissionLimits {
   readonly diskPath: string | undefined;
   readonly retryDelay: string;
   readonly maxRetries: number;
+  readonly minLaunchGapSeconds: number;
 }
 
 export const defaultAdmissionLimits = {
@@ -192,8 +201,9 @@ export const defaultAdmissionLimits = {
   maxLoadPercent: 75,
   minDiskMiB: 30720,
   diskPath: undefined,
-  retryDelay: "5 minutes",
-  maxRetries: 6,
+  retryDelay: "2 minutes",
+  maxRetries: 2,
+  minLaunchGapSeconds: 120,
 } as const satisfies AdmissionLimits;
 
 export const defaultSuppressionMarkers = [
@@ -239,6 +249,7 @@ export function resolveAdmissionLimits(config: PoolConfig): AdmissionLimits | nu
     diskPath: admission?.diskPath,
     retryDelay: admission?.retryDelay ?? defaultAdmissionLimits.retryDelay,
     maxRetries: admission?.maxRetries ?? defaultAdmissionLimits.maxRetries,
+    minLaunchGapSeconds: admission?.minLaunchGapSeconds ?? defaultAdmissionLimits.minLaunchGapSeconds,
   };
 }
 
@@ -251,3 +262,13 @@ export function resolveMaxWorkers(config: PoolConfig): number {
 export function workerBranchName(prefix: string, issue: number): string {
   return `${prefix}/issue-${issue}`;
 }
+
+/** Default workflow version; raised by this package whenever the generated bodies change. */
+export const poolWorkflowsVersion = 1;
+
+/** Agent defaults: workers and decide agents wait across turns (PR checks, Council) before submitting. */
+export const defaultAgentTiming = {
+  workerTimeout: "24 hours",
+  decideTimeout: "4 hours",
+  quiet: "45 minutes",
+} as const;

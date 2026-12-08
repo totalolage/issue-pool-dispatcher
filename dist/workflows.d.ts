@@ -1,0 +1,65 @@
+import { type HostProbe } from "./admission.ts";
+import { type ServicesFactory } from "./runtime.ts";
+import { type PoolConfig, type Signal } from "./types.ts";
+type Any = any;
+/** The globals T3 Code injects into workflow files. */
+export interface WorkflowGlobals {
+    readonly T3: Any;
+    readonly Effect: Any;
+    readonly Schema: Any;
+    readonly Option: Any;
+    readonly Duration?: Any;
+    readonly Schedule: Any;
+}
+export interface RegisterOptions {
+    /** Absolute path of the project the pool works on (agent `project`, git origin check, collector root). */
+    readonly projectRoot: string;
+    /** Overrides how steps reach GitHub (tests). */
+    readonly services?: ServicesFactory | undefined;
+    /** Overrides host readings for the admission guard (tests). */
+    readonly hostProbe?: HostProbe | undefined;
+}
+export interface PoolWorkflowNames {
+    readonly intake: string;
+    readonly approval: string;
+    readonly worker: string;
+}
+export interface RegisteredPoolWorkflows {
+    readonly names: PoolWorkflowNames;
+    readonly intake: unknown;
+    readonly approval: unknown;
+    readonly worker: unknown;
+}
+/** Payload of approval and worker runs. */
+export interface PoolRunPayload {
+    readonly number: number;
+    readonly title: string;
+    readonly url: string;
+    readonly enrolledBySource?: boolean | undefined;
+    readonly event?: number | undefined;
+}
+/** Run statuses that still hold or will hold work for an issue. */
+export declare const activeStatuses: ReadonlySet<string>;
+export declare function poolWorkflowNames(name: string): PoolWorkflowNames;
+/** Run keys, ending in `/` so prefixes never match a longer issue number. */
+export declare const runKeys: {
+    readonly issuePrefix: (issue: number) => string;
+    /** One run per intake pass that starts it; the request is settled through `store` (see `approvalHandledKey`). */
+    readonly approval: (issue: number, event: number, intakeRunId: string) => string;
+    readonly worker: (issue: number, intakeRunId: string) => string;
+};
+/** Throws a descriptive error for a config the workflows cannot run. */
+export declare function validatePoolConfig(config: PoolConfig): void;
+/** Strips undefined and extra fields so a collector's output fits its journal schema. */
+export declare function normalizeSignals(signals: ReadonlyArray<Signal>): Signal[];
+/** Library-owned instructions appended to the worker brief. */
+export declare const workerResultGuide = "Submit the structured result only when your work on this issue is finished:\n- status: \"completed\" (fixed, merged or closed with a verified disposition), \"not-actionable\", \"needs-human\" (handed to a person), or \"blocked\".\n- summary: what you did and the outcome. pullRequests: URLs of the pull requests you opened.\nWhile you wait for checks, reviews, Council or a person, end your turn without submitting; the pool keeps your agent slot until you submit.";
+/** Library-owned instructions appended to the approval brief. */
+export declare function approvalVerdictGuide(humanName: string): string;
+/**
+ * Registers `<name>-intake`, `<name>-approval` and `<name>-worker` with T3.
+ * Call it from a workflow file with the injected globals:
+ * `registerPoolWorkflows({ T3, Effect, Schema, Option, Duration, Schedule }, config, { projectRoot })`.
+ */
+export declare function registerPoolWorkflows(globals: WorkflowGlobals, config: PoolConfig, options: RegisterOptions): RegisteredPoolWorkflows;
+export {};

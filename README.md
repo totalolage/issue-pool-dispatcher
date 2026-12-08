@@ -10,9 +10,9 @@ Version 0.2 replaces the systemd timer, `flock`, `pool.sqlite`, T3 SQLite scrapi
 
 | Workflow | Started by | Does |
 | --- | --- | --- |
-| `<name>-intake` | `every(workflow.schedule)` (default 5 minutes), `concurrency: 1` | Verifies repository identity and git origin, runs each collector in its own `step`, files or updates issues (at most `maxIssuesPerPass` new issues per pass), then starts approval and worker runs in priority order up to the free agent capacity. Ends as `skipped` ("no new work") when it filed, appended and started nothing and every collector succeeded. |
+| `<name>-intake` | `every(workflow.schedule)` (default 5 minutes), `concurrency: 1` | Verifies repository identity and git origin, runs each collector in its own `step`, files or updates issues (at most `maxIssuesPerPass` new issues per pass), then starts approval and worker runs in priority order up to the free agent capacity. A busy host starts nothing. Ends as `skipped` ("no new work") when it filed, appended and started nothing and nothing failed. Its steps never pause the run: a failed collector, filing or comment is reported in the result and tagged `collector-failed` / `intake-failed`, and a failed identity check or dispatch plan stops the pass, so a GitHub outage cannot leave the single intake place held by a paused run. |
 | `<name>-approval` | intake, key `issue/<n>/approval/<labeled event id>/<intake run id>/` | Inside the agent pool: host admission, a live re-check, then `agent("decide")` returning a typed verdict. A Council consensus with a decision is recorded on the issue and the labels move `approval-needed` → `planned`. Anything else becomes an `ask` (approve / reject / defer) for the human, with the verdict as its data. |
-| `<name>-worker` | intake, key `issue/<n>/worker/<intake run id>/` | Inside the agent pool: host admission (durable sleeps between re-checks), a live availability re-check, the claim label, then `agent("work")` in a `{ type: "worktree", baseRef: "origin/<baseBranch>", startFromOrigin: true }` workspace linked to the issue. |
+| `<name>-worker` | intake, key `issue/<n>/worker/<intake run id>/` | Inside the agent pool: host admission (a few short durable sleeps between re-checks), a live availability re-check, the claim label, then `agent("work")` in a `{ type: "worktree", baseRef: "origin/<baseBranch>", startFromOrigin: true }` workspace linked to the issue. The worker submits `{ status, summary, pullRequests }` when it is finished; until then it ends waiting turns without submitting (`quiet` 45 minutes, `timeout` 24 hours by default), so its pool place covers the whole job. |
 
 Rules the workflows follow:
 
@@ -39,7 +39,7 @@ The decide agent must submit this structure (the library appends a short guide t
 }
 ```
 
-Only `agent-decision` + `council-consensus` with a non-empty `decision` skips the human. The issue gets a `<!-- issue-pool-council {...} -->` comment. A human approval adds `<!-- issue-pool-human {...} -->` and a rejection adds `<!-- issue-pool-human-rejected {...} -->`. Answer pending questions on T3's Workflows page or with `t3 workflow questions --kind approval`.
+Only `agent-decision` + `council-consensus` with a non-empty `decision` and `councilInput` skips the human. Before any release the run re-checks that the issue still awaits approval for the same labeled event. The issue gets a `<!-- issue-pool-council {...} -->` comment. A human approval adds `<!-- issue-pool-human {...} -->` and a rejection adds `<!-- issue-pool-human-rejected {...} -->`. Answer pending questions on T3's Workflows page or with `t3 workflow questions --kind approval`.
 
 ## Configuration
 
@@ -78,12 +78,14 @@ export default definePool({
     humanName: "Filip",
     timeout: "7 days",                 // how long the human question stays open (default)
     brief: ({ repo, issue, url, humanName }) => `Decide ${url} ...`,
+    agentTimeout: "4 hours",           // per decide-agent attempt (default); quiet defaults to 45 minutes
     // model, runtimeMode, interactionMode, quiet: passed to the decide agent
   },
   worker: {
     title: ({ issue }) => `Acme issue #${issue}`,
     brief: ({ repo, issue, title, url, branch }) => `$full-send\n\nOwn ${url} ...`,
-    // model: { instanceId, model, options }, runtimeMode, interactionMode, timeout, quiet
+    // model: { instanceId, model, options }, runtimeMode, interactionMode,
+    // timeout (default "24 hours"), quiet (default "45 minutes")
   },
   admission: {
     maxWorkers: 2,        // agents at once (workers + approval decisions)
@@ -91,8 +93,9 @@ export default definePool({
     maxLoadPercent: 75,   // 1-minute loadavg / availableParallelism * 100
     minDiskMiB: 30720,    // statfs(diskPath) bavail * bsize
     diskPath: "~/.t3",    // default: $T3CODE_HOME or ~/.t3
-    retryDelay: "5 minutes",
-    maxRetries: 6,        // re-checks before the run stops; the next intake pass tries again
+    retryDelay: "2 minutes",
+    maxRetries: 2,        // re-checks before the run stops; the next intake pass tries again
+    minLaunchGapSeconds: 120, // host-wide gap between agent launches (store), so readings include the last one
   },                      // or `admission: false` to skip the host guard (maxWorkers stays 2)
 });
 ```
@@ -134,7 +137,9 @@ registerPoolWorkflows({ T3, Effect, Schema, Option, Duration, Schedule }, config
 });
 ```
 
-It imports the project's installed copy of the package through its built `dist/index.js`, because Node does not strip types under `node_modules`. T3 reloads workflow files when they change, but not the modules they import. After editing the config or upgrading the package, restart the T3 Code server, and raise `workflow.version` whenever the generated workflow bodies change while runs are unfinished.
+It imports the project's installed copy of the package through its built `dist/index.js`, because Node does not strip types under `node_modules`. T3 reloads workflow files when they change, but not the modules they import. After editing the config or upgrading the package, restart the T3 Code server.
+
+Versions: leave `workflow.version` unset to use the package's `poolWorkflowsVersion`, which changes only when the generated bodies change. Config edits (briefs, labels, limits) need no new version. T3 refuses to load a file that drops a version with unfinished runs, and approval questions can stay open for days, so drain before a version change: answer or cancel the pool's waiting and paused runs (`t3 workflow list`, `t3 workflow cancel <run>`), then install and restart.
 
 ## Cutover from 0.1 (systemd)
 
