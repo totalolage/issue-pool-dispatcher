@@ -54,7 +54,12 @@ export function validatePoolConfig(config) {
     const maxWorkers = resolveMaxWorkers(config);
     if (!Number.isSafeInteger(maxWorkers) || maxWorkers < 1)
         problems.push("admission.maxWorkers must be a positive integer");
-    const maxRetries = resolveAdmissionLimits(config)?.maxRetries ?? 0;
+    const limits = resolveAdmissionLimits(config);
+    const maxDispatches = limits?.maxDispatchesPerRound;
+    if (maxDispatches !== undefined && (!Number.isSafeInteger(maxDispatches) || maxDispatches < 1)) {
+        problems.push("admission.maxDispatchesPerRound must be a positive integer");
+    }
+    const maxRetries = limits?.maxRetries ?? 0;
     if (!Number.isSafeInteger(maxRetries) || maxRetries < 0)
         problems.push("admission.maxRetries must be a non-negative integer");
     const maxIssues = config.intake?.maxIssuesPerPass ?? 3;
@@ -604,7 +609,7 @@ export function registerPoolWorkflows(globals, config, options) {
             const selected = [];
             const skipped = [];
             for (const candidate of plan.candidates) {
-                if (capacity <= 0)
+                if (capacity <= 0 || selected.length >= (limits?.maxDispatchesPerRound ?? maxWorkers))
                     break;
                 if (hasActiveRun(candidate.number))
                     continue;

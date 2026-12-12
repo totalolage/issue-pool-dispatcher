@@ -120,6 +120,8 @@ export interface WorkerConfig extends AgentSettings {
 export interface AdmissionConfig {
     /** Concurrent worker and approval-decision agents. Default 2. */
     readonly maxWorkers?: number | undefined;
+    /** New worker and approval runs combined per intake pass. Defaults to all free places. */
+    readonly maxDispatchesPerRound?: number | undefined;
     readonly minMemoryMiB?: number | undefined;
     readonly maxLoadPercent?: number | undefined;
     readonly minDiskMiB?: number | undefined;
@@ -169,6 +171,7 @@ export interface ResolvedLabels {
 }
 export interface AdmissionLimits {
     readonly maxWorkers: number;
+    readonly maxDispatchesPerRound?: number | undefined;
     readonly minMemoryMiB: number;
     readonly maxLoadPercent: number;
     readonly minDiskMiB: number;
