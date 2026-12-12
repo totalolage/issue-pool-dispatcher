@@ -73,9 +73,13 @@ class FakeTracker implements IssueTracker {
   }
   async addLabel(number: number, label: string) {
     this.calls.push(`add ${number} ${label}`);
+    const item = this.issues.find(i => i.number === number);
+    if (item && label === "pool:claimed") Object.assign(item, { claimed: true });
   }
   async removeLabel(number: number, label: string) {
     this.calls.push(`remove ${number} ${label}`);
+    const item = this.issues.find(i => i.number === number);
+    if (item && label === "pool:claimed") Object.assign(item, { claimed: false });
   }
   async comment(number: number, body: string) {
     this.calls.push(`comment ${number}`);
@@ -127,8 +131,7 @@ function baseConfig(overrides: Partial<PoolConfig> = {}): PoolConfig {
   });
 }
 
-function setup(config: PoolConfig = baseConfig(), tracker = new FakeTracker(), hostProbe = roomyHost) {
-  const t3 = createFakeT3();
+function setup(config: PoolConfig = baseConfig(), tracker = new FakeTracker(), hostProbe = roomyHost, t3 = createFakeT3()) {
   const services = async (): Promise<PoolServices> => ({
     run: async () => {
       throw new Error("no commands in tests");
@@ -157,16 +160,275 @@ const workDone = { agents: { work: () => ({ status: "completed", summary: "fixed
 const agentCall = (journal: ReadonlyArray<JournalEntry>, name: string) =>
   journal.find((e) => e.kind === "agent" && e.name === name);
 
+const tick = { scheduledAt: "2026-12-11T00:00:00Z" };
+function tracked(issues: PoolIssue[]) {
+  const tracker = new FakeTracker(issues);
+  tracker.addLabel = async (n, label) => {
+    const i = await tracker.readIssue(n);
+    if (label === "pool:claimed") Object.assign(i, { claimed: true, labels: [...i.labels, label] });
+  };
+  tracker.removeLabel = async (n, label) => {
+    const i = await tracker.readIssue(n);
+    if (label === "pool:claimed") Object.assign(i, { claimed: false, labels: i.labels.filter((l) => l !== label) });
+  };
+  const model = { instanceId: "codex", model: "gpt-6.3-astra" };
+  return setup(
+    baseConfig({
+      admission: false,
+      intake: { collectors: [{ name: "fixture", collect: async () => [] }] },
+      worker: { ...baseConfig().worker, model },
+      approval: { ...baseConfig().approval!, model },
+    }),
+    tracker,
+  );
+}
+test("explicit provider exhaustion throttles subsequent intake", async () => {
+  const { t3 } = tracked([issue(1), issue(2)]);
+  await t3.execute("acme-worker", payload(1), {
+    agents: {
+      work: () => ({
+        status: "blocked",
+        summary: "You've hit your usage limit. Try again in 5 hours.",
+        pullRequests: [],
+      }),
+    },
+    asks: { recover: { choice: "keep claimed" } },
+  });
+  await t3.execute("acme-intake", tick);
+  expect(t3.registry).toHaveLength(0);
+});
+test("closed work suppresses same-source duplicate", async () => {
+  const body = sourceMarker("same");
+  const original = issue(1, { body });
+  const { t3 } = tracked([original, issue(2, { body })]);
+  await t3.execute("acme-worker", payload(1), {
+    agents: {
+      work: () => {
+        Object.assign(original, { state: "closed", closedAt: "2026-12-10T00:00:00Z" });
+        return { status: "not-actionable", summary: "Verified obsolete and closed", pullRequests: [] };
+      },
+    },
+  });
+  await t3.execute("acme-intake", tick);
+  expect(t3.registry).toHaveLength(0);
+});
+test("provider still exhausted on the next half hour", async () => {
+  const { t3, tracker } = tracked([issue(1, { approval: true, labels: ["approval-needed"] })]);
+  tracker.events.set(1, 21);
+  const real = Date.now;
+  let now = real();
+  Date.now = () => now;
+  try {
+    for (let i = 0; i < 3; i++) {
+      await t3.execute("acme-intake", { scheduledAt: new Date(now).toISOString() });
+      const run = t3.registry.at(-1)!;
+      if (run.status === "waiting") {
+        const worker = await t3.execute("acme-approval", run.payload, {
+          agents: {
+            decide: () => {
+              throw new Error("Usage limit reached until tomorrow");
+            },
+          },
+        });
+        run.status = worker.outcome;
+      }
+      now += 31 * 60 * 1000;
+    }
+    expect(t3.registry).toHaveLength(1);
+  } finally {
+    Date.now = real;
+  }
+});
+test("issue closes while waiting on recovery", async () => {
+  const original = issue(1);
+  const { t3 } = tracked([original]);
+  await t3.execute("acme-worker", payload(1), {
+    agents: { work: () => ({ status: "blocked", summary: "Pending merge", pullRequests: [] }) },
+    asks: {
+      get recover() {
+        Object.assign(original, { state: "closed", closedAt: "2026-12-11T00:00:00Z" });
+        return { choice: "keep claimed" };
+      },
+    },
+  });
+  expect(original.claimed).toBe(false);
+});
+test("reopening during paused label cleanup", async () => {
+  const original = issue(1);
+  const { t3, tracker } = tracked([original]);
+  const remove = tracker.removeLabel;
+  tracker.removeLabel = async () => {
+    throw new Error("rate limited");
+  };
+  const finished = { status: "completed", summary: "closed", pullRequests: [] };
+  const paused = await t3.execute("acme-worker", payload(1), {
+    agents: {
+      work: () => {
+        Object.assign(original, { state: "closed", closedAt: "2026-12-10T00:00:00Z" });
+        return finished;
+      },
+    },
+  });
+  expect(paused.outcome).toBe("paused");
+  tracker.removeLabel = remove;
+  Object.assign(original, { state: "open", closedAt: null });
+  const resumed = await t3.execute("acme-worker", payload(1), { agents: { work: () => finished } }, paused);
+  expect(resumed.outcome).not.toBe("completed");
+});
+
+test("keep claimed after closure is reversed during removal", async () => {
+  const item = issue(1, { labels: ["issue-pool"] });
+  const { t3, tracker } = tracked([item]);
+  const remove = tracker.removeLabel;
+  tracker.removeLabel = async (n, label) => {
+    await remove(n, label);
+    Object.assign(item, { state: "open", closedAt: null });
+  };
+  await t3.execute("acme-worker", payload(1), {
+    agents: {
+      work: () => {
+        Object.assign(item, { state: "closed", closedAt: "2026-12-10T00:00:00Z" });
+        return { status: "blocked", summary: "investigation pending", pullRequests: [] };
+      },
+    },
+    asks: {
+      get recover() {
+        expect(item.claimed).toBe(true);
+        return { choice: "keep claimed" };
+      },
+    },
+  });
+  await t3.execute("acme-intake", tick);
+  expect(item.claimed).toBe(true);
+  expect(t3.registry).toHaveLength(0);
+});
+test("keep claimed completing during the GitHub read still protects its duplicate group", async () => {
+  const body = sourceMarker("reopened");
+  const owner = issue(2, { body });
+  const { t3, tracker } = tracked([issue(1, { body }), owner]);
+  const live = { id: "owner", workflow: "acme-worker", key: "issue/2/worker/old/", status: "running", payload: payload(2) };
+  t3.registry.push(live);
+  // Return the stale list fetched before the operator retained ownership.
+  tracker.hasOpenBlockers = async () => {
+    live.status = "stopped";
+    tracker.issues = [issue(1, { body }), issue(2, { body, claimed: true })];
+    return false;
+  };
+  await t3.execute("acme-intake", tick);
+  expect(live.status).toBe("stopped");
+  expect(t3.registry).toHaveLength(1);
+});
+
+test("a resumed owner beyond the global history cap still protects its sibling", async () => {
+  const body = sourceMarker("reopened");
+  const t3 = createFakeT3();
+  const tracker = new FakeTracker([issue(1, { body }), issue(2, { body })]);
+  for (let i = 3; i < 503; i++) {
+    t3.registry.push({ id: String(i), workflow: "acme-worker", key: `issue/${i}/worker/x/`, status: "completed", payload: payload(i) });
+  }
+  const owner = { id: "owner", workflow: "acme-worker", key: "issue/2/worker/x/", status: "paused", payload: payload(2) };
+  t3.registry.push(owner);
+  const { T3, Effect } = t3.globals;
+  const list = T3.runs;
+  T3.runs = (filter = {}) => list(filter).pipe(Effect.map(rows => {
+    if (filter.status === "running") owner.status = "running";
+    return rows.slice(0, 500);
+  }));
+  setup(baseConfig(), tracker, roomyHost, t3);
+  tracker.hasOpenBlockers = async () => {
+    owner.status = "stopped";
+    tracker.issues = [issue(1, { body }), issue(2, { body, claimed: true })];
+    return false;
+  };
+  const result = await t3.execute("acme-intake", tick);
+  expect(result.outcome).toBe("skipped");
+  expect(owner.status).toBe("stopped");
+  expect(t3.registry).toHaveLength(501);
+});
+
+test("active recovery protects an unclaimed sibling during retries and human waits", async () => {
+  for (const status of ["paused", "running", "waiting"]) {
+    const body = sourceMarker("reopened");
+    const { t3 } = tracked([issue(1, { body }), issue(2, { body }), issue(3)]);
+    t3.registry.push({
+      id: "recovering", workflow: "acme-worker", key: "issue/2/worker/old/", status,
+      kind: "recovery", payload: payload(2),
+    });
+    await t3.execute("acme-intake", tick);
+    expect(t3.registry.map(r => r.key.split("/")[1])).toEqual(["2", "3"]);
+  }
+});
+
+test("manual handoff on provider exhaustion", async () => {
+  const { t3 } = tracked([issue(1), issue(2)]);
+  await t3.execute("acme-worker", payload(1), {
+    agents: {
+      work: () => ({
+        status: "needs-human",
+        summary: "You've hit your usage limit. Ask the operator to restore Codex quota.",
+        pullRequests: [],
+      }),
+    },
+    asks: { recover: { choice: "keep claimed" } },
+  });
+  await t3.execute("acme-intake", tick);
+  expect(t3.registry).toHaveLength(0);
+});
+test("closure while retrying explicit release", async () => {
+  const body = sourceMarker("same");
+  const item = issue(1, { body });
+  const { t3, tracker } = tracked([item, issue(2, { body })]);
+  const remove = tracker.removeLabel;
+  tracker.removeLabel = async () => {
+    throw new Error("unavailable");
+  };
+  const script = {
+    agents: { work: () => ({ status: "blocked", summary: "pending", pullRequests: [] }) },
+    asks: { recover: { choice: "requeue" } },
+  };
+  const paused = await t3.execute("acme-worker", payload(1), script);
+  expect(paused.outcome).toBe("paused");
+  tracker.removeLabel = remove;
+  Object.assign(item, { state: "closed", closedAt: "2026-12-10T00:00:00Z" });
+  await t3.execute("acme-worker", payload(1), script, paused);
+  await t3.execute("acme-intake", tick);
+  expect(t3.registry).toHaveLength(0);
+});
+test("an unrelated quota mentioned in a blocker should not disable this provider", async () => {
+  const { t3 } = tracked([issue(1), issue(2)]);
+  await t3.execute("acme-worker", payload(1), {
+    agents: {
+      work: () => ({
+        status: "blocked",
+        summary: "Waiting for product to decide the account quota for free users.",
+        pullRequests: [],
+      }),
+    },
+    asks: { recover: { choice: "keep claimed" } },
+  });
+  await t3.execute("acme-intake", tick);
+  expect(t3.registry).toHaveLength(1);
+});
+test("structured provider exhaustion overrides a generic handoff", async () => {
+  const { t3 } = tracked([issue(1), issue(2)]);
+  await t3.execute("acme-worker", payload(1), {
+    agents: { work: () => ({ status: "blocked", providerExhausted: true, summary: "try later", pullRequests: [] }) },
+    asks: { recover: { choice: "keep claimed" } },
+  });
+  await t3.execute("acme-intake", tick);
+  expect(t3.registry).toHaveLength(0);
+});
+
 describe("registration", () => {
   test("registers intake, approval and worker with T3 options", () => {
     const { t3, registered } = setup();
     expect(registered.names).toEqual({ intake: "acme-intake", approval: "acme-approval", worker: "acme-worker" });
     const intake = t3.definitions.get("acme-intake")?.options;
-    expect(intake.version).toBe(1);
+    expect(intake.version).toBe(2);
     expect(intake.concurrency).toBe(1);
     expect(intake.triggers).toEqual([{ every: "5 minutes" }]);
     expect(t3.definitions.get("acme-approval")?.options.asks).toEqual({ approval: "Issue approval required" });
-    expect(t3.definitions.get("acme-worker")?.options.version).toBe(1);
+    expect(t3.definitions.get("acme-worker")?.options.version).toBe(2);
   });
 
   test("honours schedule and version, and skips approval when not configured", () => {
@@ -195,17 +457,47 @@ describe("registration", () => {
 });
 
 describe("worker", () => {
+  test("never counts unfinished work as delivered and only requeues on request", async () => {
+    for (const status of ["blocked", "needs-human", "completed", "not-actionable"]) {
+      const { t3, tracker } = setup(baseConfig(), new FakeTracker([issue(12)]));
+      const result = await t3.execute("acme-worker", payload(12), {
+        agents: { work: () => ({ status, summary: "pending", pullRequests: [] }) },
+        asks: { recover: { choice: status === "blocked" ? "requeue" : "keep claimed" } },
+      });
+      expect(result.outcome).toBe("stopped");
+      expect(result.journal.find(e => e.kind === "ask")?.options.data.status).toBe(status);
+      expect(tracker.calls.includes("remove 12 pool:claimed")).toBe(status === "blocked");
+    }
+  });
+
+  test("a failed provider throttles dispatch without losing ownership or holding capacity forever", async () => {
+    const { t3, tracker } = setup(baseConfig(), new FakeTracker([issue(12), issue(13), issue(14)]));
+    const failed = await t3.execute("acme-worker", payload(12), {
+      agents: { work: () => { throw new Error("turn cut short"); } },
+    });
+    expect(failed.outcome).toBe("stopped");
+    expect(tracker.calls).not.toContain("remove 12 pool:claimed");
+    const tick = { scheduledAt: "2026-12-08T10:00:00.000Z" };
+    await t3.execute("acme-intake", tick);
+    expect(t3.registry).toHaveLength(0);
+    t3.store.set("issue-pool/cooldown/acme/app/default", 0);
+    t3.registry.push({ id: "waiting", workflow: "acme-worker", key: "issue/12/worker/x/", status: "waiting", kind: "recovery", payload: {} });
+    await t3.execute("acme-intake", tick);
+    expect(t3.registry.map(r => r.key.split("/")[1])).toEqual(["12", "13", "14"]);
+  });
+
   test("admits, re-checks, claims and launches an isolated worktree agent inside the pool", async () => {
-    const { t3, tracker } = setup();
+    const { t3, tracker } = setup(baseConfig(), new FakeTracker([issue(12, { state: "closed" })]));
     const result = await t3.execute("acme-worker", payload(12), workDone);
     expect(result.outcome).toBe("completed");
-    expect(result.steps).toEqual(["repository", "admission/0", "availability", "claim-label", "claim"]);
+    expect(result.steps).toEqual(["repository", "admission/0", "availability", "claim-label", "claim", "release-closed"]);
     expect(result.journal.find((e) => e.kind === "within")).toMatchObject({ name: "acme:agents", options: { limit: 2 } });
     expect(tracker.calls).toEqual([
       `origin ${projectRoot}`,
       "available worker 12",
       "ensure-claim-label",
       "add 12 pool:claimed",
+      "remove 12 pool:claimed",
     ]);
     const { returns, ...work } = agentCall(result.journal, "work")?.options;
     expect(returns).toBeDefined();
@@ -237,7 +529,7 @@ describe("worker", () => {
   });
 
   test("skips the host guard with admission: false but keeps the pool limit", async () => {
-    const { t3 } = setup(baseConfig({ admission: false }));
+    const { t3 } = setup(baseConfig({ admission: false }), new FakeTracker([issue(12, { state: "closed" })]));
     const result = await t3.execute("acme-worker", payload(12), workDone);
     expect(result.outcome).toBe("completed");
     expect(result.steps).not.toContain("admission/0");
@@ -327,7 +619,8 @@ describe("approval", () => {
     const result = await t3.execute("acme-approval", payload(5), {
       agents: { decide: () => verdict({ classification: "maybe" }) },
     });
-    expect(result.outcome).toBe("paused");
+    expect(result.outcome).toBe("stopped");
+    expect(result.reason).toContain("provider backoff");
   });
 });
 
@@ -593,14 +886,15 @@ describe("capacity, outages and rechecks", () => {
   const human = verdict({ classification: "human-required", outcome: "human-required" });
 
   test("a host-wide launch gap holds back a second agent until the first shows in host readings", async () => {
-    const { t3, tracker } = setup();
+    const closed = new FakeTracker([issue(1, { state: "closed" }), issue(2, { state: "closed" })]);
+    const { t3, tracker } = setup(baseConfig(), closed);
     expect((await t3.execute("acme-worker", payload(1), workDone)).outcome).toBe("completed");
     const second = await t3.execute("acme-worker", payload(2), workDone);
     expect(second).toMatchObject({ outcome: "stopped" });
     expect(second.reason).toContain("another agent started less than 120s ago");
     expect(t3.store.has("issue-pool/host/last-launch")).toBe(true);
     expect(tracker.calls).not.toContain("add 2 pool:claimed");
-    const relaxed = setup(baseConfig({ admission: { minLaunchGapSeconds: 0 } }));
+    const relaxed = setup(baseConfig({ admission: { minLaunchGapSeconds: 0 } }), closed);
     await relaxed.t3.execute("acme-worker", payload(1), workDone);
     expect((await relaxed.t3.execute("acme-worker", payload(2), workDone)).outcome).toBe("completed");
   });

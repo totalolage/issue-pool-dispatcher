@@ -11,8 +11,8 @@ Version 0.2 replaces the systemd timer, `flock`, `pool.sqlite`, T3 SQLite scrapi
 | Workflow | Started by | Does |
 | --- | --- | --- |
 | `<name>-intake` | `every(workflow.schedule)` (default 5 minutes), `concurrency: 1` | Verifies repository identity and git origin, runs each collector in its own `step`, files or updates issues (at most `maxIssuesPerPass` new issues per pass), then starts approval and worker runs in priority order up to the free agent capacity. A busy host starts nothing. Ends as `skipped` ("no new work") when it filed, appended and started nothing and nothing failed. Its steps never pause the run: a failed collector, filing or comment is reported in the result and tagged `collector-failed` / `intake-failed`, and a failed identity check or dispatch plan stops the pass, so a GitHub outage cannot leave the single intake place held by a paused run. |
-| `<name>-approval` | intake, key `issue/<n>/approval/<labeled event id>/<intake run id>/` | Inside the agent pool: host admission, a live re-check, then `agent("decide")` returning a typed verdict. A Council consensus with a decision is recorded on the issue and the labels move `approval-needed` → `planned`. Anything else becomes an `ask` (approve / reject / defer) for the human, with the verdict as its data. |
-| `<name>-worker` | intake, key `issue/<n>/worker/<intake run id>/` | Inside the agent pool: host admission (a few short durable sleeps between re-checks), a live availability re-check, the claim label, then `agent("work")` in a `{ type: "worktree", baseRef: "origin/<baseBranch>", startFromOrigin: true }` workspace linked to the issue. The worker submits `{ status, summary, pullRequests }` when it is finished; until then it ends waiting turns without submitting (`quiet` 45 minutes, `timeout` 24 hours by default), so its pool place covers the whole job. |
+| `<name>-approval` | intake, key `issue/<n>/approval/<labeled event id>/<intake run id>/` | Inside the agent pool: host admission, a live re-check, then `agent.try("decide")` returning a typed verdict. A Council consensus with a decision is recorded on the issue and the labels move `approval-needed` → `planned`. Anything else becomes an `ask` (approve / reject / defer) for the human, with the verdict as its data. |
+| `<name>-worker` | intake, key `issue/<n>/worker/<intake run id>/` | Inside the agent pool: host admission (a few short durable sleeps between re-checks), a live availability re-check, the claim label, then `agent.try("work")` in a `{ type: "worktree", baseRef: "origin/<baseBranch>", startFromOrigin: true }` workspace linked to the issue. The worker submits `{ status, summary, pullRequests }` when it is finished; until then it ends waiting turns without submitting (`quiet` 45 minutes, `timeout` 24 hours by default), so its pool place covers the whole job. |
 
 Rules the workflows follow:
 
@@ -21,6 +21,14 @@ Rules the workflows follow:
 - Set `admission.maxDispatchesPerRound: 1` to start at most one new worker or approval run per pool per intake pass. This positive integer limits new starts independently of `maxWorkers`. Skipped candidates use no budget. Omit it to fill all free places.
 - The intake never starts a second run for an issue that already has a running, waiting or paused run. An approval request is the latest `labeled` event of the approval label. Once a run decides it (Council release, approve, reject, defer or question timeout), the run records that in `store` and the request is not asked again until someone removes and re-adds the label. A run that stops before deciding, for example because the host stayed busy, leaves the request open for a later pass.
 - Workflow files load under Node's type stripping and import nothing from `effect`. `registerPoolWorkflows(globals, config, options)` takes T3's injected `{ T3, Effect, Schema, Option, Duration, Schedule }`.
+
+### Recovery in workflow version 2
+
+A worker must report a finished disposition and the issue must be closed on GitHub. Closed issues lose the pool claim. For an open issue the workflow releases capacity and asks a recovery question, including when a worker reports success prematurely. Check existing branches, PRs and sessions first. Choose `requeue` to remove the claim and let intake repeat its live checks, or `keep claimed` for manual ownership. The latter ends the run as stopped. Use `t3 workflow questions --kind recovery` to find pending decisions.
+
+Usage limits, quota errors and opaque cut-short turns hold further dispatches on that provider and model until an operator verifies recovery. Run `t3 workflow store list issue-pool/cooldown/` and clear just the recovered key with `t3 workflow store delete <key>`. Other agent failures apply a 30-minute hold. A closed issue retains its closure timestamp in the store so duplicate detection survives label cleanup. Project defaults without a configured model use a repository-specific hold. Intake still collects signals. Failed approval attempts leave the original request pending for a later pass. A hold affects new dispatch plans, so already admitted work may still run.
+
+Keep version 1 registered for unfinished runs when upgrading. Register version 2 alongside it using the updated package and a separate import path. Retain the original definition and its dependencies until every old run ends.
 
 ### Approval verdict
 
@@ -63,7 +71,7 @@ export default definePool({
   branchPrefix: "issue-pool",          // default; brief context `branch` = issue-pool/issue-<n>
   envFile: "/home/dev/.config/issue-pool/issue-pool.env", // KEY=VALUE lines for gh and collectors
   extraPath: ["%h/.npm-global/bin"],   // prepended to PATH; ~/ and %h/ expand to $HOME
-  workflow: { name: "acme-pool", schedule: "5 minutes", version: 1 },
+  workflow: { name: "acme-pool", schedule: "5 minutes" },
   intake: {
     maxIssuesPerPass: 3,
     poolLabel: "issue-pool",

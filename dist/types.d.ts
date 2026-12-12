@@ -199,7 +199,7 @@ export declare function resolveAdmissionLimits(config: PoolConfig): AdmissionLim
 export declare function resolveMaxWorkers(config: PoolConfig): number;
 export declare function workerBranchName(prefix: string, issue: number): string;
 /** Default workflow version; raised by this package whenever the generated bodies change. */
-export declare const poolWorkflowsVersion = 1;
+export declare const poolWorkflowsVersion = 2;
 /** Agent defaults: workers and decide agents wait across turns (PR checks, Council) before submitting. */
 export declare const defaultAgentTiming: {
     readonly workerTimeout: "24 hours";
