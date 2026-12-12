@@ -573,14 +573,17 @@ export function registerPoolWorkflows(
       const repo = (yield* repositoryStep()) as RepositoryInfo;
       const ctx: ApprovalBriefContext = { ...issueContext(repo, issue), humanName };
       // A run stopped before a decision (busy host, issue not pending) leaves the request open for a later pass.
-      const handled = issue.event === undefined ? null :
-        store.entry(approvalHandledKey(issue.number, issue.event), ApprovalHandled);
+      // A manual start must own the same durable request as an intake start.
+      const event = issue.event ?? (yield* step("approval-event", { returns: S.NullOr(S.Number), retry },
+        withServices(({ tracker }) => tracker.approvalRequestEvent(issue.number)))) as number | null;
+      if (event === null) return yield* stop("no approval label event to decide");
+      const handled = store.entry(approvalHandledKey(issue.number, event), ApprovalHandled);
       const settle = (outcome: string) =>
         step(
           "settle",
           { returns: S.Null },
           Effect.gen(function* () {
-            if (handled) yield* handled.update((old: Any) =>
+            yield* handled.update((old: Any) =>
               Option.isSome(old) && old.value.run !== run.id ? old.value : { outcome, run: run.id });
             return null;
           }),
@@ -588,13 +591,20 @@ export function registerPoolWorkflows(
       const record = (kind: string) =>
         `<!-- issue-pool-${kind} ${JSON.stringify({ repoId: repo.id, issue: issue.number, run: run.id })} -->`;
 
-      const currentRequest = async (tracker: PoolServices["tracker"]) => {
+      const currentRequest = async (tracker: PoolServices["tracker"], applying?: "approve" | "council" | "reject") => {
         const availability = await tracker.isAvailable(issue.number, "approval", sourceEnrollment(issue));
-        return availability.available &&
-          (issue.event === undefined || (await tracker.approvalRequestEvent(issue.number)) === issue.event);
+        if ((await tracker.approvalRequestEvent(issue.number)) !== event) return false;
+        if (availability.available) return true;
+        if (!applying) return false;
+        // A dependency prevents dispatch, but cannot invalidate a rejection.
+        if (availability.blocked && applying === "reject") return true;
+        const live = await tracker.readIssue(issue.number);
+        if (live.state !== "open" || !live.approval) return false;
+        // Keep the journaled decision and any partial writes for this run to resume.
+        throw new Error(`Approval event ${event} temporarily unavailable: ${availability.reason}`);
       };
       const stillRequested = (name: string) => step(name, { returns: S.Boolean, retry }, Effect.gen(function* () {
-        if (handled && Option.isSome(yield* handled.get)) return false;
+        if (Option.isSome(yield* handled.get)) return false;
         return yield* withServices(({ tracker }) => currentRequest(tracker));
       }));
 
@@ -602,8 +612,7 @@ export function registerPoolWorkflows(
       // resume a partially applied decision. Recheck live state on every write retry.
       const applyDecision = (outcome: "council" | "approve" | "reject", body: string) => Effect.gen(function* () {
         const owner = yield* step("recheck", { returns: S.Boolean, retry }, Effect.gen(function* () {
-          if (!(yield* withServices(({ tracker }) => currentRequest(tracker)))) return false;
-          if (!handled) return true;
+          if (!(yield* withServices(({ tracker }) => currentRequest(tracker, outcome)))) return false;
           const reservation = yield* handled.update((old: Any) =>
             Option.isSome(old) ? old.value : { outcome: "applying", run: run.id });
           return Option.isSome(reservation) && reservation.value.run === run.id && reservation.value.outcome === "applying";
@@ -615,7 +624,7 @@ export function registerPoolWorkflows(
         if (!owner) return yield* superseded();
         const write = (name: string, change: (tracker: PoolServices["tracker"]) => Promise<void>) =>
           step(name, { returns: S.Boolean, retry }, withServices(async ({ tracker }) => {
-            if (!(await currentRequest(tracker))) return false;
+            if (!(await currentRequest(tracker, outcome))) return false;
             await change(tracker);
             return true;
           }));
@@ -637,7 +646,7 @@ export function registerPoolWorkflows(
 
       let threadId: string | null = null;
       const binding = () => ({
-        version: 3, runId: run.id, threadId, issueUrl: issue.url, event: issue.event ?? null,
+        version: 3, runId: run.id, threadId, issueUrl: issue.url, event,
       });
       const issueLinks = [{ label: `${config.repo}#${issue.number}`, url: issue.url }];
       const recover = (diagnostic: string) => Effect.gen(function* () {
