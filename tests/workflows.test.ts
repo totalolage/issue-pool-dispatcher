@@ -566,7 +566,7 @@ describe("approval", () => {
       "approval-event",
       "admission/0",
       "availability",
-      "recheck",
+      "reserve-decision",
       "record-council",
       "release",
       "unrequest",
@@ -697,6 +697,46 @@ describe("v3 approval recovery", () => {
     tracker.unavailable.clear();
     await t3.execute("acme-intake", tick);
     expect(t3.registry).toHaveLength(0);
+  });
+
+  test("an arbitrary manual key retains its approved event across a blocker before the first write", async () => {
+    const { t3, tracker } = pending();
+    const first = await t3.execute("acme-approval", payload(5), {
+      agents: { decide: human },
+      asks: {
+        get "human-approval"() {
+          expect(t3.store.get(key)).toMatchObject({ outcome: "asking" });
+          tracker.unavailable.set(5, "blocked");
+          return { choice: "approve", answeredBySession: "app" };
+        },
+      },
+    });
+    expect(first.outcome).toBe("paused");
+    expect(t3.store.get(key)).toEqual({ run: first.id, outcome: "applying" });
+    expect(tracker.comments).toHaveLength(0);
+    t3.registry.push({ id: first.id, workflow: "acme-approval", key: "manual-5", status: "paused", payload: payload(5) });
+    tracker.unavailable.clear();
+    await t3.execute("acme-intake", tick);
+    expect(t3.registry).toHaveLength(1);
+    const resumed = await t3.execute("acme-approval", payload(5), {}, first);
+    expect(resumed.value).toEqual({ issue: 5, approved: "human" });
+    expect(t3.store.get(key)).toEqual({ run: first.id, outcome: "approve" });
+    expect(tracker.comments).toHaveLength(1);
+    expect(tracker.calls.filter(c => /^(add|remove) /.test(c))).toEqual(["add 5 planned", "remove 5 approval-needed"]);
+  });
+
+  test("an existing question owner prevents a competing manual prompt or decision", async () => {
+    for (const decision of [human, () => verdict()]) {
+      const { t3, tracker } = pending();
+      const owner = { run: "manual-owner", outcome: "asking" };
+      const result = await t3.execute("acme-approval", request, {
+        agents: { decide: () => { t3.store.set(key, owner); return decision(); } },
+      });
+      expect(result.outcome).toBe("stopped");
+      expect(result.journal.some(e => e.kind === "ask")).toBe(false);
+      expect(t3.store.get(key)).toEqual(owner);
+      expect(tracker.comments).toHaveLength(0);
+    }
   });
 
   test("a blocker between writes preserves the decision and resumes only the missing label change", async () => {

@@ -591,13 +591,13 @@ export function registerPoolWorkflows(
       const record = (kind: string) =>
         `<!-- issue-pool-${kind} ${JSON.stringify({ repoId: repo.id, issue: issue.number, run: run.id })} -->`;
 
-      const currentRequest = async (tracker: PoolServices["tracker"], applying?: "approve" | "council" | "reject") => {
+      const currentRequest = async (tracker: PoolServices["tracker"], applying?: "approve" | "council" | "reject" | "recovery") => {
         const availability = await tracker.isAvailable(issue.number, "approval", sourceEnrollment(issue));
         if ((await tracker.approvalRequestEvent(issue.number)) !== event) return false;
         if (availability.available) return true;
         if (!applying) return false;
-        // A dependency prevents dispatch, but cannot invalidate a rejection.
-        if (availability.blocked && applying === "reject") return true;
+        // A dependency prevents dispatch, but does not prevent rejection or technical recovery.
+        if (availability.blocked && (applying === "reject" || applying === "recovery")) return true;
         const live = await tracker.readIssue(issue.number);
         if (live.state !== "open" || !live.approval) return false;
         // Keep the journaled decision and any partial writes for this run to resume.
@@ -608,20 +608,31 @@ export function registerPoolWorkflows(
         return yield* withServices(({ tracker }) => currentRequest(tracker));
       }));
 
-      // Reserve the label event before the first GitHub write. Only this run can
-      // resume a partially applied decision. Recheck live state on every write retry.
-      const applyDecision = (outcome: "council" | "approve" | "reject", body: string) => Effect.gen(function* () {
-        const owner = yield* step("recheck", { returns: S.Boolean, retry }, Effect.gen(function* () {
-          if (!(yield* withServices(({ tracker }) => currentRequest(tracker, outcome)))) return false;
-          const reservation = yield* handled.update((old: Any) =>
-            Option.isSome(old) ? old.value : { outcome: "applying", run: run.id });
-          return Option.isSome(reservation) && reservation.value.run === run.id && reservation.value.outcome === "applying";
+      // Manual runs can have arbitrary keys. Claim the event atomically before
+      // showing a question, and before any decision check that could pause.
+      const reserve = (name: string, outcome: "asking" | "applying") =>
+        step(name, { returns: S.Boolean, retry }, Effect.gen(function* () {
+          const reservation = yield* handled.update((old: Any) => {
+            if (Option.isNone(old)) return { outcome, run: run.id };
+            if (old.value.run === run.id && old.value.outcome === "asking") return { outcome, run: run.id };
+            return old.value;
+          });
+          return Option.isSome(reservation) && reservation.value.run === run.id && reservation.value.outcome === outcome;
         }));
+      const reserveQuestion = (name: "before-question" | "before-recovery") => Effect.gen(function* () {
+        const pending = yield* step(name, { returns: S.Boolean, retry },
+          withServices(({ tracker }) => currentRequest(tracker, name === "before-recovery" ? "recovery" : undefined)));
+        return pending && (yield* reserve(`${name}/reserve`, "asking"));
+      });
+
+      // The first write and every retry recheck the label event against GitHub.
+      const applyDecision = (outcome: "council" | "approve" | "reject", body: string) => Effect.gen(function* () {
+        const owner = yield* reserve("reserve-decision", "applying");
         const superseded = () => Effect.gen(function* () {
           yield* settle("superseded");
           return yield* stop("approval request changed before release");
         });
-        if (!owner) return yield* superseded();
+        if (!owner) return yield* stop("approval event already owned");
         const write = (name: string, change: (tracker: PoolServices["tracker"]) => Promise<void>) =>
           step(name, { returns: S.Boolean, retry }, withServices(async ({ tracker }) => {
             if (!(await currentRequest(tracker, outcome))) return false;
@@ -650,7 +661,7 @@ export function registerPoolWorkflows(
       });
       const issueLinks = [{ label: `${config.repo}#${issue.number}`, url: issue.url }];
       const recover = (diagnostic: string) => Effect.gen(function* () {
-        if (!(yield* stillRequested("before-recovery"))) return yield* stop("approval no longer pending");
+        if (!(yield* reserveQuestion("before-recovery"))) return yield* stop("approval no longer pending");
         if (threadId) yield* subject({ threadId });
         const instructions = "Check Council, provider settings and cooldowns. Retry returns the request to intake. Hold waits for a new approval label event. Neither choice approves the issue.";
         const response = yield* ask("recover-approval", {
@@ -661,6 +672,13 @@ export function registerPoolWorkflows(
           data: { ipd: binding(), diagnostic, instructions, body: `${diagnostic}\n\n${instructions}` },
         });
         if (Option.isSome(response) && response.value.answeredBySession?.trim() && response.value.choice === "retry") {
+          yield* step("return-to-intake", { returns: S.Null }, Effect.gen(function* () {
+            yield* handled.update((old: Any) => {
+              if (Option.isNone(old)) return undefined;
+              return old.value.run === run.id && old.value.outcome === "asking" ? undefined : old.value;
+            });
+            return null;
+          }));
           return yield* stop("approval returned to intake for fresh checks");
         }
         yield* settle("hold");
@@ -750,7 +768,7 @@ export function registerPoolWorkflows(
           `Council consensus recorded by the issue pool.\n\n${verdict.decision.trim()}\n\nCouncil input:\n${verdict.councilInput.trim()}`);
       }
 
-      if (!(yield* stillRequested("before-question"))) return yield* stop("approval no longer pending");
+      if (!(yield* reserveQuestion("before-question"))) return yield* stop("approval no longer pending");
       if (threadId) yield* subject({ threadId });
       const scope = verdict.approvalRequired.trim() || verdict.decision.trim() || verdict.recommendation.trim() || verdict.summary.trim();
       const body = [

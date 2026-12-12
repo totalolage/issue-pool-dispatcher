@@ -487,8 +487,8 @@ export function registerPoolWorkflows(globals, config, options) {
                 return true;
             if (!applying)
                 return false;
-            // A dependency prevents dispatch, but cannot invalidate a rejection.
-            if (availability.blocked && applying === "reject")
+            // A dependency prevents dispatch, but does not prevent rejection or technical recovery.
+            if (availability.blocked && (applying === "reject" || applying === "recovery"))
                 return true;
             const live = await tracker.readIssue(issue.number);
             if (live.state !== "open" || !live.approval)
@@ -501,21 +501,31 @@ export function registerPoolWorkflows(globals, config, options) {
                 return false;
             return yield* withServices(({ tracker }) => currentRequest(tracker));
         }));
-        // Reserve the label event before the first GitHub write. Only this run can
-        // resume a partially applied decision. Recheck live state on every write retry.
+        // Manual runs can have arbitrary keys. Claim the event atomically before
+        // showing a question, and before any decision check that could pause.
+        const reserve = (name, outcome) => step(name, { returns: S.Boolean, retry }, Effect.gen(function* () {
+            const reservation = yield* handled.update((old) => {
+                if (Option.isNone(old))
+                    return { outcome, run: run.id };
+                if (old.value.run === run.id && old.value.outcome === "asking")
+                    return { outcome, run: run.id };
+                return old.value;
+            });
+            return Option.isSome(reservation) && reservation.value.run === run.id && reservation.value.outcome === outcome;
+        }));
+        const reserveQuestion = (name) => Effect.gen(function* () {
+            const pending = yield* step(name, { returns: S.Boolean, retry }, withServices(({ tracker }) => currentRequest(tracker, name === "before-recovery" ? "recovery" : undefined)));
+            return pending && (yield* reserve(`${name}/reserve`, "asking"));
+        });
+        // The first write and every retry recheck the label event against GitHub.
         const applyDecision = (outcome, body) => Effect.gen(function* () {
-            const owner = yield* step("recheck", { returns: S.Boolean, retry }, Effect.gen(function* () {
-                if (!(yield* withServices(({ tracker }) => currentRequest(tracker, outcome))))
-                    return false;
-                const reservation = yield* handled.update((old) => Option.isSome(old) ? old.value : { outcome: "applying", run: run.id });
-                return Option.isSome(reservation) && reservation.value.run === run.id && reservation.value.outcome === "applying";
-            }));
+            const owner = yield* reserve("reserve-decision", "applying");
             const superseded = () => Effect.gen(function* () {
                 yield* settle("superseded");
                 return yield* stop("approval request changed before release");
             });
             if (!owner)
-                return yield* superseded();
+                return yield* stop("approval event already owned");
             const write = (name, change) => step(name, { returns: S.Boolean, retry }, withServices(async ({ tracker }) => {
                 if (!(await currentRequest(tracker, outcome)))
                     return false;
@@ -547,7 +557,7 @@ export function registerPoolWorkflows(globals, config, options) {
         });
         const issueLinks = [{ label: `${config.repo}#${issue.number}`, url: issue.url }];
         const recover = (diagnostic) => Effect.gen(function* () {
-            if (!(yield* stillRequested("before-recovery")))
+            if (!(yield* reserveQuestion("before-recovery")))
                 return yield* stop("approval no longer pending");
             if (threadId)
                 yield* subject({ threadId });
@@ -560,6 +570,14 @@ export function registerPoolWorkflows(globals, config, options) {
                 data: { ipd: binding(), diagnostic, instructions, body: `${diagnostic}\n\n${instructions}` },
             });
             if (Option.isSome(response) && response.value.answeredBySession?.trim() && response.value.choice === "retry") {
+                yield* step("return-to-intake", { returns: S.Null }, Effect.gen(function* () {
+                    yield* handled.update((old) => {
+                        if (Option.isNone(old))
+                            return undefined;
+                        return old.value.run === run.id && old.value.outcome === "asking" ? undefined : old.value;
+                    });
+                    return null;
+                }));
                 return yield* stop("approval returned to intake for fresh checks");
             }
             yield* settle("hold");
@@ -635,7 +653,7 @@ export function registerPoolWorkflows(globals, config, options) {
             verdict.councilInput.trim() !== "") {
             return yield* applyDecision("council", `Council consensus recorded by the issue pool.\n\n${verdict.decision.trim()}\n\nCouncil input:\n${verdict.councilInput.trim()}`);
         }
-        if (!(yield* stillRequested("before-question")))
+        if (!(yield* reserveQuestion("before-question")))
             return yield* stop("approval no longer pending");
         if (threadId)
             yield* subject({ threadId });
