@@ -65,7 +65,8 @@ class FakeTracker implements IssueTracker {
   async hasOpenBlockers() {
     return false;
   }
-  async workerClaimEvent(_number: number): Promise<number | null> { return 81; }
+  async workerClaimBoundary() { return 0; }
+  async workerClaimEvent(_number: number, _boundary?: number): Promise<number | null> { return 81; }
   async approvalRequestEvent(number: number) {
     return this.events.get(number) ?? null;
   }
@@ -1347,6 +1348,39 @@ describe("automatic worker recovery", () => {
       expect(result.journal.some(e => e.kind === "ask")).toBe(["blocked", "cooling"].includes(condition));
       expect(tracker.issues[0]?.claimed).toBe(condition !== "closed");
       if (condition === "changed") expect(result.outcome).toBe("paused");
+    }
+  });
+
+  test("a paused claim lookup cannot adopt a replacement on replay", async () => {
+    const { tracker, t3 } = recovering();
+    let boundary = 73;
+    tracker.workerClaimBoundary = async () => boundary;
+    tracker.workerClaimEvent = async () => { throw new Error("offline"); };
+    const paused = await t3.execute("acme-worker", payload(1));
+    expect(paused.outcome).toBe("paused");
+    boundary = 75;
+    tracker.workerClaimEvent = async (_, before) => before === boundary ? 76 : null;
+    const replay = await t3.execute("acme-worker", payload(1), { agents: { work: blocked } }, paused);
+    expect(replay.outcome).toBe("paused");
+    expect(replay.journal.some(e => e.kind === "agent")).toBe(false);
+    expect(tracker.calls.filter(x => x.startsWith("add "))).toHaveLength(1);
+  });
+
+  test("respects new duplicate assignments and active sibling runs during backoff", async () => {
+    for (const assigned of [false, true]) {
+      const { tracker, t3 } = recovering();
+      const body = sourceMarker("same");
+      Object.assign(tracker.issues[0]!, { body });
+      const result = await t3.execute("acme-worker", payload(1), {
+        agents: { work: blocked },
+        afterSleep: () => {
+          Object.assign(tracker.issues[1]!, { body, assignees: assigned ? ["other"] : [] });
+          if (!assigned) t3.registry.push({ id: "another", workflow: "acme-worker", key: "issue/2/worker/old/",
+            status: "paused", payload: payload(2) });
+        },
+      });
+      expect(result.journal.filter(e => e.kind === "agent")).toHaveLength(1);
+      expect(result.journal.some(e => e.kind === "ask")).toBe(true);
     }
   });
 

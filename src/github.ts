@@ -54,6 +54,7 @@ interface RestComment {
 }
 
 interface RestLabelEvent {
+  readonly actor?: unknown;
   readonly id: number;
   readonly event: string;
   readonly label?: RestLabel | undefined;
@@ -347,11 +348,11 @@ export function createIssueTracker(options: {
     }
     const head = encodeURIComponent(`${owner}:${workerBranchName(branchPrefix, number)}`);
     const branchPulls = decode(
-      await api(run, [`${base()}/pulls?state=open&head=${head}&per_page=1`]),
+      await api(run, [`${base()}/pulls?state=open&head=${head}&per_page=${resume ? 2 : 1}`]),
       Array.isArray,
       "Unexpected GitHub pull request response",
     );
-    if (branchPulls.some(pr => !isRecord(pr) || !ours(pr["html_url"]))) return unavailable("open worker branch pull request");
+    if (branchPulls.length > 1 || branchPulls.some(pr => !isRecord(pr) || !ours(pr["html_url"]))) return unavailable("open worker branch pull request");
     if (resume?.pullRequest && !branchPulls.length &&
         !references?.nodes.some(pr => pr.state === "OPEN" && ours(pr.url))) return unavailable("reported PR no longer linked");
     return { available: true, blocked: false, reason: "available" };
@@ -360,6 +361,12 @@ export function createIssueTracker(options: {
   async function hasOpenBlockers(number: number): Promise<boolean> {
     const issue = await getIssue(number);
     return issue.state === "open" && (issue.issue_dependencies_summary?.blocked_by ?? 0) > 0;
+  }
+
+  async function claimEvents(number: number) {
+    const events = await pages(`${base()}/issues/${number}/events?per_page=100`, isLabelEvent);
+    return events.filter(item => item.label?.name === labels.claim &&
+      (item.event === "labeled" || item.event === "unlabeled"));
   }
 
   async function approvalRequestEvent(number: number): Promise<number | null> {
@@ -493,11 +500,18 @@ export function createIssueTracker(options: {
     isAvailable,
     hasOpenBlockers,
     approvalRequestEvent,
-    async workerClaimEvent(number) {
-      const events = await pages(`${base()}/issues/${number}/events?per_page=100`, isLabelEvent);
-      const event = events.findLast(item => item.label?.name === labels.claim &&
-        (item.event === "labeled" || item.event === "unlabeled"));
-      return event?.event === "labeled" ? event.id : null;
+    async workerClaimBoundary(number) {
+      if (!actor) throw new PoolError("Cannot verify the dispatcher's GitHub identity");
+      const last = (await claimEvents(number)).at(-1);
+      if (last?.event === "labeled") throw new PoolError("Worker claim already active");
+      return last?.id ?? 0;
+    },
+    async workerClaimEvent(number, boundary) {
+      const events = await claimEvents(number);
+      const event = events.at(-1);
+      if (boundary !== undefined && (events.at(-2)?.id ?? 0) !== boundary) return null;
+      if (!actor || event?.event !== "labeled" || !isRecord(event.actor) || event.actor["id"] !== actor.id) return null;
+      return event.id;
     },
     ensureClaimLabel,
     addLabel,

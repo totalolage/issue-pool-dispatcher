@@ -529,10 +529,16 @@ export function registerPoolWorkflows(
               return null;
             }),
           );
+          // Journal the boundary separately so replay cannot adopt a replacement.
+          const boundary = automatic ? yield* step("claim-boundary", { returns: S.Number, retry },
+            withServices(async ({ tracker }) => {
+              if (!tracker.workerClaimBoundary) throw new Error("Missing claim history support");
+              return tracker.workerClaimBoundary(issue.number);
+            })) : undefined;
           yield* labelStep("claim", issue.number, labels.claim, "add");
           const claim = automatic ? yield* step("claim-event", { returns: S.Number, retry },
             withServices(async ({ tracker }) => {
-              const event = await tracker.workerClaimEvent?.(issue.number);
+              const event = await tracker.workerClaimEvent?.(issue.number, boundary);
               if (!event) throw new Error("Cannot verify worker claim event");
               return event;
             })) : null;
@@ -578,9 +584,21 @@ export function registerPoolWorkflows(
           const safe = yield* step(`${prefix}availability`, { returns: S.Boolean, retry },
             Effect.gen(function* () {
               if (yield* cooling(config.worker)) return false;
+              // Re-plan with only this run's own claim exempted. A sibling may
+              // have gained an owner or become canonical while we slept.
+              const issues: PoolIssue[] = yield* planningIssues();
+              if (!issues.some(row => row.number === issue.number && row.state === "open" && row.claimed)) return false;
+              const links = yield* readAllLinks();
+              const plan = yield* withServices(({ tracker }) => planDispatch({
+                issues: issues.map(row => row.number === issue.number ? { ...row, claimed: false } : row),
+                links, config, tracker,
+              }));
+              const candidate = plan.candidates.find((row: { number: number }) => row.number === issue.number);
+              if (candidate?.kind !== "worker" ||
+                  (yield* stillOwned(issue.number, plan.duplicateGroups, issues, [], run.id))) return false;
               return yield* withServices(async ({ tracker }) => {
                 const live = await tracker.isAvailable(issue.number, "worker", {
-                  ...sourceEnrollment(issue), resume: { pullRequest: pulls[0] ?? null },
+                  ...sourceEnrollment(candidate), resume: { pullRequest: pulls[0] ?? null },
                 });
                 return live.available && await tracker.workerClaimEvent?.(issue.number) === claim;
               });
@@ -1071,32 +1089,6 @@ export function registerPoolWorkflows(
           for (const group of plan.duplicateGroups) {
             if (group.some(hasActiveRun)) for (const number of group) owned.add(number);
           }
-          // Pool-wide lists are capped, and a run can move between status
-          // queries. Check each group member without a status filter before
-          // refreshing GitHub. Refuse ambiguous, truncated histories.
-          const stillOwned = (number: number) => Effect.gen(function* () {
-            const group = plan.duplicateGroups.find((g: number[]) => g.includes(number)) ?? [number];
-            for (const member of group) {
-              for (const target of [worker, approval]) {
-                if (target === null) continue;
-                const history = yield* runs({ workflow: target, keyPrefix: runKeys.issuePrefix(member) });
-                if (history.length >= 500) {
-                  skipped.push(`#${member}: ownership history truncated`);
-                  return true;
-                }
-                if (history.some((row: Any) => activeStatuses.has(row.status))) return true;
-              }
-            }
-            // The candidate gets a separate live isAvailable check below.
-            for (const member of group) {
-              if (member === number) continue;
-              const current: PoolIssue = yield* withServices(({ tracker }) => tracker.readIssue(member));
-              const before = issues.find((row: PoolIssue) => row.number === member);
-              if (!before || current.state !== before.state || current.closedAt !== before.closedAt ||
-                  (current.state === "open" && (current.claimed || current.assignees.length > 0))) return true;
-            }
-            return false;
-          });
           const selected: Array<Record<string, unknown>> = [];
           const skipped: string[] = [];
           const workerCooling = yield* cooling(config.worker);
@@ -1108,7 +1100,7 @@ export function registerPoolWorkflows(
               skipped.push(`#${candidate.number}: provider backoff`);
               continue;
             }
-            if (yield* stillOwned(candidate.number)) continue;
+            if (yield* stillOwned(candidate.number, plan.duplicateGroups, issues, skipped)) continue;
             if (candidate.kind === "approval") {
               if (approval === null) continue;
               const event = yield* withServices(({ tracker }) => tracker.approvalRequestEvent(candidate.number));
@@ -1224,6 +1216,36 @@ export function registerPoolWorkflows(
       };
     }),
   );
+
+  // Pool-wide lists are capped, and a run can move between status
+  // queries. Check each group member without a status filter before
+  // refreshing GitHub. Refuse ambiguous, truncated histories.
+  function stillOwned(number: number, groups: readonly (readonly number[])[], issues: readonly PoolIssue[],
+    skipped: string[], ownRun?: string) {
+    return Effect.gen(function* () {
+      const group = groups.find((g) => g.includes(number)) ?? [number];
+      for (const member of group) {
+        for (const target of [worker, approval]) {
+          if (target === null) continue;
+          const history = yield* runs({ workflow: target, keyPrefix: runKeys.issuePrefix(member) });
+          if (history.length >= 500) {
+            skipped.push(`#${member}: ownership history truncated`);
+            return true;
+          }
+          if (history.some((row: Any) => row.id !== ownRun && activeStatuses.has(row.status))) return true;
+        }
+      }
+      // The candidate gets a separate live isAvailable check below.
+      for (const member of group) {
+        if (member === number) continue;
+        const current: PoolIssue = yield* withServices(({ tracker }) => tracker.readIssue(member));
+        const before = issues.find((row: PoolIssue) => row.number === member);
+        if (!before || current.state !== before.state || current.closedAt !== before.closedAt ||
+            (current.state === "open" && (current.claimed || current.assignees.length > 0))) return true;
+      }
+      return false;
+    });
+  }
 
   function readAllLinks() {
     return Effect.gen(function* () {

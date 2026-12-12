@@ -430,8 +430,8 @@ test("recovery requires a live claim and rejects missing or competing PRs", asyn
   const issue = restIssue({ labels: [{ name: "planned" }, { name: "pool:claimed" }] });
   const nodes = [{ state: "OPEN", url }];
   const pulls = [{ html_url: url }];
-  const events = [{ id: 8, event: "labeled", label: { name: "pool:claimed" } }];
-  const { run } = fakeRun([
+  const events = [{ id: 8, actor, event: "labeled", label: { name: "pool:claimed" } }];
+  const { run, calls } = fakeRun([
     [graphql, () => closing(nodes)], [path("/pulls?"), () => pulls],
     [path("/events"), () => [events]], [path("issues/42"), () => issue],
   ]);
@@ -441,12 +441,26 @@ test("recovery requires a live claim and rejects missing or competing PRs", asyn
   expect(await tracker.workerClaimEvent?.(42)).toBe(8);
   expect(await available(url)).toBe(true);
   expect(await available(null)).toBe(false);
+  expect(await tracker.workerClaimEvent?.(42, 0)).toBe(8);
+  expect(calls.some(path("per_page=2"))).toBe(true);
+  pulls.push({ html_url: url + "1" });
+  expect(await available(url)).toBe(false);
+  pulls.pop();
   nodes.push({ state: "OPEN", url: url + "1" });
   expect(await available(url)).toBe(false);
   nodes.length = 0;
   pulls.length = 0;
   expect(await available(url)).toBe(false);
   expect(await available(null)).toBe(true);
-  events.push({ id: 9, event: "unlabeled", label: { name: "pool:claimed" } });
+  events.push({ id: 9, actor, event: "unlabeled", label: { name: "pool:claimed" } });
   expect(await tracker.workerClaimEvent?.(42)).toBeNull();
+  const boundary = await tracker.workerClaimBoundary?.(42);
+  expect(boundary).toBe(9);
+  events.push({ id: 10, actor: { ...actor, id: 99 }, event: "labeled", label: { name: "pool:claimed" } });
+  expect(await tracker.workerClaimEvent?.(42, boundary)).toBeNull();
+  events.push({ id: 11, actor, event: "unlabeled", label: { name: "pool:claimed" } });
+  events.push({ id: 12, actor, event: "labeled", label: { name: "pool:claimed" } });
+  expect(await tracker.workerClaimEvent?.(42, boundary)).toBeNull();
+  expect(await tracker.workerClaimEvent?.(42, 11)).toBe(12);
+  await expect(tracker.workerClaimBoundary!(42)).rejects.toThrow("already active");
 });

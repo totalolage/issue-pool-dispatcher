@@ -55,8 +55,10 @@ export interface IssueTracker {
       readonly resume?: { readonly pullRequest: string | null };
     },
   ): Promise<Availability>;
-  /** Latest active claim label event. Required for automatic worker recovery. */
-  workerClaimEvent?(number: number): Promise<number | null>;
+  /** Last removal event, or zero for an untouched claim. Reject an active claim. */
+  workerClaimBoundary?(number: number): Promise<number>;
+  /** Dispatcher-owned active claim, optionally immediately following the recorded boundary. */
+  workerClaimEvent?(number: number, boundary?: number): Promise<number | null>;
   hasOpenBlockers(number: number): Promise<boolean>;
   /** Id of the latest `labeled` event for the approval label, or null when absent. */
   approvalRequestEvent(number: number): Promise<number | null>;
