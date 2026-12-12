@@ -412,6 +412,9 @@ export function registerPoolWorkflows(globals, config, options) {
         }
     });
     const worker = workflow(names.worker, { version, payload: IssuePayload, asks: { recovery: "Issue needs follow-up" } }, Effect.fn(function* (issue, run) {
+        // Validate before the first side effect, including on journal replay.
+        if (issueFromUrl(issue.url) !== issue.number)
+            return yield* stop("worker issue URL does not match the repository and number");
         yield* title(`${config.repo}#${issue.number} ${issue.title}`);
         yield* subject(issue.url);
         const repo = (yield* repositoryStep());
@@ -455,7 +458,7 @@ export function registerPoolWorkflows(globals, config, options) {
                 return yield* step("claim-event", { returns: S.Number, retry }, Effect.gen(function* () {
                     // The label write may have been journaled long before this
                     // verification succeeds. Revalidate on every attempt.
-                    const event = yield* verifiedClaim(issue.number, run.id, null, boundary);
+                    const event = yield* verifiedClaim(issue, run.id, null, boundary);
                     if (!event)
                         return yield* Effect.fail(new Error("Cannot verify worker claim or eligibility"));
                     return event;
@@ -506,7 +509,7 @@ export function registerPoolWorkflows(globals, config, options) {
                 const safe = yield* step(`${prefix}availability`, { returns: S.Boolean, retry }, Effect.gen(function* () {
                     if (yield* cooling(config.worker))
                         return false;
-                    return (yield* verifiedClaim(issue.number, run.id, pulls[0] ?? null)) === claim;
+                    return (yield* verifiedClaim(issue, run.id, pulls[0] ?? null)) === claim;
                 }));
                 if (!safe)
                     return null;
@@ -1078,8 +1081,11 @@ export function registerPoolWorkflows(globals, config, options) {
             return candidate;
         });
     }
-    function verifiedClaim(number, runId, pullRequest, boundary) {
+    function verifiedClaim(issue, runId, pullRequest, boundary) {
         return Effect.gen(function* () {
+            const { number, url } = issue;
+            if (issueFromUrl(url) !== number)
+                return null;
             const candidate = yield* workerCandidate(number, runId, true);
             if (!candidate)
                 return null;
@@ -1095,16 +1101,33 @@ export function registerPoolWorkflows(globals, config, options) {
     }
     // T3 matches subjects verbatim. Legacy manual runs may use comment
     // anchors, query strings or mixed case, and have no issue-prefixed key.
-    function ownerIssue(row) {
-        const key = /^issue\/([1-9]\d*)\//.exec(row.key);
-        const url = typeof row.subject === "string" ? row.subject : row.subject?.url;
-        if (!url)
-            return key ? Number(key[1]) : null;
+    function issueFromUrl(url) {
         const match = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/issues\/([1-9]\d*)\/?(?:[?#].*)?$/i.exec(url);
-        if (!match || match[1]?.toLowerCase() !== config.repo.toLowerCase() ||
-            (key && key[1] !== match[2]))
+        if (!match || match[1]?.toLowerCase() !== config.repo.toLowerCase())
             return null;
-        return Number(match[2]);
+        const number = Number(match[2]);
+        return Number.isSafeInteger(number) ? number : null;
+    }
+    function ownerIssues(row) {
+        const key = /^issue\/([1-9]\d*)\//.exec(row.key);
+        const title = /^([^\s/]+\/[^\s/]+)#(\d+)(?:\s|$)/.exec(row.title);
+        if (title && title[1]?.toLowerCase() !== config.repo.toLowerCase())
+            return null;
+        const url = typeof row.subject === "string" ? row.subject : row.subject?.url;
+        // If a legacy title disagrees with its subject, protect both tickets
+        // and their duplicate groups. Never pick one identity over the other.
+        const identities = [];
+        if (url) {
+            const number = issueFromUrl(url);
+            if (number === null)
+                return null;
+            identities.push(number);
+        }
+        if (key)
+            identities.push(Number(key[1]));
+        if (title)
+            identities.push(Number(title[2]));
+        return identities.length && identities.every(n => n > 0 && Number.isSafeInteger(n)) ? identities : null;
     }
     // Page without a status filter so a paused owner resuming between reads
     // cannot disappear. Unknown identity or incomplete history blocks launch.
@@ -1120,12 +1143,12 @@ export function registerPoolWorkflows(globals, config, options) {
                     for (const row of history) {
                         if (row.id === ownRun || !activeStatuses.has(row.status))
                             continue;
-                        const owner = ownerIssue(row);
-                        if (owner === null) {
+                        const owners = ownerIssues(row);
+                        if (owners === null) {
                             skipped.push(`#${number}: unknown active run ownership`);
                             return true;
                         }
-                        if (group.includes(owner))
+                        if (owners.some(owner => group.includes(owner)))
                             return true;
                     }
                     if (history.length < 500)

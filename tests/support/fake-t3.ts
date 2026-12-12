@@ -46,6 +46,7 @@ export interface RunResult {
 }
 
 export interface FakeRun {
+  title?: string;
   id: string;
   workflow: string;
   key: string;

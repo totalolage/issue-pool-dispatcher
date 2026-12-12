@@ -1407,8 +1407,23 @@ describe("automatic worker recovery", () => {
     expect(tracker.calls.filter(x => x.startsWith("add "))).toHaveLength(1);
   });
 
+  test("rejects conflicting manual worker identities before claiming and accepts matching comment links", async () => {
+    for (const url of [payload(2).url, "https://github.com/elsewhere/app/issues/1", "https://github.com/acme/app/pull/1"]) {
+      const { tracker, t3 } = recovering();
+      const result = await t3.execute("acme-worker", { ...payload(1), url }, { agents: { work: blocked } });
+      expect(result.outcome).toBe("stopped");
+      expect(result.journal.some(e => e.kind === "agent")).toBe(false);
+      expect(tracker.calls).toEqual([]);
+    }
+    const { t3 } = recovering();
+    const result = await t3.execute("acme-worker", {
+      ...payload(1), url: "https://github.com/Acme/App/issues/1/?view=1#issuecomment-456",
+    }, { agents: { work: blocked, "retry/1/work": workDone.agents.work } });
+    expect(agentCall(result.journal, "retry/1/work")).toBeDefined();
+  });
+
   test("respects new duplicate assignments and active sibling runs during backoff", async () => {
-    for (const owner of ["manual", "standard", "assigned", "comment", "unknown"]) {
+    for (const owner of ["manual", "standard", "assigned", "comment", "unknown", "conflict", "foreign-title"]) {
       const assigned = owner === "assigned";
       const { tracker, t3 } = recovering();
       const body = sourceMarker("same");
@@ -1418,9 +1433,10 @@ describe("automatic worker recovery", () => {
         afterSleep: () => {
           Object.assign(tracker.issues[1]!, { body, assignees: assigned ? ["other"] : [] });
           if (!assigned) t3.registry.push({ id: "another", workflow: "acme-worker",
+            title: owner === "unknown" ? "" : owner === "foreign-title" ? "other/repo#3 test" : "acme/app#2 test",
             key: owner === "standard" ? "issue/2/worker/old/" : "manual-2",
             subject: owner === "unknown" ? null : { kind: "url",
-              url: payload(2).url + (owner === "comment" ? "?view=1#issuecomment-456" : "") },
+              url: payload(owner === "conflict" || owner === "foreign-title" ? 3 : 2).url + (owner === "comment" ? "?view=1#issuecomment-456" : "") },
             status: "paused", payload: payload(2) });
         },
       });
