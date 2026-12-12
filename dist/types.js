@@ -49,6 +49,7 @@ export function resolveAdmissionLimits(config) {
         return null;
     return {
         maxWorkers: admission?.maxWorkers ?? defaultAdmissionLimits.maxWorkers,
+        maxDispatchesPerRound: admission?.maxDispatchesPerRound,
         minMemoryMiB: admission?.minMemoryMiB ?? defaultAdmissionLimits.minMemoryMiB,
         maxLoadPercent: admission?.maxLoadPercent ?? defaultAdmissionLimits.maxLoadPercent,
         minDiskMiB: admission?.minDiskMiB ?? defaultAdmissionLimits.minDiskMiB,

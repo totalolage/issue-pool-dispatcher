@@ -185,6 +185,9 @@ describe("registration", () => {
       "collector name dup is used twice",
     );
     expect(() => validatePoolConfig(baseConfig({ workflow: { name: "Bad Name" } }))).toThrow("workflow.name");
+    for (const maxDispatchesPerRound of [0, -1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() => validatePoolConfig(baseConfig({ admission: { maxDispatchesPerRound } }))).toThrow("maxDispatchesPerRound");
+    }
     expect(() => validatePoolConfig(baseConfig({ admission: { maxWorkers: 0 } }))).toThrow("maxWorkers");
     const t3 = createFakeT3();
     expect(() => registerPoolWorkflows(t3.globals, baseConfig(), { projectRoot: "app" })).toThrow("absolute");
@@ -357,6 +360,38 @@ describe("intake", () => {
       ["acme-worker", runKeys.worker(9, result.id), "https://github.com/acme/app/issues/9"],
       ["acme-worker", runKeys.worker(3, result.id), "https://github.com/acme/app/issues/3"],
     ]);
+  });
+
+  test("shares a fresh dispatch limit across approvals and workers, ignoring skipped candidates", async () => {
+    const tracker = new FakeTracker([
+      issue(1, { priority: true, labels: ["urgent", "planned"] }),
+      issue(2, { priority: true, approval: true, labels: ["urgent", "approval-needed"] }),
+      issue(3),
+      issue(4),
+    ]);
+    tracker.unavailable.set(1, "claimed");
+    tracker.events.set(2, 111);
+    const { t3 } = setup(baseConfig({ admission: { maxWorkers: 10, maxDispatchesPerRound: 1 } }), tracker);
+    const first = await t3.execute("acme-intake", tick);
+    expect(first.steps).toEqual(["repository", "dispatch-plan", "start/approval/2"]);
+    expect(tracker.calls).toContain("available worker 1");
+    const next = await t3.execute("acme-intake", tick);
+    expect(next.steps).toEqual(["repository", "dispatch-plan", "start/worker/3"]);
+  });
+
+  test("starts up to two eligible runs when the round limit is two", async () => {
+    const tracker = new FakeTracker([issue(1), issue(2), issue(3)]);
+    const { t3 } = setup(baseConfig({ admission: { maxWorkers: 10, maxDispatchesPerRound: 2 } }), tracker);
+    const result = await t3.execute("acme-intake", tick);
+    expect(result.steps).toEqual(["repository", "dispatch-plan", "start/worker/1", "start/worker/2"]);
+  });
+
+  test("a larger round limit cannot exceed free worker places", async () => {
+    const tracker = new FakeTracker([issue(1), issue(2), issue(3)]);
+    const { t3 } = setup(baseConfig({ admission: { maxWorkers: 2, maxDispatchesPerRound: 3 } }), tracker);
+    t3.registry.push({ id: "old", workflow: "acme-worker", key: "issue/1/worker/x/", status: "running", payload: {} });
+    const result = await t3.execute("acme-intake", tick);
+    expect(result.steps).toEqual(["repository", "dispatch-plan", "start/worker/2"]);
   });
 
   test("counts active runs against capacity and never doubles up on an issue", async () => {
