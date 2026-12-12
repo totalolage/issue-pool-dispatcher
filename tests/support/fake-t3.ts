@@ -22,6 +22,8 @@ class EndRun {
 export interface RunScript {
   /** Agent results by step name; receive the agent options. */
   readonly agents?: Record<string, (options: Any) => unknown>;
+  readonly failures?: Record<string, string>;
+  readonly afterSleep?: (name: string) => void;
   /** Ask answers by name: `{ choice, reason? }`, or `null` for a timeout. */
   readonly asks?: Record<string, { choice: string; reason?: string; answeredBySession?: string } | null>;
 }
@@ -188,14 +190,16 @@ export function createFakeT3() {
         claim(state, name);
         strict("agent", agentOptions, options);
         if (options.project === undefined && options.thread === undefined) throw new Error("agent needs project");
+        const failure = state.script.failures?.[name];
+        if (failure) throw failure;
         const produced = state.replay.has(name) ? state.replay.get(name) : state.script.agents?.[name]?.(options) ?? "done";
         const value = options.returns === undefined ? produced : Schema.decodeUnknownSync(options.returns)(produced);
         state.journal.push({ kind: "agent", name, options, value });
-        return Effect.succeed({ value, thread: { threadId: `thread-${state.id}-${name}` } });
+        return Effect.succeed({ value, thread: options.thread ?? { threadId: `thread-${state.id}-${name}` } });
       });
   agent.try = (name: string, options: Any) => agent(name, options).pipe(
     Effect.map((result) => ({ outcome: "done", ...result })),
-    Effect.catchCause((cause) => Effect.succeed({ outcome: "failed", reason: String(Cause.squash(cause)) })),
+    Effect.catchCause((cause) => Effect.succeed({ outcome: "failed", reason: String(Cause.squash(cause)), thread: run().script.failures?.[name] ? options.thread ?? { threadId: `thread-${run().id}-${name}` } : undefined })),
   );
 
   const T3 = {
@@ -227,7 +231,8 @@ export function createFakeT3() {
         const state = run();
         bodyOnly("sleep");
         claim(state, name);
-        if (name.startsWith("council-backoff/") && state.pools.length) throw new Error("backoff holds a pool slot");
+        if (/^(council|worker)-backoff\//.test(name) && state.pools.length) throw new Error("backoff holds a pool slot");
+        state.script.afterSleep?.(name);
         Duration.fromInputUnsafe(duration as Any);
         state.journal.push({ kind: "sleep", name, options: duration });
         return Effect.void;

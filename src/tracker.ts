@@ -51,8 +51,12 @@ export interface IssueTracker {
     options?: {
       /** Enrolled through intake source links (`DispatchCandidate.enrolledBySource`), not only by label or marker. */
       readonly enrolledBySource?: boolean | undefined;
+      /** Continue an existing claim. Only the reported PR may already be open. */
+      readonly resume?: { readonly pullRequest: string | null };
     },
   ): Promise<Availability>;
+  /** Latest active claim label event. Required for automatic worker recovery. */
+  workerClaimEvent?(number: number): Promise<number | null>;
   hasOpenBlockers(number: number): Promise<boolean>;
   /** Id of the latest `labeled` event for the approval label, or null when absent. */
   approvalRequestEvent(number: number): Promise<number | null>;

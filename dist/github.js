@@ -53,7 +53,7 @@ const closingPullRequestsQuery = `query ($owner: String!, $name: String!, $numbe
   repository(owner: $owner, name: $name) {
     issue(number: $number) {
       state
-      closedByPullRequestsReferences(first: 100) { nodes { state } }
+      closedByPullRequestsReferences(first: 100) { nodes { state url } }
     }
   }
 }`;
@@ -236,7 +236,10 @@ export function createIssueTracker(options) {
             (hasIntake && poolMarkerPattern.test(issue.body ?? ""));
         if (!enrolled)
             return unavailable("not enrolled");
-        if (hasLabel(issue, labels.claim))
+        const resume = availabilityOptions?.resume;
+        if (resume && !hasLabel(issue, labels.claim))
+            return unavailable("claim missing");
+        if (!resume && hasLabel(issue, labels.claim))
             return unavailable("claimed");
         if (issue.assignees.length > 0)
             return unavailable("assigned");
@@ -250,13 +253,19 @@ export function createIssueTracker(options) {
         if (kind === "approval")
             return { available: true, blocked: false, reason: "available" };
         const references = await closingReferences(number);
-        if ((references?.nodes ?? []).some((pr) => pr.state === "OPEN")) {
+        if (resume && (references?.state !== "OPEN" || references.nodes.length >= 100))
+            return unavailable("uncertain closing work");
+        const ours = (url) => typeof url === "string" && url === resume?.pullRequest;
+        if ((references?.nodes ?? []).some((pr) => pr.state === "OPEN" && !ours(pr.url))) {
             return unavailable("open closing pull request");
         }
         const head = encodeURIComponent(`${owner}:${workerBranchName(branchPrefix, number)}`);
         const branchPulls = decode(await api(run, [`${base()}/pulls?state=open&head=${head}&per_page=1`]), Array.isArray, "Unexpected GitHub pull request response");
-        if (branchPulls.length > 0)
+        if (branchPulls.some(pr => !isRecord(pr) || !ours(pr["html_url"])))
             return unavailable("open worker branch pull request");
+        if (resume?.pullRequest && !branchPulls.length &&
+            !references?.nodes.some(pr => pr.state === "OPEN" && ours(pr.url)))
+            return unavailable("reported PR no longer linked");
         return { available: true, blocked: false, reason: "available" };
     }
     async function hasOpenBlockers(number) {
@@ -369,6 +378,12 @@ export function createIssueTracker(options) {
         isAvailable,
         hasOpenBlockers,
         approvalRequestEvent,
+        async workerClaimEvent(number) {
+            const events = await pages(`${base()}/issues/${number}/events?per_page=100`, isLabelEvent);
+            const event = events.findLast(item => item.label?.name === labels.claim &&
+                (item.event === "labeled" || item.event === "unlabeled"));
+            return event?.event === "labeled" ? event.id : null;
+        },
         ensureClaimLabel,
         addLabel,
         removeLabel,

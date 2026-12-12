@@ -112,14 +112,14 @@ const isLabelEvent = (value: Json): value is RestLabelEvent =>
 
 interface ClosingReferences {
   readonly state: string;
-  readonly nodes: ReadonlyArray<{ readonly state: string }>;
+  readonly nodes: ReadonlyArray<{ readonly state: string; readonly url?: string }>;
 }
 
 const closingPullRequestsQuery = `query ($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     issue(number: $number) {
       state
-      closedByPullRequestsReferences(first: 100) { nodes { state } }
+      closedByPullRequestsReferences(first: 100) { nodes { state url } }
     }
   }
 }`;
@@ -319,7 +319,7 @@ export function createIssueTracker(options: {
   async function isAvailable(
     number: number,
     kind: "worker" | "approval",
-    availabilityOptions?: { readonly enrolledBySource?: boolean | undefined },
+    availabilityOptions?: Parameters<IssueTracker["isAvailable"]>[2],
   ): Promise<Availability> {
     const issue = await getIssue(number);
     if (issue.pull_request !== undefined) return unavailable("pull request");
@@ -329,7 +329,9 @@ export function createIssueTracker(options: {
       availabilityOptions?.enrolledBySource === true ||
       (hasIntake && poolMarkerPattern.test(issue.body ?? ""));
     if (!enrolled) return unavailable("not enrolled");
-    if (hasLabel(issue, labels.claim)) return unavailable("claimed");
+    const resume = availabilityOptions?.resume;
+    if (resume && !hasLabel(issue, labels.claim)) return unavailable("claim missing");
+    if (!resume && hasLabel(issue, labels.claim)) return unavailable("claimed");
     if (issue.assignees.length > 0) return unavailable("assigned");
     const approval = labels.approvalNeeded !== null && hasLabel(issue, labels.approvalNeeded);
     if (kind === "approval" && !approval) return unavailable("approval label missing");
@@ -338,7 +340,9 @@ export function createIssueTracker(options: {
     if (kind === "approval") return { available: true, blocked: false, reason: "available" };
 
     const references = await closingReferences(number);
-    if ((references?.nodes ?? []).some((pr) => pr.state === "OPEN")) {
+    if (resume && (references?.state !== "OPEN" || references.nodes.length >= 100)) return unavailable("uncertain closing work");
+    const ours = (url: unknown) => typeof url === "string" && url === resume?.pullRequest;
+    if ((references?.nodes ?? []).some((pr) => pr.state === "OPEN" && !ours(pr.url))) {
       return unavailable("open closing pull request");
     }
     const head = encodeURIComponent(`${owner}:${workerBranchName(branchPrefix, number)}`);
@@ -347,7 +351,9 @@ export function createIssueTracker(options: {
       Array.isArray,
       "Unexpected GitHub pull request response",
     );
-    if (branchPulls.length > 0) return unavailable("open worker branch pull request");
+    if (branchPulls.some(pr => !isRecord(pr) || !ours(pr["html_url"]))) return unavailable("open worker branch pull request");
+    if (resume?.pullRequest && !branchPulls.length &&
+        !references?.nodes.some(pr => pr.state === "OPEN" && ours(pr.url))) return unavailable("reported PR no longer linked");
     return { available: true, blocked: false, reason: "available" };
   }
 
@@ -487,6 +493,12 @@ export function createIssueTracker(options: {
     isAvailable,
     hasOpenBlockers,
     approvalRequestEvent,
+    async workerClaimEvent(number) {
+      const events = await pages(`${base()}/issues/${number}/events?per_page=100`, isLabelEvent);
+      const event = events.findLast(item => item.label?.name === labels.claim &&
+        (item.event === "labeled" || item.event === "unlabeled"));
+      return event?.event === "labeled" ? event.id : null;
+    },
     ensureClaimLabel,
     addLabel,
     removeLabel,

@@ -127,6 +127,8 @@ export interface ApprovalConfig extends Omit<AgentSettings, "timeout"> {
 }
 
 export interface WorkerConfig extends AgentSettings {
+  /** Resume safely retryable work in the original thread. Default false. */
+  readonly autoRecover?: boolean | undefined;
   readonly title: (ctx: WorkerBriefContext) => string;
   readonly brief: (ctx: WorkerBriefContext) => string;
 }
@@ -268,7 +270,7 @@ export function workerBranchName(prefix: string, issue: number): string {
 }
 
 /** Default workflow version; raised by this package whenever the generated bodies change. */
-export const poolWorkflowsVersion = 3;
+export const poolWorkflowsVersion = 4;
 
 /** Agent defaults: workers and decide agents wait across turns (PR checks, Council) before submitting. */
 export const defaultAgentTiming = {

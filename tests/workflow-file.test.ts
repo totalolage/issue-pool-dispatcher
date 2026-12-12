@@ -30,7 +30,7 @@ export default definePool({
   priorityLabels: ["dependency-security"],
   envFile: "/nonexistent/issue-pool.env",
   extraPath: ["%h/.npm-global/bin"],
-  workflow: { name: "fixture-pool", version: 3 },
+  workflow: { name: "fixture-pool", version: 4 },
   intake: {
     maxIssuesPerPass: 3,
     poolLabel: "issue-pool",
@@ -133,9 +133,9 @@ describe("rendered workflow file", () => {
       mode: "effect",
       forbiddenImports: [],
       workflows: [
-        { name: "fixture-pool-worker", version: 3, triggers: 0, asks: ["recovery"] },
-        { name: "fixture-pool-approval", version: 3, triggers: 0, asks: ["approval", "approval-recovery"] },
-        { name: "fixture-pool-intake", version: 3, triggers: 1, concurrency: 1 },
+        { name: "fixture-pool-worker", version: 4, triggers: 0, asks: ["recovery"] },
+        { name: "fixture-pool-approval", version: 4, triggers: 0, asks: ["approval", "approval-recovery"] },
+        { name: "fixture-pool-intake", version: 4, triggers: 1, concurrency: 1 },
       ],
     });
   });
