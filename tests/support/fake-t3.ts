@@ -180,17 +180,7 @@ export function createFakeT3() {
     transaction: (effect: Any) => effect,
   };
 
-  const T3 = {
-    workflow: (name: string, options: Any, body: Any) => {
-      strict("workflow", workflowOptions, options);
-      const id = `${name}@${options.version}`;
-      if (versions.has(id)) throw new Error(`${id} defined twice`);
-      versions.add(id);
-      definitions.set(name, { options, body });
-      return { name, version: options.version };
-    },
-    step,
-    agent: (name: string, options: Any) =>
+  const agent = (name: string, options: Any) =>
       Effect.suspend(() => {
         const state = run();
         bodyOnly("agent");
@@ -201,7 +191,23 @@ export function createFakeT3() {
         const value = options.returns === undefined ? produced : Schema.decodeUnknownSync(options.returns)(produced);
         state.journal.push({ kind: "agent", name, options, value });
         return Effect.succeed({ value, thread: { threadId: `thread-${state.id}-${name}` } });
-      }),
+      });
+  agent.try = (name: string, options: Any) => agent(name, options).pipe(
+    Effect.map((result) => ({ outcome: "done", ...result })),
+    Effect.catchCause((cause) => Effect.succeed({ outcome: "failed", reason: String(Cause.squash(cause)) })),
+  );
+
+  const T3 = {
+    workflow: (name: string, options: Any, body: Any) => {
+      strict("workflow", workflowOptions, options);
+      const id = `${name}@${options.version}`;
+      if (versions.has(id)) throw new Error(`${id} defined twice`);
+      versions.add(id);
+      definitions.set(name, { options, body });
+      return { name, version: options.version };
+    },
+    step,
+    agent,
     ask: (name: string, options: Any) =>
       Effect.suspend(() => {
         const state = run();

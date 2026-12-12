@@ -13,7 +13,7 @@ import { type AdmissionDecision, checkHostAdmission, type HostProbe } from "./ad
 import { failureReason } from "./errors.ts";
 import { planDispatch, planIntake, sourceMarker } from "./planning.ts";
 import { defaultServices, type PoolServices, type ServicesFactory } from "./runtime.ts";
-import type { IntakeAction, SourceLinks } from "./tracker.ts";
+import type { IntakeAction, PoolIssue, SourceLinks } from "./tracker.ts";
 import {
   type AgentSettings,
   type ApprovalBriefContext,
@@ -174,6 +174,7 @@ export function normalizeSignals(signals: ReadonlyArray<Signal>): Signal[] {
 /** Library-owned instructions appended to the worker brief. */
 export const workerResultGuide = `Submit the structured result only when your work on this issue is finished:
 - status: "completed" (fixed, merged or closed with a verified disposition), "not-actionable", "needs-human" (handed to a person), or "blocked".
+- providerExhausted: true only if this agent provider ran out of usage quota. Exclude product limits and external APIs.
 - summary: what you did and the outcome. pullRequests: URLs of the pull requests you opened.
 While you wait for checks, reviews, Council or a person, end your turn without submitting; the pool keeps your agent slot until you submit.`;
 
@@ -306,6 +307,7 @@ export function registerPoolWorkflows(
   const approvalHandledKey = (issue: number, event: number) => `${storePrefix}approval/${issue}/${event}`;
   const WorkerResult = S.Struct({
     status: S.Literals(["completed", "not-actionable", "needs-human", "blocked"]),
+    providerExhausted: S.optional(S.Boolean),
     summary: S.String,
     pullRequests: S.Array(S.String),
   });
@@ -414,10 +416,67 @@ export function registerPoolWorkflows(
       }),
     );
 
+  // A cut-short turn can hide provider exhaustion. The agent result alone
+  // cannot tell us when quota resets. Use an operator-reset hold in that case.
+  const exhaustion = /quota|usage[ -]limit|rate[ -]limit|provider limit|turn was cut short|resource.exhausted/i;
+  // Legacy worker reports may predate the structured flag. Accept known
+  // provider messages, never an arbitrary mention of a product quota.
+  const legacyLimit = /you['’]ve hit your usage limit|individual quota reached|(?:codex|antigravity|claude|provider|model) (?:usage limit|quota) (?:reached|exceeded|exhausted)/i;
+  const cooldown = (settings: AgentSettings) =>
+    store.entry(`issue-pool/cooldown/${settings.model?.instanceId ?? config.repo}/${settings.model?.model ?? "default"}`, S.Number);
+  const backoff = (settings: AgentSettings, exhausted: boolean) =>
+    step("provider-backoff", { returns: S.Null }, Effect.gen(function* () {
+      const until = exhausted ? Number.MAX_SAFE_INTEGER : Date.now() + 30 * 60_000;
+      yield* cooldown(settings).update((old: Any) => Option.isSome(old) ? Math.max(old.value, until) : until);
+      return null;
+    }));
+  const cooling = (settings: AgentSettings) => Effect.gen(function* () {
+    const until = yield* cooldown(settings).get;
+    return Option.isSome(until) && until.value > Date.now();
+  });
+
+  // Preserve evidence for duplicate suppression across claim cleanup. Tie it
+  // to this particular closure, never a later reopening of the same issue.
+  const evidencePrefix = `${storePrefix}closed/`;
+  const planningIssues = () => Effect.gen(function* () {
+    const rows: PoolIssue[] = yield* withServices(({ tracker }) => tracker.listIssues());
+    const evidence = new Map<string, string>();
+    for (const row of yield* store.entries(evidencePrefix, S.String)) evidence.set(row.key, row.value);
+    return rows.map(issue => issue.state === "closed" && issue.closedAt === evidence.get(evidencePrefix + issue.number)
+      ? { ...issue, claimed: true } : issue);
+  });
+
+  // Read live state on every retry. A previous journal entry may describe an
+  // issue that reopened while GitHub was unavailable or a question was open.
+  const reconcileClaim = (name: string, number: number, whenOpen: "wait" | "release" | "keep") =>
+    step(name, { returns: S.Boolean, retry }, Effect.gen(function* () {
+      const read = () => withServices(({ tracker }) => tracker.readIssue(number));
+      const issue: PoolIssue = yield* read();
+      if (issue.state === "open" && whenOpen === "wait") return false;
+      const beforeState = issue.state;
+      const beforeClosedAt = issue.closedAt;
+      const keep = issue.state === "open" && whenOpen === "keep";
+      if (issue.state === "closed" && issue.closedAt !== null) {
+        yield* store.entry(evidencePrefix + number, S.String).set(issue.closedAt);
+      }
+      if (keep && !issue.claimed) {
+        yield* withServices(({ tracker }) => tracker.addLabel(number, labels.claim));
+      } else if (!keep) {
+        yield* withServices(({ tracker }) => tracker.removeLabel(number, labels.claim));
+      }
+      const after: PoolIssue = yield* read();
+      if (whenOpen === "wait" && after.state === "open") return false;
+      if (after.state !== beforeState || after.closedAt !== beforeClosedAt || after.claimed !== keep) {
+        // Retry this step from live state, including evidence and label intent.
+        return yield* Effect.fail(new Error("issue changed during claim reconciliation"));
+      }
+      return after.state === "closed";
+    }));
+
   // ---- worker ------------------------------------------------------------------
   const worker = workflow(
     names.worker,
-    { version, payload: IssuePayload },
+    { version, payload: IssuePayload, asks: { recovery: "Issue needs follow-up" } },
     Effect.fn(function* (issue: PoolRunPayload, run: { id: string }) {
       yield* title(`${config.repo}#${issue.number} ${issue.title}`);
       yield* subject(issue.url);
@@ -449,7 +508,7 @@ export function registerPoolWorkflows(
             }),
           );
           yield* labelStep("claim", issue.number, labels.claim, "add");
-          yield* agent("work", {
+          const result = yield* agent.try("work", {
             project: projectRoot,
             issue: { project: projectRoot, url: issue.url },
             title: config.worker.title(ctx),
@@ -462,11 +521,48 @@ export function registerPoolWorkflows(
               quiet: config.worker.quiet ?? defaultAgentTiming.quiet,
             }),
           });
-          return { stopped: null };
+          if (result.outcome === "failed") {
+            yield* backoff(config.worker, exhaustion.test(result.reason));
+          } else if (["blocked", "needs-human"].includes(result.value.status) &&
+              (result.value.providerExhausted ?? legacyLimit.test(result.value.summary))) {
+            yield* backoff(config.worker, true);
+          }
+          return { stopped: null, result };
         }),
-      )) as { stopped: string | null };
+      )) as { stopped: string | null; result?: Any };
       if (outcome.stopped !== null) return yield* stop(outcome.stopped);
-      return { issue: issue.number };
+
+      const closed = yield* reconcileClaim("release-closed", issue.number, "wait");
+      const result = outcome.result;
+      if (closed) {
+        if (result.outcome === "failed" || ["blocked", "needs-human"].includes(result.value.status)) {
+          return yield* stop("issue closed independently of an unfinished worker");
+        }
+        return { issue: issue.number };
+      }
+
+      // Never discard an unfinished result, implicitly approve work, or
+      // launch a competing writer while an earlier attempt may still be live.
+      // The issue can reopen during release. Reacquire ownership in a
+      // separate journal step before yielding to a human.
+      if (yield* reconcileClaim("hold-for-recovery", issue.number, "keep")) {
+        return yield* stop("issue closed before recovery");
+      }
+      yield* tags(["needs-attention"]);
+      const answer = yield* ask("recover", {
+        kind: "recovery",
+        title: `${config.repo}#${issue.number} still open. Requeue only after checking prior work and PRs.`,
+        choices: ["requeue", "keep claimed"],
+        data: result.outcome === "failed" ? { status: "agent failed", issue: issue.url } : result.value,
+      });
+      const requeue = Option.isSome(answer) && answer.value.choice === "requeue";
+      if (yield* reconcileClaim("recover-claim", issue.number, requeue ? "release" : "keep")) {
+        return yield* stop("issue closed while awaiting recovery");
+      }
+      if (requeue) {
+        return yield* stop("released for fresh intake checks");
+      }
+      return yield* stop("unresolved issue retained for manual follow-up");
     }),
   );
 
@@ -496,7 +592,7 @@ export function registerPoolWorkflows(
             withServices(({ tracker }) => tracker.isAvailable(issue.number, "approval", sourceEnrollment(issue))),
           );
           if (!availability.available) return { stopped: `approval not pending: ${availability.reason}` };
-          const result = yield* agent("decide", {
+          const result = yield* agent.try("decide", {
             project: projectRoot,
             issue: { project: projectRoot, url: issue.url },
             title: `${config.repo}#${issue.number} approval`,
@@ -509,6 +605,10 @@ export function registerPoolWorkflows(
               quiet: approvalConfig.quiet ?? defaultAgentTiming.quiet,
             }),
           });
+          if (result.outcome === "failed") {
+            yield* backoff(approvalConfig, exhaustion.test(result.reason));
+            return { stopped: "decision agent failed, request remains pending after provider backoff" };
+          }
           return { stopped: null, verdict: result.value };
         }),
       )) as { stopped: string | null; verdict?: Record<string, Any> };
@@ -720,8 +820,9 @@ export function registerPoolWorkflows(
           { returns: IntakePlanSchema, retry },
           Effect.gen(function* () {
             const known = yield* readLinks(signals.map((signal) => signal.key));
-            const planned = yield* withServices(async ({ tracker }) =>
-              planIntake({ signals, issues: await tracker.listIssues(), links: known, config, tracker })
+            const issues = yield* planningIssues();
+            const planned = yield* withServices(({ tracker }) =>
+              planIntake({ signals, issues, links: known, config, tracker })
             );
             yield* store.transaction(
               Effect.gen(function* () {
@@ -766,22 +867,29 @@ export function registerPoolWorkflows(
               return { selected: [], capacity: 0, blocked: [], skipped: [`host busy: ${host.reasons.join(", ")}`] };
             }
           }
-          const issues = yield* withServices(({ tracker }) => tracker.listIssues());
-          const links = yield* readAllLinks();
-          const plan = yield* withServices(({ tracker }) => planDispatch({ issues, links, config, tracker }));
+          // Snapshot ownership before reading GitHub. Keep those keys even
+          // when a recovery finishes while the tracker returns stale labels.
           // Listed per status (each listing caps at 500 rows). Paused runs gave their pool place back,
           // so they block their issue but not capacity; approvals waiting on a human hold no place.
           const listActive = (target: Any) =>
             Effect.gen(function* () {
-              const rows: Array<Any> = [];
-              for (const status of activeStatuses) rows.push(...((yield* runs({ workflow: target, status })) as Array<Any>));
-              return rows;
+              const rows = new Map<string, Any>();
+              for (const status of activeStatuses) {
+                for (const row of yield* runs({ workflow: target, status })) rows.set(String(row.id), row);
+              }
+              return [...rows.values()];
             });
           const workerRuns = (yield* listActive(worker)) as Array<Any>;
           const approvalRuns = approval === null ? [] : (yield* listActive(approval)) as Array<Any>;
+          const issues = yield* planningIssues();
+          const links = yield* readAllLinks();
+          const plan = yield* withServices(({ tracker }) => planDispatch({ issues, links, config, tracker }));
           const askingHuman = new Set<string>(
             approval === null ? [] : ((yield* runs({ workflow: approval, kind: "approval" })) as Array<Any>).map((r) => String(r.id)),
           );
+          for (const pending of yield* runs({ workflow: worker, kind: "recovery" })) {
+            askingHuman.add(String(pending.id));
+          }
           const occupied = [...workerRuns, ...approvalRuns].filter((r) =>
             r.status !== "paused" && !askingHuman.has(String(r.id))
           ).length;
@@ -789,11 +897,50 @@ export function registerPoolWorkflows(
           const busy = new Set<string>([...workerRuns, ...approvalRuns].map((r) => String(r.key)));
           const hasActiveRun = (issue: number) =>
             [...busy].some((key) => key.startsWith(runKeys.issuePrefix(issue)));
+          // A run owns its entire source group, even during a transient
+          // claim gap or when another sibling becomes canonical.
+          const owned = new Set<number>();
+          for (const group of plan.duplicateGroups) {
+            if (group.some(hasActiveRun)) for (const number of group) owned.add(number);
+          }
+          // Pool-wide lists are capped, and a run can move between status
+          // queries. Check each group member without a status filter before
+          // refreshing GitHub. Refuse ambiguous, truncated histories.
+          const stillOwned = (number: number) => Effect.gen(function* () {
+            const group = plan.duplicateGroups.find((g: number[]) => g.includes(number)) ?? [number];
+            for (const member of group) {
+              for (const target of [worker, approval]) {
+                if (target === null) continue;
+                const history = yield* runs({ workflow: target, keyPrefix: runKeys.issuePrefix(member) });
+                if (history.length >= 500) {
+                  skipped.push(`#${member}: ownership history truncated`);
+                  return true;
+                }
+                if (history.some((row: Any) => activeStatuses.has(row.status))) return true;
+              }
+            }
+            // The candidate gets a separate live isAvailable check below.
+            for (const member of group) {
+              if (member === number) continue;
+              const current: PoolIssue = yield* withServices(({ tracker }) => tracker.readIssue(member));
+              const before = issues.find((row: PoolIssue) => row.number === member);
+              if (!before || current.state !== before.state || current.closedAt !== before.closedAt ||
+                  (current.state === "open" && (current.claimed || current.assignees.length > 0))) return true;
+            }
+            return false;
+          });
           const selected: Array<Record<string, unknown>> = [];
           const skipped: string[] = [];
+          const workerCooling = yield* cooling(config.worker);
+          const approvalCooling = approvalConfig !== undefined && (yield* cooling(approvalConfig));
           for (const candidate of plan.candidates) {
             if (capacity <= 0 || selected.length >= (limits?.maxDispatchesPerRound ?? maxWorkers)) break;
-            if (hasActiveRun(candidate.number)) continue;
+            if (owned.has(candidate.number) || hasActiveRun(candidate.number)) continue;
+            if (candidate.kind === "approval" ? approvalCooling : workerCooling) {
+              skipped.push(`#${candidate.number}: provider backoff`);
+              continue;
+            }
+            if (yield* stillOwned(candidate.number)) continue;
             if (candidate.kind === "approval") {
               if (approval === null) continue;
               const event = yield* withServices(({ tracker }) => tracker.approvalRequestEvent(candidate.number));
@@ -864,6 +1011,12 @@ export function registerPoolWorkflows(
         skipped: ReadonlyArray<string>;
       };
 
+      const holding = dispatch.skipped.some(reason => reason.endsWith(": provider backoff"));
+      if (holding && dispatch.selected.length === 0) {
+        yield* tags(["provider-backoff", ...(failedSources.length ? ["collector-failed"] : []),
+          ...(failures.length ? ["intake-failed"] : [])]);
+        return yield* stop("provider backoff: check issue-pool/cooldown/ before resetting");
+      }
       const started: number[] = [];
       for (const item of dispatch.selected) {
         const target = item.kind === "approval" ? approval : worker;
