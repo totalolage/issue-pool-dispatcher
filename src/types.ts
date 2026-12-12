@@ -98,7 +98,7 @@ export interface WorkflowConfig {
   /**
    * Workflow version. Default `poolWorkflowsVersion`, which this package raises
    * whenever the generated bodies change. Config edits (briefs, labels) need no
-   * new version. Drain unfinished runs before the version changes.
+   * new version. Retain the original definitions for unfinished runs.
    */
   readonly version?: number | undefined;
 }
@@ -268,7 +268,7 @@ export function workerBranchName(prefix: string, issue: number): string {
 }
 
 /** Default workflow version; raised by this package whenever the generated bodies change. */
-export const poolWorkflowsVersion = 2;
+export const poolWorkflowsVersion = 3;
 
 /** Agent defaults: workers and decide agents wait across turns (PR checks, Council) before submitting. */
 export const defaultAgentTiming = {

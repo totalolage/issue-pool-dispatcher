@@ -55,7 +55,7 @@ export declare function normalizeSignals(signals: ReadonlyArray<Signal>): Signal
 /** Library-owned instructions appended to the worker brief. */
 export declare const workerResultGuide = "Submit the structured result only when your work on this issue is finished:\n- status: \"completed\" (fixed, merged or closed with a verified disposition), \"not-actionable\", \"needs-human\" (handed to a person), or \"blocked\".\n- providerExhausted: true only if this agent provider ran out of usage quota. Exclude product limits and external APIs.\n- summary: what you did and the outcome. pullRequests: URLs of the pull requests you opened.\nWhile you wait for checks, reviews, Council or a person, end your turn without submitting; the pool keeps your agent slot until you submit.";
 /** Library-owned instructions appended to the approval brief. */
-export declare function approvalVerdictGuide(humanName: string): string;
+export declare function approvalVerdictGuide(humanName: string, issue?: string, finalAttempt?: boolean): string;
 /**
  * Registers `<name>-intake`, `<name>-approval` and `<name>-worker` with T3.
  * Call it from a workflow file with the injected globals:

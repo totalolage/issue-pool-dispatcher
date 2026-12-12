@@ -424,11 +424,11 @@ describe("registration", () => {
     const { t3, registered } = setup();
     expect(registered.names).toEqual({ intake: "acme-intake", approval: "acme-approval", worker: "acme-worker" });
     const intake = t3.definitions.get("acme-intake")?.options;
-    expect(intake.version).toBe(2);
+    expect(intake.version).toBe(3);
     expect(intake.concurrency).toBe(1);
     expect(intake.triggers).toEqual([{ every: "5 minutes" }]);
-    expect(t3.definitions.get("acme-approval")?.options.asks).toEqual({ approval: "Issue approval required" });
-    expect(t3.definitions.get("acme-worker")?.options.version).toBe(2);
+    expect(t3.definitions.get("acme-approval")?.options.asks).toEqual({ approval: "Issue approval required", "approval-recovery": "Approval automation needs attention" });
+    expect(t3.definitions.get("acme-worker")?.options.version).toBe(3);
   });
 
   test("honours schedule and version, and skips approval when not configured", () => {
@@ -447,6 +447,9 @@ describe("registration", () => {
       "collector name dup is used twice",
     );
     expect(() => validatePoolConfig(baseConfig({ workflow: { name: "Bad Name" } }))).toThrow("workflow.name");
+    for (const version of [1, 2]) {
+      expect(() => validatePoolConfig(baseConfig({ workflow: { name: "acme", version } }))).toThrow("workflow.version");
+    }
     for (const maxDispatchesPerRound of [0, -1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
       expect(() => validatePoolConfig(baseConfig({ admission: { maxDispatchesPerRound } }))).toThrow("maxDispatchesPerRound");
     }
@@ -546,17 +549,24 @@ describe("worker", () => {
   });
 });
 
+function manualApproval(config = baseConfig()) {
+  const tracker = new FakeTracker();
+  tracker.events.set(5, 91);
+  return setup(config, tracker);
+}
+
 describe("approval", () => {
   test("records a council consensus and releases the labels without asking", async () => {
-    const { t3, tracker } = setup();
+    const { t3, tracker } = manualApproval();
     const result = await t3.execute("acme-approval", payload(5), { agents: { decide: () => verdict() } });
     expect(result.outcome).toBe("completed");
     expect(result.journal.some((e) => e.kind === "ask")).toBe(false);
     expect(result.steps).toEqual([
       "repository",
+      "approval-event",
       "admission/0",
       "availability",
-      "recheck",
+      "reserve-decision",
       "record-council",
       "release",
       "unrequest",
@@ -565,7 +575,7 @@ describe("approval", () => {
     expect(tracker.comments).toHaveLength(1);
     expect(tracker.comments[0]?.body).toStartWith(`<!-- issue-pool-council {"repoId":7,"issue":5,"run":"${result.id}"} -->`);
     expect(tracker.comments[0]?.body).toContain("Ship option B behind a flag");
-    expect(tracker.calls.slice(-3)).toEqual(["comment 5", "add 5 planned", "remove 5 approval-needed"]);
+    expect(tracker.calls.filter(c => !c.startsWith("available ")).slice(-3)).toEqual(["comment 5", "add 5 planned", "remove 5 approval-needed"]);
     const decide = agentCall(result.journal, "decide")?.options;
     expect(decide.brief).toStartWith("Decide #5 for Filip\n\n");
     expect(decide.workspace).toEqual({ type: "worktree", baseRef: "origin/main", startFromOrigin: true });
@@ -573,54 +583,306 @@ describe("approval", () => {
   });
 
   test("asks the human when the verdict needs one, then records approval and releases", async () => {
-    const { t3, tracker } = setup();
+    const { t3, tracker } = manualApproval();
     const human = verdict({ classification: "human-required", outcome: "human-required", decision: "" });
     const result = await t3.execute("acme-approval", payload(5), {
       agents: { decide: () => human },
-      asks: { "human-approval": { choice: "approve", reason: "go" } },
+      asks: { "human-approval": { answeredBySession: "app", choice: "approve", reason: "go" } },
     });
     expect(result.outcome).toBe("completed");
     const ask = result.journal.find((e) => e.kind === "ask")?.options;
     expect(ask).toMatchObject({ kind: "approval", choices: ["approve", "reject", "defer"], timeout: "7 days" });
-    expect(ask.data).toEqual(human);
+    expect(ask.links).toEqual([{ label: "acme/app#5", url: payload(5).url }]);
+    expect(ask.data.body).toContain("Recommendation: Option B");
+    expect(ask.data).toEqual({ ...human, body: expect.stringContaining("Decision requested: Option B"), ipd: {
+      version: 3, runId: result.id, threadId: `thread-${result.id}-decide`, event: 91, issueUrl: payload(5).url,
+    } });
+    expect(result.journal.filter(e => e.kind === "subject").at(-1)?.value).toEqual({ threadId: ask.data.ipd.threadId });
+    const brief = agentCall(result.journal, "decide")?.options.brief;
+    expect(brief).toContain("visible message in this session for acme/app#5");
+    expect(brief).toContain("Workflows → Needs you");
+    expect(brief).toContain("Chat replies do not count as consent");
     expect(tracker.comments[0]?.body).toStartWith("<!-- issue-pool-human ");
-    expect(tracker.comments[0]?.body).toContain("Filip's note: go");
-    expect(tracker.calls.slice(-2)).toEqual(["add 5 planned", "remove 5 approval-needed"]);
+    expect(tracker.comments[0]?.body).toContain("Reviewer note: go");
+    expect(tracker.calls.filter(c => !c.startsWith("available ")).slice(-2)).toEqual(["add 5 planned", "remove 5 approval-needed"]);
   });
 
   test("an agent decision without consensus text still goes to the human", async () => {
-    const { t3 } = setup();
+    const { t3 } = manualApproval();
     const result = await t3.execute("acme-approval", payload(5), {
       agents: { decide: () => verdict({ decision: "  " }) },
-      asks: { "human-approval": { choice: "defer" } },
+      asks: { "human-approval": { answeredBySession: "app", choice: "defer" } },
     });
     expect(result).toMatchObject({ outcome: "stopped", reason: "approval deferred" });
   });
 
   test("reject comments and stops; timeout stops; neither moves labels", async () => {
     const human = verdict({ classification: "human-required", outcome: "human-required" });
-    const rejected = setup();
+    const rejected = manualApproval();
     const r1 = await rejected.t3.execute("acme-approval", payload(5), {
       agents: { decide: () => human },
-      asks: { "human-approval": { choice: "reject" } },
+      asks: { "human-approval": { answeredBySession: "app", choice: "reject" } },
     });
     expect(r1).toMatchObject({ outcome: "stopped", reason: "approval rejected" });
     expect(rejected.tracker.comments[0]?.body).toStartWith("<!-- issue-pool-human-rejected ");
     expect(rejected.tracker.calls.some((c) => c.startsWith("add") || c.startsWith("remove"))).toBe(false);
 
-    const timedOut = setup();
+    const timedOut = manualApproval();
     const r2 = await timedOut.t3.execute("acme-approval", payload(5), { agents: { decide: () => human } });
     expect(r2).toMatchObject({ outcome: "stopped", reason: "approval question timed out" });
     expect(timedOut.tracker.comments).toHaveLength(0);
   });
 
   test("a verdict outside the schema fails the agent step", async () => {
-    const { t3 } = setup();
+    const { t3 } = manualApproval(baseConfig({ admission: false }));
     const result = await t3.execute("acme-approval", payload(5), {
       agents: { decide: () => verdict({ classification: "maybe" }) },
     });
     expect(result.outcome).toBe("stopped");
-    expect(result.reason).toContain("provider backoff");
+    expect(result.journal.find(e => e.kind === "ask")?.options.data.diagnostic).toContain("provider backoff");
+  });
+});
+
+describe("v3 approval recovery", () => {
+  const request = { ...payload(5), event: 91 };
+  const key = "issue-pool/acme/approval/5/91";
+  const unavailable = () => verdict({ outcome: "council-unavailable", decision: "", councilInput: "Weekly Council limit" });
+  const human = () => verdict({
+    classification: "human-required", outcome: "human-required", approvalRequired: "Enable option B for staff only?",
+    decision: "", councilInput: "Council disagreed about the rollout",
+  });
+  const pending = () => {
+    const tracker = new FakeTracker([issue(5, { approval: true, labels: ["approval-needed"] })]);
+    tracker.events.set(5, 91);
+    return setup(baseConfig({ admission: { maxWorkers: 10, maxDispatchesPerRound: 1, minLaunchGapSeconds: 0 } }), tracker);
+  };
+
+  test("manual recovery pins the current event and hold prevents intake from restarting it", async () => {
+    const { t3, tracker } = pending();
+    const result = await t3.execute("acme-approval", payload(5), {
+      agents: { decide: unavailable, "retry/1/decide": unavailable, "retry/2/decide": unavailable },
+      asks: { "recover-approval": { choice: "hold", answeredBySession: "app" } },
+    });
+    expect(result.journal.find(e => e.kind === "ask")?.options.data.ipd.event).toBe(91);
+    expect(t3.store.get(key)).toEqual({ outcome: "hold", run: result.id });
+    await t3.execute("acme-intake", tick);
+    expect(t3.registry).toHaveLength(0);
+    tracker.events.set(5, 92);
+    await t3.execute("acme-intake", tick);
+    expect(t3.registry.map(r => r.payload)).toMatchObject([{ number: 5, event: 92 }]);
+    expect(tracker.comments).toHaveLength(0);
+  });
+
+  test("manual approval without a label event stops before launching an agent", async () => {
+    const { t3 } = setup();
+    const result = await t3.execute("acme-approval", payload(5));
+    expect(result.reason).toBe("no approval label event to decide");
+    expect(result.journal.some(e => e.kind === "agent" || e.kind === "ask")).toBe(false);
+  });
+
+  test("a new dependency during a human decision does not discard a rejection", async () => {
+    const { t3, tracker } = pending();
+    const result = await t3.execute("acme-approval", request, {
+      agents: { decide: human },
+      asks: { "human-approval": {
+        answeredBySession: "app",
+        get choice() { tracker.unavailable.set(5, "blocked"); return "reject"; },
+      } },
+    });
+    expect(result.reason).toBe("approval rejected");
+    expect(t3.store.get(key)).toEqual({ outcome: "reject", run: result.id });
+    expect(tracker.comments).toHaveLength(1);
+    expect(tracker.comments[0]?.body).toContain("rejected this request");
+    expect(tracker.calls.some(c => /^(add|remove) /.test(c))).toBe(false);
+    tracker.unavailable.clear();
+    await t3.execute("acme-intake", tick);
+    expect(t3.registry).toHaveLength(0);
+  });
+
+  test("an arbitrary manual key retains its approved event across a blocker before the first write", async () => {
+    const { t3, tracker } = pending();
+    const first = await t3.execute("acme-approval", payload(5), {
+      agents: { decide: human },
+      asks: {
+        get "human-approval"() {
+          expect(t3.store.get(key)).toMatchObject({ outcome: "asking" });
+          tracker.unavailable.set(5, "blocked");
+          return { choice: "approve", answeredBySession: "app" };
+        },
+      },
+    });
+    expect(first.outcome).toBe("paused");
+    expect(t3.store.get(key)).toEqual({ run: first.id, outcome: "applying" });
+    expect(tracker.comments).toHaveLength(0);
+    t3.registry.push({ id: first.id, workflow: "acme-approval", key: "manual-5", status: "paused", payload: payload(5) });
+    tracker.unavailable.clear();
+    await t3.execute("acme-intake", tick);
+    expect(t3.registry).toHaveLength(1);
+    const resumed = await t3.execute("acme-approval", payload(5), {}, first);
+    expect(resumed.value).toEqual({ issue: 5, approved: "human" });
+    expect(t3.store.get(key)).toEqual({ run: first.id, outcome: "approve" });
+    expect(tracker.comments).toHaveLength(1);
+    expect(tracker.calls.filter(c => /^(add|remove) /.test(c))).toEqual(["add 5 planned", "remove 5 approval-needed"]);
+  });
+
+  test("an existing question owner prevents a competing manual prompt or decision", async () => {
+    for (const decision of [human, () => verdict()]) {
+      const { t3, tracker } = pending();
+      const owner = { run: "manual-owner", outcome: "asking" };
+      const result = await t3.execute("acme-approval", request, {
+        agents: { decide: () => { t3.store.set(key, owner); return decision(); } },
+      });
+      expect(result.outcome).toBe("stopped");
+      expect(result.journal.some(e => e.kind === "ask")).toBe(false);
+      expect(t3.store.get(key)).toEqual(owner);
+      expect(tracker.comments).toHaveLength(0);
+    }
+  });
+
+  test("a blocker between writes preserves the decision and resumes only the missing label change", async () => {
+    const { t3, tracker } = pending();
+    const add = tracker.addLabel.bind(tracker);
+    tracker.addLabel = async (number, label) => {
+      await add(number, label);
+      tracker.unavailable.set(number, "blocked");
+    };
+    const first = await t3.execute("acme-approval", request, {
+      agents: { decide: human }, asks: { "human-approval": { choice: "approve", answeredBySession: "app" } },
+    });
+    expect(first.outcome).toBe("paused");
+    expect(t3.store.get(key)).toMatchObject({ outcome: "applying" });
+    expect(tracker.calls).not.toContain("remove 5 approval-needed");
+    tracker.unavailable.clear();
+    await t3.execute("acme-intake", tick);
+    expect(t3.registry).toHaveLength(0);
+    const resumed = await t3.execute("acme-approval", request, {}, first);
+    expect(resumed.value).toEqual({ issue: 5, approved: "human" });
+    expect(t3.store.get(key)).toEqual({ outcome: "approve", run: first.id });
+    expect(tracker.comments).toHaveLength(1);
+    expect(tracker.calls.filter(c => /^(add|remove) /.test(c))).toEqual(["add 5 planned", "remove 5 approval-needed"]);
+  });
+
+  test("technical failures use bounded durable backoff, then offer only retry or hold", async () => {
+    const { t3, tracker } = pending();
+    const result = await t3.execute("acme-approval", request, {
+      agents: {
+        decide: () => verdict({ outcome: "human-required", councilInput: "unsupported serviceTier" }),
+        "retry/1/decide": unavailable,
+        "retry/2/decide": unavailable,
+      },
+      asks: { "recover-approval": { choice: "retry", answeredBySession: "app" } },
+    });
+    expect(result.outcome).toBe("stopped");
+    expect(result.journal.filter(e => e.kind === "sleep").map(e => e.options)).toEqual(["5 minutes", "30 minutes"]);
+    expect(result.journal.filter(e => e.kind === "within").map(e => e.options.limit)).toEqual([10, 10, 10]);
+    expect(result.steps.filter(name => name.endsWith("admission/0"))).toHaveLength(3);
+    const asks = result.journal.filter(e => e.kind === "ask");
+    expect(asks.map(e => e.name)).toEqual(["recover-approval"]);
+    expect(asks[0]?.options).toMatchObject({
+      kind: "approval-recovery", choices: ["retry", "hold"], links: [{ label: "acme/app#5", url: request.url }],
+      data: { ipd: { event: 91, threadId: `thread-${result.id}-retry/2/decide` }, diagnostic: "Weekly Council limit" },
+    });
+    expect(asks[0]?.options.data.body).toContain("Neither choice approves");
+    expect(asks[0]?.options.data.body).toContain("Weekly Council limit");
+    expect(agentCall(result.journal, "retry/2/decide")?.options.brief).toContain("retry or hold automation");
+    expect(t3.store.has(key)).toBe(false);
+    expect(tracker.comments).toHaveLength(0);
+    expect(tracker.calls.some(c => /^(add|remove) /.test(c))).toBe(false);
+    await t3.execute("acme-intake", tick);
+    expect(t3.registry.map(r => r.payload)).toMatchObject([{ number: 5, event: 91 }]);
+  });
+
+  test("a successful retry releases once, ignoring later attempts for a settled event", async () => {
+    const { t3, tracker } = pending();
+    const script = { agents: { decide: unavailable, "retry/1/decide": () => verdict() } };
+    const first = await t3.execute("acme-approval", request, script);
+    expect(first.value).toEqual({ issue: 5, approved: "council" });
+    expect(first.journal.some(e => e.kind === "ask")).toBe(false);
+    const duplicate = await t3.execute("acme-approval", request, script);
+    expect(duplicate.journal.some(e => e.kind === "agent")).toBe(false);
+    expect(tracker.comments).toHaveLength(1);
+    expect(tracker.calls.filter(c => c === "add 5 planned")).toHaveLength(1);
+  });
+
+  test("a replaced request during backoff cannot start another agent or ask", async () => {
+    const { t3, tracker } = pending();
+    const result = await t3.execute("acme-approval", request, {
+      agents: { decide: () => { tracker.events.set(5, 92); return unavailable(); } },
+    });
+    expect(result.outcome).toBe("stopped");
+    expect(result.journal.filter(e => ["ask", "agent"].includes(e.kind)).map(e => e.name)).toEqual(["decide"]);
+    expect(tracker.comments).toHaveLength(0);
+  });
+
+  test("missing session evidence cannot approve, even with an explicit choice", async () => {
+    const { t3, tracker } = pending();
+    const result = await t3.execute("acme-approval", request, {
+      agents: { decide: human },
+      asks: { "human-approval": { choice: "approve" }, "recover-approval": { choice: "hold", answeredBySession: "app" } },
+    });
+    expect(result.journal.filter(e => e.kind === "ask").map(e => e.name)).toEqual(["human-approval", "recover-approval"]);
+    expect(tracker.comments).toHaveLength(0);
+    expect(t3.store.get(key)).toEqual({ outcome: "hold", run: result.id });
+    await t3.execute("acme-intake", tick);
+    expect(t3.registry).toHaveLength(0);
+  });
+
+  test("a lost comment response resumes without asking twice, re-running Council or duplicating the release", async () => {
+    const { t3, tracker } = pending();
+    const comment = tracker.comment.bind(tracker);
+    tracker.comment = async (n, body) => { await comment(n, body); throw new Error("response lost"); };
+    const first = await t3.execute("acme-approval", request, {
+      agents: { decide: unavailable, "retry/1/decide": human },
+      asks: { "human-approval": { choice: "approve", answeredBySession: "app" } },
+    });
+    expect(first.outcome).toBe("paused");
+    expect(t3.store.get(key)).toMatchObject({ outcome: "applying" });
+    const question = first.journal.find(e => e.kind === "ask")?.options;
+    expect(question.data.body).toContain("Enable option B for staff only?");
+    expect(question.data.ipd.threadId).toBe(`thread-${first.id}-retry/1/decide`);
+    const resumed = await t3.execute("acme-approval", request, {}, first);
+    expect(resumed.value).toEqual({ issue: 5, approved: "human" });
+    expect(tracker.comments).toHaveLength(1);
+    expect(tracker.comments[0]?.body).toContain("Enable option B for staff only?");
+    expect(tracker.calls.filter(c => c === "add 5 planned")).toHaveLength(1);
+    expect(t3.store.get(key)).toMatchObject({ outcome: "approve" });
+  });
+
+  test("a paused release cannot remove a new approval request on resume", async () => {
+    const { t3, tracker } = pending();
+    const add = tracker.addLabel.bind(tracker);
+    tracker.addLabel = async () => { throw new Error("offline"); };
+    const first = await t3.execute("acme-approval", request, { agents: { decide: () => verdict() } });
+    expect(first.outcome).toBe("paused");
+    tracker.events.set(5, 92);
+    tracker.addLabel = add;
+    const resumed = await t3.execute("acme-approval", request, {}, first);
+    expect(resumed.outcome).toBe("stopped");
+    expect(tracker.calls.some(c => /^(add|remove) /.test(c))).toBe(false);
+    expect(t3.store.has("issue-pool/acme/approval/5/92")).toBe(false);
+  });
+
+  test("an exhausted decision provider opens recovery even without a thread", async () => {
+    const { t3, tracker } = pending();
+    const result = await t3.execute("acme-approval", request, {
+      agents: { decide: () => { throw new Error("turn was cut short"); } },
+      asks: { "recover-approval": { choice: "retry", answeredBySession: "app" } },
+    });
+    expect(result.journal.find(e => e.kind === "ask")?.options).toMatchObject({
+      kind: "approval-recovery", data: { ipd: { threadId: null } },
+    });
+    expect([...t3.store.values()]).toContain(Number.MAX_SAFE_INTEGER);
+    expect(tracker.comments).toHaveLength(0);
+  });
+
+  test("sleeping and recovering approvals retain ownership without occupying agent slots", async () => {
+    const { t3 } = setup(baseConfig(), new FakeTracker([issue(1), issue(2), issue(3), issue(4)]));
+    t3.registry.push(
+      { id: "x", workflow: "acme-approval", key: "issue/1/approval/1/", status: "waiting", payload: {}, kind: "approval-recovery" },
+      { id: "y", workflow: "acme-approval", key: "issue/2/approval/2/", status: "waiting", payload: {}, detail: "sleep council-backoff/1" },
+    );
+    const result = await t3.execute("acme-intake", tick);
+    expect(result.steps.slice(-2)).toEqual(["start/worker/3", "start/worker/4"]);
   });
 });
 
@@ -728,7 +990,7 @@ describe("intake", () => {
     const human = verdict({ classification: "human-required", outcome: "human-required" });
     const deferred = await t3.execute("acme-approval", started[1]?.payload, {
       agents: { decide: () => human },
-      asks: { "human-approval": { choice: "defer" } },
+      asks: { "human-approval": { answeredBySession: "app", choice: "defer" } },
     });
     expect(deferred.steps.at(-1)).toBe("settle");
     memoryMiB = 1024;
@@ -748,8 +1010,8 @@ describe("intake", () => {
     const human = verdict({ classification: "human-required", outcome: "human-required" });
     const cases: Array<[Record<string, unknown>, string]> = [
       [{ agents: { decide: () => verdict() } }, "council"],
-      [{ agents: { decide: () => human }, asks: { "human-approval": { choice: "approve" } } }, "approve"],
-      [{ agents: { decide: () => human }, asks: { "human-approval": { choice: "reject" } } }, "reject"],
+      [{ agents: { decide: () => human }, asks: { "human-approval": { answeredBySession: "app", choice: "approve" } } }, "approve"],
+      [{ agents: { decide: () => human }, asks: { "human-approval": { answeredBySession: "app", choice: "reject" } } }, "reject"],
       [{ agents: { decide: () => human } }, "timeout"],
     ];
     for (const [script, outcome] of cases) {
@@ -762,10 +1024,10 @@ describe("intake", () => {
         value: { outcome, run: result.id },
       });
     }
-    const { t3 } = setup();
+    const { t3 } = manualApproval();
     const manual = await t3.execute("acme-approval", payload(5), { agents: { decide: () => verdict() } });
     expect(manual.outcome).toBe("completed");
-    expect([...t3.store.keys()].filter((key) => key.includes("/approval/"))).toEqual([]);
+    expect(t3.store.get("issue-pool/acme/approval/5/91")).toMatchObject({ outcome: "council" });
   });
 
   test("runs each collector in its own step, files capped issues once, and survives a failing collector", async () => {
@@ -952,10 +1214,10 @@ describe("capacity, outages and rechecks", () => {
   });
 
   test("consensus without Council input goes to the human", async () => {
-    const { t3 } = setup();
+    const { t3 } = manualApproval();
     const result = await t3.execute("acme-approval", payload(5), {
       agents: { decide: () => verdict({ councilInput: "" }) },
-      asks: { "human-approval": { choice: "defer" } },
+      asks: { "human-approval": { answeredBySession: "app", choice: "defer" } },
     });
     expect(result).toMatchObject({ outcome: "stopped", reason: "approval deferred" });
     expect(result.journal.some((e) => e.kind === "ask")).toBe(true);
@@ -963,24 +1225,30 @@ describe("capacity, outages and rechecks", () => {
 
   test("approval does not release when the request changed while the human decided", async () => {
     const tracker = new FakeTracker();
-    tracker.events.set(5, 10);
+    tracker.events.set(5, 9);
     const { t3 } = setup(baseConfig(), tracker);
+    const available = tracker.isAvailable.bind(tracker);
+    tracker.isAvailable = async (number, kind) => {
+      if (tracker.calls.filter(c => c === "available approval 5").length === 2) tracker.events.set(5, 10);
+      return available(number, kind);
+    };
     const result = await t3.execute("acme-approval", { ...payload(5), event: 9 }, {
       agents: { decide: () => human },
-      asks: { "human-approval": { choice: "approve" } },
+      asks: { "human-approval": { answeredBySession: "app", choice: "approve" } },
     });
     expect(result).toMatchObject({ outcome: "stopped", reason: "approval request changed before release" });
     expect(tracker.calls.some((c) => c.startsWith("add") || c.startsWith("remove") || c.startsWith("comment"))).toBe(
       false,
     );
     expect(t3.store.get("issue-pool/acme/approval/5/9")).toMatchObject({ outcome: "superseded" });
+    expect(t3.store.has("issue-pool/acme/approval/5/10")).toBe(false);
   });
 
   test("the decide agent gets finite timing defaults and the ask keeps its own timeout", async () => {
-    const { t3 } = setup(baseConfig({ approval: { brief: () => "b", timeout: "3 days", agentTimeout: "1 hour" } }));
+    const { t3 } = manualApproval(baseConfig({ approval: { brief: () => "b", timeout: "3 days", agentTimeout: "1 hour" } }));
     const result = await t3.execute("acme-approval", payload(5), {
       agents: { decide: () => human },
-      asks: { "human-approval": { choice: "defer" } },
+      asks: { "human-approval": { answeredBySession: "app", choice: "defer" } },
     });
     expect(agentCall(result.journal, "decide")?.options).toMatchObject({ timeout: "1 hour", quiet: "45 minutes" });
     expect(result.journal.find((e) => e.kind === "ask")?.options.timeout).toBe("3 days");

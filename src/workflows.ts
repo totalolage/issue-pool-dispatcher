@@ -107,8 +107,8 @@ export function validatePoolConfig(config: PoolConfig): void {
   if (typeof config.workflow?.name !== "string" || !workflowName.test(config.workflow.name)) {
     problems.push("workflow.name must be lowercase letters, digits and '-' (max 63)");
   }
-  const version = config.workflow?.version ?? 1;
-  if (!Number.isSafeInteger(version) || version < 1) problems.push("workflow.version must be a positive integer");
+  const version = config.workflow?.version ?? poolWorkflowsVersion;
+  if (!Number.isSafeInteger(version) || version < poolWorkflowsVersion) problems.push("workflow.version must be an integer of at least 3");
   if (typeof config.worker?.title !== "function" || typeof config.worker?.brief !== "function") {
     problems.push("worker.title and worker.brief must be functions");
   }
@@ -179,15 +179,20 @@ export const workerResultGuide = `Submit the structured result only when your wo
 While you wait for checks, reviews, Council or a person, end your turn without submitting; the pool keeps your agent slot until you submit.`;
 
 /** Library-owned instructions appended to the approval brief. */
-export function approvalVerdictGuide(humanName: string): string {
-  return `Submit your verdict as the structured result:
-- classification: "agent-decision" when agents may settle it; "human-required" when ${humanName} must authorize or act.
-- outcome: "council-consensus" only for an explicit, actionable Council consensus that needs no human action; otherwise "human-required".
+export function approvalVerdictGuide(humanName: string, issue = "this issue", finalAttempt = false): string {
+  return `The following response contract supersedes any conflicting routing instructions above.
+Submit your verdict as the structured result. Never ask a person yourself, answer workflow questions, post comments or edit labels. The workflow owns the only question and records the result.
+Choose exactly one classification/outcome pair:
+- classification "agent-decision", outcome "council-consensus": explicit, actionable Council consensus with no human action required.
+- classification "human-required", outcome "human-required": ${humanName} must authorize or act, or Council completed with substantive disagreement.
+- classification "agent-decision", outcome "council-unavailable": Council could not run or finish (including quota, provider configuration, serviceTier, timeout or transport failure). Leave decision and approvalRequired empty and put a short sanitized diagnostic in councilInput. Never ask for policy approval to bypass a technical failure.
+Other fields:
 - summary: what the issue asks for. decision: the agreed decision and scope (empty unless council-consensus).
 - recommendation, options, risks: your recommendation, the options considered, and the risks.
 - approvalRequired: the exact approval ${humanName} must give (empty for council-consensus).
 - councilInput: Council's verdict or dissent. Required for council-consensus: it is recorded on the issue.
-The pool records the verdict on the issue, asks ${humanName} when needed, and moves the labels. Never edit issue labels yourself.`;
+Before submitting a result that requires human judgment, leave a concise visible message in this session for ${issue}. State the precise decision and your recommendation. Tell ${humanName} to open Workflows → Needs you after submission and choose approve, reject or defer there. Do not ask for a chat reply or imply that the question already exists. Chat replies do not count as consent.
+For council-unavailable, leave a visible technical notice for ${issue} before submitting. ${finalAttempt ? "Direct the operator to Workflows → Needs you after submission to retry or hold automation." : "Explain that the workflow will retry automatically."} No policy decision is requested.`;
 }
 
 function agentSettings(settings: AgentSettings): Record<string, unknown> {
@@ -313,7 +318,7 @@ export function registerPoolWorkflows(
   });
   const ApprovalVerdict = S.Struct({
     classification: S.Literals(["agent-decision", "human-required"]),
-    outcome: S.Literals(["council-consensus", "human-required"]),
+    outcome: S.Literals(["council-consensus", "human-required", "council-unavailable"]),
     summary: S.String,
     decision: S.String,
     recommendation: S.String,
@@ -374,15 +379,15 @@ export function registerPoolWorkflows(
    * Host admission: checks, then durable sleeps between up to `maxRetries`
    * re-checks. Returns the last decision; the caller stops when not admitted.
    */
-  const admit = (runId: string) =>
+  const admit = (runId: string, prefix = "") =>
     Effect.gen(function* () {
       if (limits === null) {
         return { admitted: true, reasons: [], memoryMiB: 0, loadPercent: 0, diskMiB: 0 } as AdmissionDecision;
       }
       let decision: AdmissionDecision | undefined;
       for (let attempt = 0; attempt <= limits.maxRetries; attempt++) {
-        if (attempt > 0) yield* sleep(`admission-wait/${attempt}`, limits.retryDelay);
-        decision = (yield* step(`admission/${attempt}`, { returns: Admission }, admitOnce(limits, `${runId}/${attempt}`))) as AdmissionDecision;
+        if (attempt > 0) yield* sleep(`${prefix}admission-wait/${attempt}`, limits.retryDelay);
+        decision = (yield* step(`${prefix}admission/${attempt}`, { returns: Admission }, admitOnce(limits, `${runId}/${prefix}${attempt}`))) as AdmissionDecision;
         if (decision.admitted) break;
       }
       return decision as AdmissionDecision;
@@ -401,17 +406,6 @@ export function registerPoolWorkflows(
       { returns: S.Null, retry },
       withServices(async ({ tracker }) => {
         await (action === "add" ? tracker.addLabel(issue, label) : tracker.removeLabel(issue, label));
-        return null;
-      }),
-    );
-
-  /** Posts `body` once: the step re-checks for its first line before posting. */
-  const commentOnceStep = (name: string, issue: number, marker: string, body: string) =>
-    step(
-      name,
-      { returns: S.Null, retry },
-      withServices(async ({ tracker }) => {
-        if (!(await tracker.hasComment(issue, marker))) await tracker.comment(issue, `${marker}\n${body}`);
         return null;
       }),
     );
@@ -570,7 +564,7 @@ export function registerPoolWorkflows(
   const approvalConfig = config.approval;
   const approval = approvalConfig === undefined ? null : workflow(
     names.approval,
-    { version, payload: IssuePayload, asks: { approval: "Issue approval required" } },
+    { version, payload: IssuePayload, asks: { approval: "Issue approval required", "approval-recovery": "Approval automation needs attention" } },
     Effect.fn(function* (issue: PoolRunPayload, run: { id: string }) {
       const approvalLabel = labels.approvalNeeded as string;
       const releasedLabel = labels.released as string;
@@ -578,26 +572,140 @@ export function registerPoolWorkflows(
       yield* subject(issue.url);
       const repo = (yield* repositoryStep()) as RepositoryInfo;
       const ctx: ApprovalBriefContext = { ...issueContext(repo, issue), humanName };
-      const decided = (yield* within(
-        agentPool,
-        { limit: maxWorkers },
-        Effect.gen(function* () {
-          const admission = (yield* admit(run.id)) as AdmissionDecision;
+      // A run stopped before a decision (busy host, issue not pending) leaves the request open for a later pass.
+      // A manual start must own the same durable request as an intake start.
+      const event = issue.event ?? (yield* step("approval-event", { returns: S.NullOr(S.Number), retry },
+        withServices(({ tracker }) => tracker.approvalRequestEvent(issue.number)))) as number | null;
+      if (event === null) return yield* stop("no approval label event to decide");
+      const handled = store.entry(approvalHandledKey(issue.number, event), ApprovalHandled);
+      const settle = (outcome: string) =>
+        step(
+          "settle",
+          { returns: S.Null },
+          Effect.gen(function* () {
+            yield* handled.update((old: Any) =>
+              Option.isSome(old) && old.value.run !== run.id ? old.value : { outcome, run: run.id });
+            return null;
+          }),
+        );
+      const record = (kind: string) =>
+        `<!-- issue-pool-${kind} ${JSON.stringify({ repoId: repo.id, issue: issue.number, run: run.id })} -->`;
+
+      const currentRequest = async (tracker: PoolServices["tracker"], applying?: "approve" | "council" | "reject" | "recovery") => {
+        const availability = await tracker.isAvailable(issue.number, "approval", sourceEnrollment(issue));
+        if ((await tracker.approvalRequestEvent(issue.number)) !== event) return false;
+        if (availability.available) return true;
+        if (!applying) return false;
+        // A dependency prevents dispatch, but does not prevent rejection or technical recovery.
+        if (availability.blocked && (applying === "reject" || applying === "recovery")) return true;
+        const live = await tracker.readIssue(issue.number);
+        if (live.state !== "open" || !live.approval) return false;
+        // Keep the journaled decision and any partial writes for this run to resume.
+        throw new Error(`Approval event ${event} temporarily unavailable: ${availability.reason}`);
+      };
+      const stillRequested = (name: string) => step(name, { returns: S.Boolean, retry }, Effect.gen(function* () {
+        if (Option.isSome(yield* handled.get)) return false;
+        return yield* withServices(({ tracker }) => currentRequest(tracker));
+      }));
+
+      // Manual runs can have arbitrary keys. Claim the event atomically before
+      // showing a question, and before any decision check that could pause.
+      const reserve = (name: string, outcome: "asking" | "applying") =>
+        step(name, { returns: S.Boolean, retry }, Effect.gen(function* () {
+          const reservation = yield* handled.update((old: Any) => {
+            if (Option.isNone(old)) return { outcome, run: run.id };
+            if (old.value.run === run.id && old.value.outcome === "asking") return { outcome, run: run.id };
+            return old.value;
+          });
+          return Option.isSome(reservation) && reservation.value.run === run.id && reservation.value.outcome === outcome;
+        }));
+      const reserveQuestion = (name: "before-question" | "before-recovery") => Effect.gen(function* () {
+        const pending = yield* step(name, { returns: S.Boolean, retry },
+          withServices(({ tracker }) => currentRequest(tracker, name === "before-recovery" ? "recovery" : undefined)));
+        return pending && (yield* reserve(`${name}/reserve`, "asking"));
+      });
+
+      // The first write and every retry recheck the label event against GitHub.
+      const applyDecision = (outcome: "council" | "approve" | "reject", body: string) => Effect.gen(function* () {
+        const owner = yield* reserve("reserve-decision", "applying");
+        const superseded = () => Effect.gen(function* () {
+          yield* settle("superseded");
+          return yield* stop("approval request changed before release");
+        });
+        if (!owner) return yield* stop("approval event already owned");
+        const write = (name: string, change: (tracker: PoolServices["tracker"]) => Promise<void>) =>
+          step(name, { returns: S.Boolean, retry }, withServices(async ({ tracker }) => {
+            if (!(await currentRequest(tracker, outcome))) return false;
+            await change(tracker);
+            return true;
+          }));
+        const kind = outcome === "council" ? "council" : outcome === "reject" ? "human-rejected" : "human";
+        const marker = record(kind);
+        const posted = yield* write(outcome === "reject" ? "record-rejection" : `record-${kind}`, async tracker => {
+          if (!(await tracker.hasComment(issue.number, marker))) await tracker.comment(issue.number, `${marker}\n${body}`);
+        });
+        if (!posted) return yield* superseded();
+        if (outcome === "reject") {
+          yield* settle("reject");
+          return yield* stop("approval rejected");
+        }
+        if (!(yield* write("release", tracker => tracker.addLabel(issue.number, releasedLabel)))) return yield* superseded();
+        if (!(yield* write("unrequest", tracker => tracker.removeLabel(issue.number, approvalLabel)))) return yield* superseded();
+        yield* settle(outcome);
+        return { issue: issue.number, approved: kind };
+      });
+
+      let threadId: string | null = null;
+      const binding = () => ({
+        version: 3, runId: run.id, threadId, issueUrl: issue.url, event,
+      });
+      const issueLinks = [{ label: `${config.repo}#${issue.number}`, url: issue.url }];
+      const recover = (diagnostic: string) => Effect.gen(function* () {
+        if (!(yield* reserveQuestion("before-recovery"))) return yield* stop("approval no longer pending");
+        if (threadId) yield* subject({ threadId });
+        const instructions = "Check Council, provider settings and cooldowns. Retry returns the request to intake. Hold waits for a new approval label event. Neither choice approves the issue.";
+        const response = yield* ask("recover-approval", {
+          title: `Repair Council or retry approval for ${config.repo}#${issue.number}`.slice(0, 200),
+          kind: "approval-recovery",
+          choices: ["retry", "hold"],
+          links: issueLinks,
+          data: { ipd: binding(), diagnostic, instructions, body: `${diagnostic}\n\n${instructions}` },
+        });
+        if (Option.isSome(response) && response.value.answeredBySession?.trim() && response.value.choice === "retry") {
+          yield* step("return-to-intake", { returns: S.Null }, Effect.gen(function* () {
+            yield* handled.update((old: Any) => {
+              if (Option.isNone(old)) return undefined;
+              return old.value.run === run.id && old.value.outcome === "asking" ? undefined : old.value;
+            });
+            return null;
+          }));
+          return yield* stop("approval returned to intake for fresh checks");
+        }
+        yield* settle("hold");
+        return yield* stop("approval held for manual recovery; re-add the approval label to retry");
+      });
+
+      // The decision agent never collects consent. Only T3's app-stamped ask answer can do that.
+      // Keep each agent inside the shared pool, and all backoff and questions outside it.
+      const delays = ["5 minutes", "30 minutes"];
+      const attemptDecision = (attempt: number) => {
+        const prefix = attempt === 0 ? "" : `retry/${attempt}/`;
+        return within(agentPool, { limit: maxWorkers }, Effect.gen(function* () {
+          const admission = (yield* admit(run.id, prefix)) as AdmissionDecision;
           if (!admission.admitted) {
-            return { stopped: `host resources insufficient: ${admission.reasons.join(", ")}` };
+            const reason = `host resources insufficient: ${admission.reasons.join(", ")}`;
+            return attempt === 0 ? { stopped: reason } : { terminal: true, failure: reason };
           }
-          const availability = yield* step(
-            "availability",
-            { returns: AvailabilitySchema, retry },
-            withServices(({ tracker }) => tracker.isAvailable(issue.number, "approval", sourceEnrollment(issue))),
-          );
-          if (!availability.available) return { stopped: `approval not pending: ${availability.reason}` };
-          const result = yield* agent.try("decide", {
+          if (!(yield* stillRequested(`${prefix}availability`))) return { stopped: "approval request changed before release" };
+          if (attempt > 0 && (yield* step(`${prefix}cooling`, { returns: S.Boolean }, cooling(approvalConfig)))) {
+            return { failure: "Decision provider is on cooldown", terminal: true };
+          }
+          const result = yield* agent.try(`${prefix}decide`, {
             project: projectRoot,
             issue: { project: projectRoot, url: issue.url },
             title: `${config.repo}#${issue.number} approval`,
             workspace,
-            brief: `${approvalConfig.brief(ctx)}\n\n${approvalVerdictGuide(humanName)}`,
+            brief: `${approvalConfig.brief(ctx)}\n\n${approvalVerdictGuide(humanName, `${config.repo}#${issue.number}`, attempt === delays.length)}`,
             returns: ApprovalVerdict,
             ...agentSettings({
               ...approvalConfig,
@@ -606,14 +714,24 @@ export function registerPoolWorkflows(
             }),
           });
           if (result.outcome === "failed") {
-            yield* backoff(approvalConfig, exhaustion.test(result.reason));
-            return { stopped: "decision agent failed, request remains pending after provider backoff" };
+            const exhausted = exhaustion.test(result.reason);
+            const terminal = exhausted || attempt === delays.length;
+            if (terminal) yield* backoff(approvalConfig, exhausted);
+            return {
+              failure: terminal ? "Decision agent failed. Inspect its run and provider backoff." : "Decision agent failed",
+              terminal, thread: result.thread,
+            };
           }
-          return { stopped: null, verdict: result.value };
-        }),
-      )) as { stopped: string | null; verdict?: Record<string, Any> };
-      if (decided.stopped !== null) return yield* stop(decided.stopped);
-      const verdict = decided.verdict as {
+          const value = result.value;
+          // Old briefs routed agent-owned technical failures into the human path.
+          if (value.outcome === "council-unavailable" ||
+              (value.classification === "agent-decision" && value.outcome === "human-required")) {
+            return { failure: value.councilInput.trim() || "Council unavailable", thread: result.thread };
+          }
+          return { verdict: value, thread: result.thread };
+        }));
+      };
+      type Verdict = {
         classification: string;
         outcome: string;
         decision: string;
@@ -622,34 +740,23 @@ export function registerPoolWorkflows(
         approvalRequired: string;
         councilInput: string;
       };
-      /** Before releasing: the issue still awaits approval for this same request (label not re-added or removed). */
-      const stillRequested = () =>
-        step(
-          "recheck",
-          { returns: S.Boolean, retry },
-          withServices(async ({ tracker }) => {
-            const availability = await tracker.isAvailable(issue.number, "approval", sourceEnrollment(issue));
-            if (!availability.available) return false;
-            return issue.event === undefined || (await tracker.approvalRequestEvent(issue.number)) === issue.event;
-          }),
-        );
-      // A run stopped before a decision (busy host, issue not pending) leaves the request open for a later pass.
-      const settle = (outcome: string) =>
-        step(
-          "settle",
-          { returns: S.Null },
-          issue.event === undefined
-            ? Effect.succeed(null)
-            : Effect.gen(function* () {
-              yield* store.entry(approvalHandledKey(issue.number, issue.event as number), ApprovalHandled).set({
-                outcome,
-                run: run.id,
-              });
-              return null;
-            }),
-        );
-      const record = (kind: string, extra: Record<string, unknown>) =>
-        `<!-- issue-pool-${kind} ${JSON.stringify({ repoId: repo.id, issue: issue.number, run: run.id, ...extra })} -->`;
+      let verdict: Verdict;
+      for (let attempt = 0; ; attempt++) {
+        const decision = (yield* attemptDecision(attempt)) as {
+          verdict?: Verdict; thread?: { threadId: string }; stopped?: string; failure?: string; terminal?: boolean;
+        };
+        threadId = decision.thread?.threadId || threadId;
+        if (decision.stopped) {
+          return yield* stop(decision.stopped);
+        }
+        if (decision.verdict) {
+          verdict = decision.verdict;
+          break;
+        }
+        const delay = delays[attempt];
+        if (!delay || decision.terminal) return yield* recover(decision.failure ?? "Council unavailable");
+        yield* sleep(`council-backoff/${attempt + 1}`, delay);
+      }
 
       if (
         verdict.classification === "agent-decision" &&
@@ -657,64 +764,43 @@ export function registerPoolWorkflows(
         verdict.decision.trim() !== "" &&
         verdict.councilInput.trim() !== ""
       ) {
-        if (!(yield* stillRequested())) {
-          yield* settle("superseded");
-          return yield* stop("approval request changed before release");
-        }
-        yield* commentOnceStep(
-          "record-council",
-          issue.number,
-          record("council", {}),
-          `Council consensus recorded by the issue pool.\n\n${verdict.decision.trim()}\n\nCouncil input:\n${verdict.councilInput.trim()}`,
-        );
-        yield* labelStep("release", issue.number, releasedLabel, "add");
-        yield* labelStep("unrequest", issue.number, approvalLabel, "remove");
-        yield* settle("council");
-        return { issue: issue.number, approved: "council" };
+        return yield* applyDecision("council",
+          `Council consensus recorded by the issue pool.\n\n${verdict.decision.trim()}\n\nCouncil input:\n${verdict.councilInput.trim()}`);
       }
 
+      if (!(yield* reserveQuestion("before-question"))) return yield* stop("approval no longer pending");
+      if (threadId) yield* subject({ threadId });
+      const scope = verdict.approvalRequired.trim() || verdict.decision.trim() || verdict.recommendation.trim() || verdict.summary.trim();
+      const body = [
+        `Decision requested: ${scope}`,
+        `Recommendation: ${verdict.recommendation.trim() || "None supplied"}`,
+        "Approve releases this scope for work. Reject records a rejection. Defer leaves the issue unchanged. Both reject and defer require a new approval label event to reconsider.",
+      ].join("\n\n");
       const answer = yield* ask("human-approval", {
         title: `${humanName}: approve ${config.repo}#${issue.number} ${issue.title}?`.slice(0, 200),
         kind: "approval",
         choices: ["approve", "reject", "defer"],
-        data: verdict,
+        links: issueLinks,
+        data: { ...verdict, ipd: binding(), body },
         timeout: approvalConfig.timeout ?? "7 days",
       });
       if (Option.isNone(answer)) {
         yield* settle("timeout");
         return yield* stop("approval question timed out");
       }
-      const { choice, reason } = answer.value as { choice: string; reason?: string };
-      const note = reason === undefined || reason.trim() === "" ? "" : `\n\n${humanName}'s note: ${reason.trim()}`;
+      const { choice, reason, answeredBySession } = answer.value;
+      if (!answeredBySession?.trim() || !["approve", "reject", "defer"].includes(choice)) {
+        return yield* recover("Unverified answer. Use the T3 app to retry. No policy decision was recorded.");
+      }
+      const note = reason === undefined || reason.trim() === "" ? "" : `\n\nReviewer note: ${reason.trim()}`;
       if (choice === "defer") {
         yield* settle("defer");
         return yield* stop("approval deferred");
       }
       if (choice === "reject") {
-        yield* commentOnceStep(
-          "record-rejection",
-          issue.number,
-          record("human-rejected", {}),
-          `${humanName} rejected this request in T3 Code.${note}`,
-        );
-        yield* settle("reject");
-        return yield* stop("approval rejected");
+        return yield* applyDecision("reject", `A reviewer rejected this request in T3 Code.${note}`);
       }
-      if (!(yield* stillRequested())) {
-        yield* settle("superseded");
-        return yield* stop("approval request changed before release");
-      }
-      const scope = verdict.decision.trim() || verdict.recommendation.trim() || verdict.summary.trim();
-      yield* commentOnceStep(
-        "record-human",
-        issue.number,
-        record("human", {}),
-        `${humanName} approved this in T3 Code.\n\n${scope}${note}`,
-      );
-      yield* labelStep("release", issue.number, releasedLabel, "add");
-      yield* labelStep("unrequest", issue.number, approvalLabel, "remove");
-      yield* settle("approve");
-      return { issue: issue.number, approved: "human" };
+      return yield* applyDecision("approve", `A reviewer approved this in T3 Code.\n\n${scope}${note}`);
     }),
   );
 
@@ -884,14 +970,22 @@ export function registerPoolWorkflows(
           const issues = yield* planningIssues();
           const links = yield* readAllLinks();
           const plan = yield* withServices(({ tracker }) => planDispatch({ issues, links, config, tracker }));
-          const askingHuman = new Set<string>(
+          const outsidePool = new Set<string>(
             approval === null ? [] : ((yield* runs({ workflow: approval, kind: "approval" })) as Array<Any>).map((r) => String(r.id)),
           );
+          if (approval !== null) {
+            for (const pending of yield* runs({ workflow: approval, kind: "approval-recovery" })) {
+              outsidePool.add(String(pending.id));
+            }
+            for (const row of approvalRuns) {
+              if (row.status === "waiting" && row.detail?.startsWith("sleep council-backoff/")) outsidePool.add(String(row.id));
+            }
+          }
           for (const pending of yield* runs({ workflow: worker, kind: "recovery" })) {
-            askingHuman.add(String(pending.id));
+            outsidePool.add(String(pending.id));
           }
           const occupied = [...workerRuns, ...approvalRuns].filter((r) =>
-            r.status !== "paused" && !askingHuman.has(String(r.id))
+            r.status !== "paused" && !outsidePool.has(String(r.id))
           ).length;
           let capacity = Math.max(0, maxWorkers - occupied);
           const busy = new Set<string>([...workerRuns, ...approvalRuns].map((r) => String(r.key)));
