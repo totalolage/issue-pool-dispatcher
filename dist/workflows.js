@@ -431,19 +431,34 @@ export function registerPoolWorkflows(globals, config, options) {
                 await tracker.ensureClaimLabel();
                 return null;
             }));
-            // Journal the boundary separately so replay cannot adopt a replacement.
-            const boundary = automatic ? yield* step("claim-boundary", { returns: S.Number, retry }, withServices(async ({ tracker }) => {
-                if (!tracker.workerClaimBoundary)
-                    throw new Error("Missing claim history support");
-                return tracker.workerClaimBoundary(issue.number);
-            })) : undefined;
-            yield* labelStep("claim", issue.number, labels.claim, "add");
-            const claim = automatic ? yield* step("claim-event", { returns: S.Number, retry }, withServices(async ({ tracker }) => {
-                const event = await tracker.workerClaimEvent?.(issue.number, boundary);
-                if (!event)
-                    throw new Error("Cannot verify worker claim event");
-                return event;
-            })) : null;
+            // T3 binds the lock and successful claim step to this run. A pause
+            // returns the lock, so never reuse a prior absence check on replay.
+            const claim = automatic ? yield* within(`${config.workflow.name}:claim:${issue.number}`, { limit: 1 }, Effect.gen(function* () {
+                const boundary = yield* step("claim-boundary", { returns: S.Number, retry }, withServices(async ({ tracker }) => {
+                    if (!tracker.workerClaimBoundary)
+                        throw new Error("Missing claim history support");
+                    return tracker.workerClaimBoundary(issue.number);
+                }));
+                yield* step("claim", { returns: S.Null, retry }, Effect.gen(function* () {
+                    const candidate = yield* workerCandidate(issue.number, run.id, false);
+                    if (!candidate)
+                        return yield* Effect.fail(new Error("Worker group no longer eligible"));
+                    return yield* withServices(async ({ tracker }) => {
+                        const live = await tracker.isAvailable(issue.number, "worker", sourceEnrollment(candidate));
+                        if (!live.available || await tracker.workerClaimBoundary?.(issue.number) !== boundary) {
+                            throw new Error("Worker eligibility or claim history changed before acquisition");
+                        }
+                        await tracker.addLabel(issue.number, labels.claim);
+                        return null;
+                    });
+                }));
+                return yield* step("claim-event", { returns: S.Number, retry }, withServices(async ({ tracker }) => {
+                    const event = await tracker.workerClaimEvent?.(issue.number, boundary);
+                    if (!event)
+                        throw new Error("Cannot verify worker claim event");
+                    return event;
+                }));
+            })) : yield* labelStep("claim", issue.number, labels.claim, "add");
             const result = yield* agent.try("work", {
                 project: projectRoot,
                 issue: { project: projectRoot, url: issue.url },
@@ -489,19 +504,8 @@ export function registerPoolWorkflows(globals, config, options) {
                 const safe = yield* step(`${prefix}availability`, { returns: S.Boolean, retry }, Effect.gen(function* () {
                     if (yield* cooling(config.worker))
                         return false;
-                    // Re-plan with only this run's own claim exempted. A sibling may
-                    // have gained an owner or become canonical while we slept.
-                    const issues = yield* planningIssues();
-                    if (!issues.some(row => row.number === issue.number && row.state === "open" && row.claimed))
-                        return false;
-                    const links = yield* readAllLinks();
-                    const plan = yield* withServices(({ tracker }) => planDispatch({
-                        issues: issues.map(row => row.number === issue.number ? { ...row, claimed: false } : row),
-                        links, config, tracker,
-                    }));
-                    const candidate = plan.candidates.find((row) => row.number === issue.number);
-                    if (candidate?.kind !== "worker" ||
-                        (yield* stillOwned(issue.number, plan.duplicateGroups, issues, [], run.id)))
+                    const candidate = yield* workerCandidate(issue.number, run.id, true);
+                    if (!candidate)
                         return false;
                     return yield* withServices(async ({ tracker }) => {
                         const live = await tracker.isAvailable(issue.number, "worker", {
@@ -1056,6 +1060,30 @@ export function registerPoolWorkflows(globals, config, options) {
             skipped: dispatch.skipped,
         };
     }));
+    // Re-plan on every claim write attempt and continuation. A sibling may
+    // have gained an owner or become canonical during a pause or backoff.
+    function workerCandidate(number, runId, continuing) {
+        return Effect.gen(function* () {
+            const issues = yield* planningIssues();
+            let current = issues.find(row => row.number === number);
+            if (!current) {
+                current = (yield* withServices(({ tracker }) => tracker.readIssue(number)));
+                issues.push(current);
+            }
+            if (current.state !== "open" || current.claimed !== continuing)
+                return null;
+            const links = yield* readAllLinks();
+            const plan = yield* withServices(({ tracker }) => planDispatch({
+                issues: issues.map(row => row.number === number ? { ...row, claimed: false } : row),
+                links, config, tracker,
+            }));
+            const candidate = plan.candidates.find((row) => row.number === number);
+            if (candidate?.kind !== "worker" ||
+                (yield* stillOwned(number, plan.duplicateGroups, issues, [], runId)))
+                return null;
+            return candidate;
+        });
+    }
     // Pool-wide lists are capped, and a run can move between status
     // queries. Check each group member without a status filter before
     // refreshing GitHub. Refuse ambiguous, truncated histories.
@@ -1066,13 +1094,20 @@ export function registerPoolWorkflows(globals, config, options) {
                 for (const target of [worker, approval]) {
                     if (target === null)
                         continue;
-                    const history = yield* runs({ workflow: target, keyPrefix: runKeys.issuePrefix(member) });
-                    if (history.length >= 500) {
-                        skipped.push(`#${member}: ownership history truncated`);
+                    // Manual starts can use arbitrary keys. Both workflow bodies set
+                    // their GitHub subject before any claim or decision.
+                    const url = issues.find(row => row.number === member)?.url;
+                    if (!url)
                         return true;
+                    for (const filter of [{ keyPrefix: runKeys.issuePrefix(member) }, { subject: url }]) {
+                        const history = yield* runs({ workflow: target, ...filter });
+                        if (history.length >= 500) {
+                            skipped.push(`#${member}: ownership history truncated`);
+                            return true;
+                        }
+                        if (history.some((row) => row.id !== ownRun && activeStatuses.has(row.status)))
+                            return true;
                     }
-                    if (history.some((row) => row.id !== ownRun && activeStatuses.has(row.status)))
-                        return true;
                 }
             }
             // The candidate gets a separate live isAvailable check below.
