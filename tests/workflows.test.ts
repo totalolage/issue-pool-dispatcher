@@ -1366,13 +1366,26 @@ describe("automatic worker recovery", () => {
     expect(tracker.calls.filter(x => x.startsWith("add "))).toHaveLength(1);
   });
 
+  test("replaying claim verification rechecks assignments, human approval and live blockers", async () => {
+    for (const change of ["assignment", "approval", "blocked", "control"]) {
+      const { tracker, t3 } = recovering();
+      tracker.workerClaimEvent = async () => { throw new Error("offline at claim-event"); };
+      const paused = await t3.execute("acme-worker", payload(1));
+      expect(paused.steps.at(-1)).toBe("claim");
+      tracker.workerClaimEvent = async () => 81;
+      if (change === "assignment") Object.assign(tracker.issues[0]!, { assignees: ["other"] });
+      if (change === "approval") Object.assign(tracker.issues[0]!, { approval: true });
+      if (change === "blocked") tracker.unavailable.set(1, "blocked");
+      const replay = await t3.execute("acme-worker", payload(1), workDone, paused);
+      expect(replay.journal.some(e => e.kind === "agent")).toBe(change === "control");
+      expect(tracker.calls.filter(x => x.startsWith("add "))).toHaveLength(1);
+    }
+  });
+
   test("a failed add cannot adopt a later claim retained by the same GitHub actor", async () => {
     const { t3, tracker } = recovering();
     const add = tracker.addLabel.bind(tracker);
     tracker.addLabel = async () => { throw new Error("offline at add"); };
-    tracker.isAvailable = async () => ({
-      available: !tracker.issues[0]!.claimed, blocked: false, reason: "live claim check",
-    });
     const first = await t3.execute("acme-worker", payload(1));
     expect(first.outcome).toBe("paused");
     expect(first.steps.at(-1)).toBe("claim-boundary");
@@ -1395,7 +1408,7 @@ describe("automatic worker recovery", () => {
   });
 
   test("respects new duplicate assignments and active sibling runs during backoff", async () => {
-    for (const owner of ["manual", "standard", "assigned"]) {
+    for (const owner of ["manual", "standard", "assigned", "comment", "unknown"]) {
       const assigned = owner === "assigned";
       const { tracker, t3 } = recovering();
       const body = sourceMarker("same");
@@ -1405,8 +1418,9 @@ describe("automatic worker recovery", () => {
         afterSleep: () => {
           Object.assign(tracker.issues[1]!, { body, assignees: assigned ? ["other"] : [] });
           if (!assigned) t3.registry.push({ id: "another", workflow: "acme-worker",
-            key: owner === "manual" ? "manual-2" : "issue/2/worker/old/",
-            subject: { kind: "url", url: payload(2).url },
+            key: owner === "standard" ? "issue/2/worker/old/" : "manual-2",
+            subject: owner === "unknown" ? null : { kind: "url",
+              url: payload(2).url + (owner === "comment" ? "?view=1#issuecomment-456" : "") },
             status: "paused", payload: payload(2) });
         },
       });

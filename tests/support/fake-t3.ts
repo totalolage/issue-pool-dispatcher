@@ -264,17 +264,18 @@ export function createFakeT3() {
         registry.push({ id, workflow: handle.name, key: options.key, status: "waiting", payload, subject: options.subject });
         return { runId: id };
       }),
-    runs: (filter: { workflow?: { name: string } | string; keyPrefix?: string; subject?: string; status?: string; kind?: string } = {}) =>
+    runs: (filter: { workflow?: { name: string } | string; keyPrefix?: string; subject?: string; before?: string; limit?: number; status?: string; kind?: string } = {}) =>
       inStepOnly("runs", () => {
         const workflow = typeof filter.workflow === "string" ? filter.workflow : filter.workflow?.name;
-        return registry.filter((r) =>
+        const offset = filter.before ? registry.findIndex(r => r.id === filter.before) + 1 : 0;
+        return registry.slice(offset).filter((r) =>
           (workflow === undefined || r.workflow === workflow) &&
           (filter.keyPrefix === undefined || r.key.startsWith(filter.keyPrefix)) &&
           (filter.subject === undefined || r.subject === filter.subject ||
             (r.subject as { url?: string } | undefined)?.url === filter.subject) &&
           (filter.status === undefined || r.status === filter.status) &&
           (filter.kind === undefined || r.kind === filter.kind)
-        ).map((r) => ({ ...r }));
+        ).slice(0, filter.limit ?? 500).map((r) => ({ ...r }));
       }),
     every: (interval: string) => {
       Duration.fromInputUnsafe(interval as Any);

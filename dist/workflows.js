@@ -452,10 +452,12 @@ export function registerPoolWorkflows(globals, config, options) {
                         return null;
                     });
                 }));
-                return yield* step("claim-event", { returns: S.Number, retry }, withServices(async ({ tracker }) => {
-                    const event = await tracker.workerClaimEvent?.(issue.number, boundary);
+                return yield* step("claim-event", { returns: S.Number, retry }, Effect.gen(function* () {
+                    // The label write may have been journaled long before this
+                    // verification succeeds. Revalidate on every attempt.
+                    const event = yield* verifiedClaim(issue.number, run.id, null, boundary);
                     if (!event)
-                        throw new Error("Cannot verify worker claim event");
+                        return yield* Effect.fail(new Error("Cannot verify worker claim or eligibility"));
                     return event;
                 }));
             })) : yield* labelStep("claim", issue.number, labels.claim, "add");
@@ -504,15 +506,7 @@ export function registerPoolWorkflows(globals, config, options) {
                 const safe = yield* step(`${prefix}availability`, { returns: S.Boolean, retry }, Effect.gen(function* () {
                     if (yield* cooling(config.worker))
                         return false;
-                    const candidate = yield* workerCandidate(issue.number, run.id, true);
-                    if (!candidate)
-                        return false;
-                    return yield* withServices(async ({ tracker }) => {
-                        const live = await tracker.isAvailable(issue.number, "worker", {
-                            ...sourceEnrollment(candidate), resume: { pullRequest: pulls[0] ?? null },
-                        });
-                        return live.available && await tracker.workerClaimEvent?.(issue.number) === claim;
-                    });
+                    return (yield* verifiedClaim(issue.number, run.id, pulls[0] ?? null)) === claim;
                 }));
                 if (!safe)
                     return null;
@@ -1084,30 +1078,64 @@ export function registerPoolWorkflows(globals, config, options) {
             return candidate;
         });
     }
-    // Pool-wide lists are capped, and a run can move between status
-    // queries. Check each group member without a status filter before
-    // refreshing GitHub. Refuse ambiguous, truncated histories.
+    function verifiedClaim(number, runId, pullRequest, boundary) {
+        return Effect.gen(function* () {
+            const candidate = yield* workerCandidate(number, runId, true);
+            if (!candidate)
+                return null;
+            return yield* withServices(async ({ tracker }) => {
+                const live = await tracker.isAvailable(number, "worker", {
+                    ...sourceEnrollment(candidate), resume: { pullRequest },
+                });
+                if (!live.available)
+                    return null;
+                return await tracker.workerClaimEvent?.(number, boundary) ?? null;
+            });
+        });
+    }
+    // T3 matches subjects verbatim. Legacy manual runs may use comment
+    // anchors, query strings or mixed case, and have no issue-prefixed key.
+    function ownerIssue(row) {
+        const key = /^issue\/([1-9]\d*)\//.exec(row.key);
+        const url = typeof row.subject === "string" ? row.subject : row.subject?.url;
+        if (!url)
+            return key ? Number(key[1]) : null;
+        const match = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/issues\/([1-9]\d*)\/?(?:[?#].*)?$/i.exec(url);
+        if (!match || match[1]?.toLowerCase() !== config.repo.toLowerCase() ||
+            (key && key[1] !== match[2]))
+            return null;
+        return Number(match[2]);
+    }
+    // Page without a status filter so a paused owner resuming between reads
+    // cannot disappear. Unknown identity or incomplete history blocks launch.
     function stillOwned(number, groups, issues, skipped, ownRun) {
         return Effect.gen(function* () {
             const group = groups.find((g) => g.includes(number)) ?? [number];
-            for (const member of group) {
-                for (const target of [worker, approval]) {
-                    if (target === null)
-                        continue;
-                    // Manual starts can use arbitrary keys. Both workflow bodies set
-                    // their GitHub subject before any claim or decision.
-                    const url = issues.find(row => row.number === member)?.url;
-                    if (!url)
-                        return true;
-                    for (const filter of [{ keyPrefix: runKeys.issuePrefix(member) }, { subject: url }]) {
-                        const history = yield* runs({ workflow: target, ...filter });
-                        if (history.length >= 500) {
-                            skipped.push(`#${member}: ownership history truncated`);
+            for (const target of [worker, approval]) {
+                if (target === null)
+                    continue;
+                let before;
+                for (;;) {
+                    const history = yield* runs({ workflow: target, before, limit: 500 });
+                    for (const row of history) {
+                        if (row.id === ownRun || !activeStatuses.has(row.status))
+                            continue;
+                        const owner = ownerIssue(row);
+                        if (owner === null) {
+                            skipped.push(`#${number}: unknown active run ownership`);
                             return true;
                         }
-                        if (history.some((row) => row.id !== ownRun && activeStatuses.has(row.status)))
+                        if (group.includes(owner))
                             return true;
                     }
+                    if (history.length < 500)
+                        break;
+                    const cursor = history.at(-1)?.id;
+                    if (!cursor || cursor === before) {
+                        skipped.push(`#${number}: ownership history truncated`);
+                        return true;
+                    }
+                    before = cursor;
                 }
             }
             // The candidate gets a separate live isAvailable check below.
