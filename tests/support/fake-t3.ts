@@ -23,7 +23,7 @@ export interface RunScript {
   /** Agent results by step name; receive the agent options. */
   readonly agents?: Record<string, (options: Any) => unknown>;
   /** Ask answers by name: `{ choice, reason? }`, or `null` for a timeout. */
-  readonly asks?: Record<string, { choice: string; reason?: string } | null>;
+  readonly asks?: Record<string, { choice: string; reason?: string; answeredBySession?: string } | null>;
 }
 
 export interface JournalEntry {
@@ -50,6 +50,7 @@ export interface FakeRun {
   status: string;
   payload: unknown;
   kind?: string;
+  detail?: string;
   subject?: unknown;
 }
 
@@ -70,7 +71,7 @@ const agentOptions = new Set([
   "brief", "project", "thread", "returns", "model", "workspace", "runtimeMode",
   "interactionMode", "title", "environment", "issue", "timeout", "quiet",
 ]);
-const askOptions = new Set(["title", "choices", "kind", "data", "timeout"]);
+const askOptions = new Set(["title", "choices", "kind", "data", "links", "timeout"]);
 const workflowOptions = new Set(["version", "payload", "returns", "triggers", "resumeAfter", "asks", "concurrency", "onEnd"]);
 
 function strict(kind: string, allowed: ReadonlySet<string>, options: Record<string, unknown>) {
@@ -187,7 +188,7 @@ export function createFakeT3() {
         claim(state, name);
         strict("agent", agentOptions, options);
         if (options.project === undefined && options.thread === undefined) throw new Error("agent needs project");
-        const produced = state.script.agents?.[name]?.(options) ?? "done";
+        const produced = state.replay.has(name) ? state.replay.get(name) : state.script.agents?.[name]?.(options) ?? "done";
         const value = options.returns === undefined ? produced : Schema.decodeUnknownSync(options.returns)(produced);
         state.journal.push({ kind: "agent", name, options, value });
         return Effect.succeed({ value, thread: { threadId: `thread-${state.id}-${name}` } });
@@ -216,7 +217,8 @@ export function createFakeT3() {
         strict("ask", askOptions, options);
         if (options.kind !== undefined && !state.asks.has(options.kind)) throw new Error(`ask kind ${options.kind} not declared`);
         JSON.stringify(options.data);
-        const answer = state.script.asks?.[name] ?? null;
+        if (state.pools.length) throw new Error("question holds a pool slot");
+        const answer = state.replay.has(name) ? state.replay.get(name) : state.script.asks?.[name] ?? null;
         state.journal.push({ kind: "ask", name, options, value: answer });
         return Effect.succeed(answer === null ? Option.none() : Option.some(answer));
       }),
@@ -225,6 +227,7 @@ export function createFakeT3() {
         const state = run();
         bodyOnly("sleep");
         claim(state, name);
+        if (name.startsWith("council-backoff/") && state.pools.length) throw new Error("backoff holds a pool slot");
         Duration.fromInputUnsafe(duration as Any);
         state.journal.push({ kind: "sleep", name, options: duration });
         return Effect.void;
@@ -292,7 +295,7 @@ export function createFakeT3() {
       script,
       pools: [],
       replay: new Map(
-        (resume?.journal ?? []).filter((e) => e.kind === "step").map((e) => [e.name, e.value] as const),
+        (resume?.journal ?? []).filter((e) => ["step", "agent", "ask"].includes(e.kind)).map((e) => [e.name, e.value] as const),
       ),
       inStep: 0,
     };

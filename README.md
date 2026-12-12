@@ -11,7 +11,7 @@ Version 0.2 replaces the systemd timer, `flock`, `pool.sqlite`, T3 SQLite scrapi
 | Workflow | Started by | Does |
 | --- | --- | --- |
 | `<name>-intake` | `every(workflow.schedule)` (default 5 minutes), `concurrency: 1` | Verifies repository identity and git origin, runs each collector in its own `step`, files or updates issues (at most `maxIssuesPerPass` new issues per pass), then starts approval and worker runs in priority order up to the free agent capacity. A busy host starts nothing. Ends as `skipped` ("no new work") when it filed, appended and started nothing and nothing failed. Its steps never pause the run: a failed collector, filing or comment is reported in the result and tagged `collector-failed` / `intake-failed`, and a failed identity check or dispatch plan stops the pass, so a GitHub outage cannot leave the single intake place held by a paused run. |
-| `<name>-approval` | intake, key `issue/<n>/approval/<labeled event id>/<intake run id>/` | Inside the agent pool: host admission, a live re-check, then `agent.try("decide")` returning a typed verdict. A Council consensus with a decision is recorded on the issue and the labels move `approval-needed` → `planned`. Anything else becomes an `ask` (approve / reject / defer) for the human, with the verdict as its data. |
+| `<name>-approval` | intake, key `issue/<n>/approval/<labeled event id>/<intake run id>/` | Inside the agent pool: host admission, a live re-check, then `agent.try("decide")` returning a typed verdict. A Council consensus with a decision is recorded on the issue and the labels move `approval-needed` → `planned`. Human decisions open one workflow question. Council outages enter bounded retries and technical recovery. |
 | `<name>-worker` | intake, key `issue/<n>/worker/<intake run id>/` | Inside the agent pool: host admission (a few short durable sleeps between re-checks), a live availability re-check, the claim label, then `agent.try("work")` in a `{ type: "worktree", baseRef: "origin/<baseBranch>", startFromOrigin: true }` workspace linked to the issue. The worker submits `{ status, summary, pullRequests }` when it is finished; until then it ends waiting turns without submitting (`quiet` 45 minutes, `timeout` 24 hours by default), so its pool place covers the whole job. |
 
 Rules the workflows follow:
@@ -26,9 +26,22 @@ Rules the workflows follow:
 
 A worker must report a finished disposition and the issue must be closed on GitHub. Closed issues lose the pool claim. For an open issue the workflow releases capacity and asks a recovery question, including when a worker reports success prematurely. Check existing branches, PRs and sessions first. Choose `requeue` to remove the claim and let intake repeat its live checks, or `keep claimed` for manual ownership. The latter ends the run as stopped. Use `t3 workflow questions --kind recovery` to find pending decisions.
 
-Usage limits, quota errors and opaque cut-short turns hold further dispatches on that provider and model until an operator verifies recovery. Run `t3 workflow store list issue-pool/cooldown/` and clear just the recovered key with `t3 workflow store delete <key>`. Other agent failures apply a 30-minute hold. A closed issue retains its closure timestamp in the store so duplicate detection survives label cleanup. Project defaults without a configured model use a repository-specific hold. Intake still collects signals. Failed approval attempts leave the original request pending for a later pass. A hold affects new dispatch plans, so already admitted work may still run.
+Usage limits, quota errors and opaque cut-short turns hold further dispatches on that provider and model until an operator verifies recovery. Run `t3 workflow store list issue-pool/cooldown/` and clear just the recovered key with `t3 workflow store delete <key>`. Other agent failures apply a 30-minute hold. A closed issue retains its closure timestamp in the store so duplicate detection survives label cleanup. Project defaults without a configured model use a repository-specific hold. Intake still collects signals. An exhausted decision provider opens a recovery question immediately. A transient decision agent failure gets bounded retries before the provider hold. A hold affects new dispatch plans, so already admitted work may still run.
 
-Keep version 1 registered for unfinished runs when upgrading. Register version 2 alongside it using the updated package and a separate import path. Retain the original definition and its dependencies until every old run ends.
+### Approval questions in workflow version 3
+
+Use **Workflows → Needs you** in T3. The decision brief instructs the agent to leave a visible session notice before submitting a verdict. The workflow creates the question after submission and a live request check. On T3 0.1.16 the inbox owns the controls. A completed agent thread can show zero pending chat requests. A failed agent may leave no message or thread. The inbox still shows the recovery question with the issue link.
+
+- **Policy** (`human-approval`, kind `approval`). Approve releases the stated scope. Reject comments and stops. Defer and timeout leave labels unchanged. A new approval label event is needed to reconsider. The workflow requires a T3 app session stamp for a decision. A chat reply, a model result claiming consent or a CLI signal cannot approve. The stamp identifies a client session, not an individual. Grant app access only to trusted reviewers.
+- **Technical** (`recover-approval`, kind `approval-recovery`). Council failures retry after 5 and 30 minutes. Each attempt rechecks admission, capacity and the label event. Sleeping runs and open questions retain issue ownership without occupying an agent slot. After the last failure, or if a provider hold prevents retries, repair the service and check cooldowns before choosing **retry** to return the same request to intake. **Hold** parks it until a new label event. Neither choice releases work or posts a decision. Recovery stays open until answered or cancelled. Withdrawing it or supplying an unverified recovery answer parks the event.
+- **Custom clients** can project the same open question into its session. Match the environment, run ID and question name, verify the associated agent thread, and use `request.data.ipd` with `version: 3`, `runId`, `threadId` (nullable), `issueUrl` and `event` (nullable). Read `request.data.body`, `request.links` and `request.choices`. Submit through the authenticated `workflowsAnswer` RPC with `runId`, `name`, `choice` and optional `reason`. Refresh on conflict or close. Never create a second prompt or forward an answer through an agent.
+
+### Upgrading and recovering old questions
+
+1. Keep the original module paths, definitions and config for unfinished v1 and v2 runs. Register v3 under the same workflow names from a separate artifact. Leave the version unset or use a fresh version of at least 3. T3 uses the highest version for new triggers. Old runs replay against their original definitions.
+2. Keep project policy and Council procedure in `approval.brief`. Remove legacy output instructions and directions to escalate Council outages for human authorization. Confirm the new definitions loaded before touching old waits.
+3. Inspect `t3 workflow questions --kind approval`, `t3 workflow show <run>`, the current approval label event and the issue history. Leave genuine human questions for the reviewer. For an **unanswered, technical-only** old wait with the same pending event and no decision or partial release, cancel that specific run with `t3 workflow cancel <run> --reason "Retry technical failure under v3"`. Verify cancellation and that the event is unsettled before letting normal intake retry. Do not signal a decision or withdraw the old question. Withdrawal follows the old timeout path and settles the event.
+4. For a settled event, a changed request or partial effects, reconcile the issue and run first. An `applying` entry under `issue-pool/<name>/approval/<issue>/<event>` reserves an in-progress write. Resume its paused owner after fixing the failure. If a fresh review is intended after reconciliation, remove and re-add the approval label. Never clear a decision record to force release. Retire old registrations only after their runs end.
 
 ### Approval verdict
 
@@ -37,7 +50,7 @@ The decide agent must submit this structure (the library appends a short guide t
 ```ts
 {
   classification: "agent-decision" | "human-required";
-  outcome: "council-consensus" | "human-required";
+  outcome: "council-consensus" | "human-required" | "council-unavailable";
   summary: string;
   decision: string;        // agreed decision and scope; empty unless council-consensus
   recommendation: string;
@@ -48,7 +61,7 @@ The decide agent must submit this structure (the library appends a short guide t
 }
 ```
 
-Only `agent-decision` + `council-consensus` with a non-empty `decision` and `councilInput` skips the human. Before any release the run re-checks that the issue still awaits approval for the same labeled event. The issue gets a `<!-- issue-pool-council {...} -->` comment. A human approval adds `<!-- issue-pool-human {...} -->` and a rejection adds `<!-- issue-pool-human-rejected {...} -->`. Answer pending questions on T3's Workflows page or with `t3 workflow questions --kind approval`.
+Only `agent-decision` + `council-consensus` with a non-empty `decision` and `councilInput` skips the human. Before any release the run re-checks that the issue still awaits approval for the same labeled event. The issue gets a `<!-- issue-pool-council {...} -->` comment. A human approval adds `<!-- issue-pool-human {...} -->` and a rejection adds `<!-- issue-pool-human-rejected {...} -->`. Use `human-required` for both fields when human authority or substantive dissent requires review. Use `agent-decision` with `council-unavailable` for technical failures, with a sanitized diagnostic in `councilInput`. The legacy combination `agent-decision` with `human-required` also enters technical retries.
 
 ## Configuration
 
@@ -148,7 +161,7 @@ registerPoolWorkflows({ T3, Effect, Schema, Option, Duration, Schedule }, config
 
 It imports the project's installed copy of the package through its built `dist/index.js`, because Node does not strip types under `node_modules`. T3 reloads workflow files when they change, but not the modules they import. After editing the config or upgrading the package, restart the T3 Code server.
 
-Versions: leave `workflow.version` unset to use the package's `poolWorkflowsVersion`, which changes only when the generated bodies change. Config edits (briefs, labels, limits) need no new version. T3 refuses to load a file that drops a version with unfinished runs, and approval questions can stay open for days, so drain before a version change: answer or cancel the pool's waiting and paused runs (`t3 workflow list`, `t3 workflow cancel <run>`), then install and restart.
+See [Upgrading and recovering old questions](#upgrading-and-recovering-old-questions) for version changes.
 
 ## Cutover from 0.1 (systemd)
 

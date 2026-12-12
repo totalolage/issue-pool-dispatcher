@@ -134,7 +134,7 @@ describe("rendered workflow file", () => {
       forbiddenImports: [],
       workflows: [
         { name: "fixture-pool-worker", version: 3, triggers: 0, asks: ["recovery"] },
-        { name: "fixture-pool-approval", version: 3, triggers: 0, asks: ["approval"] },
+        { name: "fixture-pool-approval", version: 3, triggers: 0, asks: ["approval", "approval-recovery"] },
         { name: "fixture-pool-intake", version: 3, triggers: 1, concurrency: 1 },
       ],
     });
