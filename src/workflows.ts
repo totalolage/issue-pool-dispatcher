@@ -108,12 +108,15 @@ export function validatePoolConfig(config: PoolConfig): void {
     problems.push("workflow.name must be lowercase letters, digits and '-' (max 63)");
   }
   const version = config.workflow?.version ?? poolWorkflowsVersion;
-  if (!Number.isSafeInteger(version) || version < poolWorkflowsVersion) problems.push("workflow.version must be an integer of at least 3");
+  if (!Number.isSafeInteger(version) || version < poolWorkflowsVersion) problems.push("workflow.version must be an integer of at least 4");
   if (typeof config.worker?.title !== "function" || typeof config.worker?.brief !== "function") {
     problems.push("worker.title and worker.brief must be functions");
   }
   if (config.approval !== undefined && typeof config.approval.brief !== "function") {
     problems.push("approval.brief must be a function");
+  }
+  if (config.worker?.autoRecover !== undefined && typeof config.worker.autoRecover !== "boolean") {
+    problems.push("worker.autoRecover must be a boolean");
   }
   const maxWorkers = resolveMaxWorkers(config);
   if (!Number.isSafeInteger(maxWorkers) || maxWorkers < 1) problems.push("admission.maxWorkers must be a positive integer");
@@ -177,6 +180,8 @@ export const workerResultGuide = `Submit the structured result only when your wo
 - providerExhausted: true only if this agent provider ran out of usage quota. Exclude product limits and external APIs.
 - summary: what you did and the outcome. pullRequests: URLs of the pull requests you opened.
 While you wait for checks, reviews, Council or a person, end your turn without submitting; the pool keeps your agent slot until you submit.`;
+
+const retryGuide = `For a temporary CI failure, preview capacity problem or a required rebase you cannot finish now, submit status "blocked" with retryReason "ci", "preview" or "rebase", providerExhausted false and the exact existing PR URL if any. Only do this if you own the work, have no pending actions or live competing sessions, and a later attempt is safe. Omit retryReason for all other cases, including human decisions, cancellations, provider limits and uncertain ownership.`;
 
 /** Library-owned instructions appended to the approval brief. */
 export function approvalVerdictGuide(humanName: string, issue = "this issue", finalAttempt = false): string {
@@ -313,6 +318,7 @@ export function registerPoolWorkflows(
   const WorkerResult = S.Struct({
     status: S.Literals(["completed", "not-actionable", "needs-human", "blocked"]),
     providerExhausted: S.optional(S.Boolean),
+    retryReason: S.optional(S.Literals(["ci", "preview", "rebase"])),
     summary: S.String,
     pullRequests: S.Array(S.String),
   });
@@ -418,8 +424,8 @@ export function registerPoolWorkflows(
   const legacyLimit = /you['’]ve hit your usage limit|individual quota reached|(?:codex|antigravity|claude|provider|model) (?:usage limit|quota) (?:reached|exceeded|exhausted)/i;
   const cooldown = (settings: AgentSettings) =>
     store.entry(`issue-pool/cooldown/${settings.model?.instanceId ?? config.repo}/${settings.model?.model ?? "default"}`, S.Number);
-  const backoff = (settings: AgentSettings, exhausted: boolean) =>
-    step("provider-backoff", { returns: S.Null }, Effect.gen(function* () {
+  const backoff = (settings: AgentSettings, exhausted: boolean, prefix = "") =>
+    step(`${prefix}provider-backoff`, { returns: S.Null }, Effect.gen(function* () {
       const until = exhausted ? Number.MAX_SAFE_INTEGER : Date.now() + 30 * 60_000;
       yield* cooldown(settings).update((old: Any) => Option.isSome(old) ? Math.max(old.value, until) : until);
       return null;
@@ -442,11 +448,15 @@ export function registerPoolWorkflows(
 
   // Read live state on every retry. A previous journal entry may describe an
   // issue that reopened while GitHub was unavailable or a question was open.
-  const reconcileClaim = (name: string, number: number, whenOpen: "wait" | "release" | "keep") =>
+  const reconcileClaim = (name: string, number: number, whenOpen: "wait" | "release" | "keep", claim?: number | null) =>
     step(name, { returns: S.Boolean, retry }, Effect.gen(function* () {
       const read = () => withServices(({ tracker }) => tracker.readIssue(number));
       const issue: PoolIssue = yield* read();
       if (issue.state === "open" && whenOpen === "wait") return false;
+      if (claim != null && (issue.claimed || whenOpen === "keep") &&
+          (!issue.claimed || (yield* withServices(async ({ tracker }) => tracker.workerClaimEvent?.(number))) !== claim)) {
+        return yield* Effect.fail(new Error("worker claim changed; verify ownership before resuming"));
+      }
       const beforeState = issue.state;
       const beforeClosedAt = issue.closedAt;
       const keep = issue.state === "open" && whenOpen === "keep";
@@ -468,10 +478,30 @@ export function registerPoolWorkflows(
     }));
 
   // ---- worker ------------------------------------------------------------------
+  const automatic = config.worker.autoRecover === true;
+  const guide = automatic ? `${workerResultGuide}\n${retryGuide}` : workerResultGuide;
+  const timing = {
+    timeout: config.worker.timeout ?? defaultAgentTiming.workerTimeout,
+    quiet: config.worker.quiet ?? defaultAgentTiming.quiet,
+  };
+  // T3 reports interruption, cancellation and a turn that could still be
+  // running separately. Only this exact terminal failure gets one probe.
+  const died = (result: Any) => result.outcome === "failed" &&
+    result.reason === "the agent's turn was cut short: failed" && !!result.thread?.threadId;
+  const workerBackoff = (result: Any, probe: boolean, prefix = "") => Effect.gen(function* () {
+    if (result.outcome === "failed") {
+      yield* backoff(config.worker, !probe && exhaustion.test(result.reason), prefix);
+    } else if (["blocked", "needs-human"].includes(result.value.status) &&
+        (result.value.providerExhausted ?? legacyLimit.test(result.value.summary))) {
+      yield* backoff(config.worker, true, prefix);
+    }
+  });
   const worker = workflow(
     names.worker,
     { version, payload: IssuePayload, asks: { recovery: "Issue needs follow-up" } },
     Effect.fn(function* (issue: PoolRunPayload, run: { id: string }) {
+      // Validate before the first side effect, including on journal replay.
+      if (issueFromUrl(issue.url) !== issue.number) return yield* stop("worker issue URL does not match the repository and number");
       yield* title(`${config.repo}#${issue.number} ${issue.title}`);
       yield* subject(issue.url);
       const repo = (yield* repositoryStep()) as RepositoryInfo;
@@ -501,45 +531,103 @@ export function registerPoolWorkflows(
               return null;
             }),
           );
-          yield* labelStep("claim", issue.number, labels.claim, "add");
+          // T3 binds the lock and successful claim step to this run. A pause
+          // returns the lock, so never reuse a prior absence check on replay.
+          const claim = automatic ? yield* within(`${config.workflow.name}:claim:${issue.number}`, { limit: 1 },
+            Effect.gen(function* () {
+              const boundary = yield* step("claim-boundary", { returns: S.Number, retry },
+                withServices(async ({ tracker }) => {
+                  if (!tracker.workerClaimBoundary) throw new Error("Missing claim history support");
+                  return tracker.workerClaimBoundary(issue.number);
+                }));
+              yield* step("claim", { returns: S.Null, retry },
+                Effect.gen(function* () {
+                  const candidate = yield* workerCandidate(issue.number, run.id, false);
+                  if (!candidate) return yield* Effect.fail(new Error("Worker group no longer eligible"));
+                  return yield* withServices(async ({ tracker }) => {
+                    const live = await tracker.isAvailable(issue.number, "worker", sourceEnrollment(candidate));
+                    if (!live.available || await tracker.workerClaimBoundary?.(issue.number) !== boundary) {
+                      throw new Error("Worker eligibility or claim history changed before acquisition");
+                    }
+                    await tracker.addLabel(issue.number, labels.claim);
+                    return null;
+                  });
+                }));
+              return yield* step("claim-event", { returns: S.Number, retry },
+                Effect.gen(function* () {
+                  // The label write may have been journaled long before this
+                  // verification succeeds. Revalidate on every attempt.
+                  const event = yield* verifiedClaim(issue, run.id, null, boundary);
+                  if (!event) return yield* Effect.fail(new Error("Cannot verify worker claim or eligibility"));
+                  return event;
+                }));
+            })) : yield* labelStep("claim", issue.number, labels.claim, "add");
           const result = yield* agent.try("work", {
             project: projectRoot,
             issue: { project: projectRoot, url: issue.url },
             title: config.worker.title(ctx),
             workspace,
-            brief: `${config.worker.brief(ctx)}\n\n${workerResultGuide}`,
+            brief: `${config.worker.brief(ctx)}\n\n${guide}`,
             returns: WorkerResult,
-            ...agentSettings({
-              ...config.worker,
-              timeout: config.worker.timeout ?? defaultAgentTiming.workerTimeout,
-              quiet: config.worker.quiet ?? defaultAgentTiming.quiet,
-            }),
+            ...agentSettings({ ...config.worker, ...timing }),
           });
-          if (result.outcome === "failed") {
-            yield* backoff(config.worker, exhaustion.test(result.reason));
-          } else if (["blocked", "needs-human"].includes(result.value.status) &&
-              (result.value.providerExhausted ?? legacyLimit.test(result.value.summary))) {
-            yield* backoff(config.worker, true);
-          }
-          return { stopped: null, result };
+          yield* workerBackoff(result, automatic && claim !== null && died(result));
+          return { stopped: null, result, claim };
         }),
-      )) as { stopped: string | null; result?: Any };
+      )) as { stopped: string | null; result?: Any; claim?: number | null };
       if (outcome.stopped !== null) return yield* stop(outcome.stopped);
 
-      const closed = yield* reconcileClaim("release-closed", issue.number, "wait");
-      const result = outcome.result;
-      if (closed) {
-        if (result.outcome === "failed" || ["blocked", "needs-human"].includes(result.value.status)) {
-          return yield* stop("issue closed independently of an unfinished worker");
+      let result = outcome.result;
+      let prefix = "";
+      for (let attempt = 0; ; attempt++) {
+        if (yield* reconcileClaim(`${prefix}release-closed`, issue.number, "wait", outcome.claim)) {
+          if (result.outcome === "failed" || ["blocked", "needs-human"].includes(result.value.status)) {
+            return yield* stop("issue closed independently of an unfinished worker");
+          }
+          return { issue: issue.number };
         }
-        return { issue: issue.number };
+        const claim = outcome.claim;
+        if (claim == null || !result.thread?.threadId || attempt >= 2) break;
+        const crash = died(result);
+        if (crash && attempt > 0) break;
+        if (!crash && (result.outcome !== "done" || result.value.status !== "blocked" ||
+            !result.value.retryReason || result.value.providerExhausted !== false)) break;
+        const pulls: string[] = crash ? [] : result.value.pullRequests;
+        if (pulls.length > 1 || pulls.some(url => url !== `https://github.com/${config.repo}/pull/${url.split("/").at(-1)}` ||
+            !/\/pull\/[1-9]\d*$/.test(url))) break;
+
+        prefix = `retry/${attempt + 1}/`;
+        yield* sleep(`worker-backoff/${attempt + 1}`, crash || attempt > 0 ? "30 minutes" : "10 minutes");
+        const resumed = yield* within(agentPool, { limit: maxWorkers }, Effect.gen(function* () {
+          const admission = (yield* admit(run.id, prefix)) as AdmissionDecision;
+          if (!admission.admitted) return null;
+          const safe = yield* step(`${prefix}availability`, { returns: S.Boolean, retry },
+            Effect.gen(function* () {
+              if (yield* cooling(config.worker)) return false;
+              return (yield* verifiedClaim(issue, run.id, pulls[0] ?? null)) === claim;
+            }));
+          if (!safe) return null;
+          const next = yield* agent.try(`${prefix}work`, {
+            thread: result.thread,
+            brief: `Resume ${config.repo}#${issue.number} in this checkout after a technical failure. Verify ownership and inspect existing work, PRs and active checks first. Stop for human follow-up if anything is ambiguous, cancelled or needs permission. Never duplicate a PR, a running job or another owner's work. Fetch origin/${baseBranch}, rebase if needed, fix failures, repeat checks and independent review, then follow the original instructions through completion.\n\n${guide}`,
+            returns: WorkerResult,
+            ...timing,
+          });
+          yield* workerBackoff(next, false, prefix);
+          return next;
+        }));
+        if (resumed === null) {
+          if (yield* reconcileClaim(`${prefix}release-closed`, issue.number, "wait", outcome.claim)) return yield* stop("issue closed before retry");
+          break;
+        }
+        result = resumed;
       }
 
       // Never discard an unfinished result, implicitly approve work, or
       // launch a competing writer while an earlier attempt may still be live.
       // The issue can reopen during release. Reacquire ownership in a
       // separate journal step before yielding to a human.
-      if (yield* reconcileClaim("hold-for-recovery", issue.number, "keep")) {
+      if (yield* reconcileClaim("hold-for-recovery", issue.number, "keep", outcome.claim)) {
         return yield* stop("issue closed before recovery");
       }
       yield* tags(["needs-attention"]);
@@ -547,10 +635,14 @@ export function registerPoolWorkflows(
         kind: "recovery",
         title: `${config.repo}#${issue.number} still open. Requeue only after checking prior work and PRs.`,
         choices: ["requeue", "keep claimed"],
-        data: result.outcome === "failed" ? { status: "agent failed", issue: issue.url } : result.value,
+        links: [{ label: `${config.repo}#${issue.number}`, url: issue.url }],
+        data: {
+          ...(result.outcome === "failed" ? { status: "agent failed", issue: issue.url } : result.value),
+          body: `${result.outcome === "failed" ? "Agent failed. Inspect the worker thread and provider cooldown." : result.value.summary}\nCheck ownership and open PRs first. Requeue releases the claim for intake. Keep claimed leaves follow-up with the owner.`,
+        },
       });
       const requeue = Option.isSome(answer) && answer.value.choice === "requeue";
-      if (yield* reconcileClaim("recover-claim", issue.number, requeue ? "release" : "keep")) {
+      if (yield* reconcileClaim("recover-claim", issue.number, requeue ? "release" : "keep", outcome.claim)) {
         return yield* stop("issue closed while awaiting recovery");
       }
       if (requeue) {
@@ -981,6 +1073,9 @@ export function registerPoolWorkflows(
               if (row.status === "waiting" && row.detail?.startsWith("sleep council-backoff/")) outsidePool.add(String(row.id));
             }
           }
+          for (const row of workerRuns) {
+            if (row.status === "waiting" && row.detail?.startsWith("sleep worker-backoff/")) outsidePool.add(String(row.id));
+          }
           for (const pending of yield* runs({ workflow: worker, kind: "recovery" })) {
             outsidePool.add(String(pending.id));
           }
@@ -997,32 +1092,6 @@ export function registerPoolWorkflows(
           for (const group of plan.duplicateGroups) {
             if (group.some(hasActiveRun)) for (const number of group) owned.add(number);
           }
-          // Pool-wide lists are capped, and a run can move between status
-          // queries. Check each group member without a status filter before
-          // refreshing GitHub. Refuse ambiguous, truncated histories.
-          const stillOwned = (number: number) => Effect.gen(function* () {
-            const group = plan.duplicateGroups.find((g: number[]) => g.includes(number)) ?? [number];
-            for (const member of group) {
-              for (const target of [worker, approval]) {
-                if (target === null) continue;
-                const history = yield* runs({ workflow: target, keyPrefix: runKeys.issuePrefix(member) });
-                if (history.length >= 500) {
-                  skipped.push(`#${member}: ownership history truncated`);
-                  return true;
-                }
-                if (history.some((row: Any) => activeStatuses.has(row.status))) return true;
-              }
-            }
-            // The candidate gets a separate live isAvailable check below.
-            for (const member of group) {
-              if (member === number) continue;
-              const current: PoolIssue = yield* withServices(({ tracker }) => tracker.readIssue(member));
-              const before = issues.find((row: PoolIssue) => row.number === member);
-              if (!before || current.state !== before.state || current.closedAt !== before.closedAt ||
-                  (current.state === "open" && (current.claimed || current.assignees.length > 0))) return true;
-            }
-            return false;
-          });
           const selected: Array<Record<string, unknown>> = [];
           const skipped: string[] = [];
           const workerCooling = yield* cooling(config.worker);
@@ -1034,7 +1103,7 @@ export function registerPoolWorkflows(
               skipped.push(`#${candidate.number}: provider backoff`);
               continue;
             }
-            if (yield* stillOwned(candidate.number)) continue;
+            if (yield* stillOwned(candidate.number, plan.duplicateGroups, issues, skipped)) continue;
             if (candidate.kind === "approval") {
               if (approval === null) continue;
               const event = yield* withServices(({ tracker }) => tracker.approvalRequestEvent(candidate.number));
@@ -1150,6 +1219,113 @@ export function registerPoolWorkflows(
       };
     }),
   );
+
+  // Re-plan on every claim write attempt and continuation. A sibling may
+  // have gained an owner or become canonical during a pause or backoff.
+  function workerCandidate(number: number, runId: string, continuing: boolean) {
+    return Effect.gen(function* () {
+      const issues: PoolIssue[] = yield* planningIssues();
+      let current = issues.find(row => row.number === number);
+      if (!current) {
+        current = (yield* withServices(({ tracker }) => tracker.readIssue(number))) as PoolIssue;
+        issues.push(current);
+      }
+      if (current.state !== "open" || current.claimed !== continuing) return null;
+      const links = yield* readAllLinks();
+      const plan = yield* withServices(({ tracker }) => planDispatch({
+        issues: issues.map(row => row.number === number ? { ...row, claimed: false } : row),
+        links, config, tracker,
+      }));
+      const candidate = plan.candidates.find((row: { number: number }) => row.number === number);
+      if (candidate?.kind !== "worker" ||
+          (yield* stillOwned(number, plan.duplicateGroups, issues, [], runId))) return null;
+      return candidate;
+    });
+  }
+
+  function verifiedClaim(issue: PoolRunPayload, runId: string, pullRequest: string | null, boundary?: number) {
+    return Effect.gen(function* () {
+      const { number, url } = issue;
+      if (issueFromUrl(url) !== number) return null;
+      const candidate = yield* workerCandidate(number, runId, true);
+      if (!candidate) return null;
+      return yield* withServices(async ({ tracker }) => {
+        const live = await tracker.isAvailable(number, "worker", {
+          ...sourceEnrollment(candidate), resume: { pullRequest },
+        });
+        if (!live.available) return null;
+        return await tracker.workerClaimEvent?.(number, boundary) ?? null;
+      });
+    });
+  }
+
+  // T3 matches subjects verbatim. Legacy manual runs may use comment
+  // anchors, query strings or mixed case, and have no issue-prefixed key.
+  function issueFromUrl(url: string): number | null {
+    const match = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/issues\/([1-9]\d*)\/?(?:[?#].*)?$/i.exec(url);
+    if (!match || match[1]?.toLowerCase() !== config.repo.toLowerCase()) return null;
+    const number = Number(match[2]);
+    return Number.isSafeInteger(number) ? number : null;
+  }
+
+  function ownerIssues(row: Any): number[] | null {
+    const key = /^issue\/([1-9]\d*)\//.exec(row.key);
+    const title = /^([^\s/]+\/[^\s/]+)#(\d+)(?:\s|$)/.exec(row.title);
+    if (title && title[1]?.toLowerCase() !== config.repo.toLowerCase()) return null;
+    const url = typeof row.subject === "string" ? row.subject : row.subject?.url;
+    // If a legacy title disagrees with its subject, protect both tickets
+    // and their duplicate groups. Never pick one identity over the other.
+    const identities: number[] = [];
+    if (url) {
+      const number = issueFromUrl(url);
+      if (number === null) return null;
+      identities.push(number);
+    }
+    if (key) identities.push(Number(key[1]));
+    if (title) identities.push(Number(title[2]));
+    return identities.length && identities.every(n => n > 0 && Number.isSafeInteger(n)) ? identities : null;
+  }
+
+  // Page without a status filter so a paused owner resuming between reads
+  // cannot disappear. Unknown identity or incomplete history blocks launch.
+  function stillOwned(number: number, groups: readonly (readonly number[])[], issues: readonly PoolIssue[],
+    skipped: string[], ownRun?: string) {
+    return Effect.gen(function* () {
+      const group = groups.find((g) => g.includes(number)) ?? [number];
+      for (const target of [worker, approval]) {
+        if (target === null) continue;
+        let before: string | undefined;
+        for (;;) {
+          const history: Any[] = yield* runs({ workflow: target, before, limit: 500 });
+          for (const row of history) {
+            if (row.id === ownRun || !activeStatuses.has(row.status)) continue;
+            const owners = ownerIssues(row);
+            if (owners === null) {
+              skipped.push(`#${number}: unknown active run ownership`);
+              return true;
+            }
+            if (owners.some(owner => group.includes(owner))) return true;
+          }
+          if (history.length < 500) break;
+          const cursor = history.at(-1)?.id;
+          if (!cursor || cursor === before) {
+            skipped.push(`#${number}: ownership history truncated`);
+            return true;
+          }
+          before = cursor;
+        }
+      }
+      // The candidate gets a separate live isAvailable check below.
+      for (const member of group) {
+        if (member === number) continue;
+        const current: PoolIssue = yield* withServices(({ tracker }) => tracker.readIssue(member));
+        const before = issues.find((row: PoolIssue) => row.number === member);
+        if (!before || current.state !== before.state || current.closedAt !== before.closedAt ||
+            (current.state === "open" && (current.claimed || current.assignees.length > 0))) return true;
+      }
+      return false;
+    });
+  }
 
   function readAllLinks() {
     return Effect.gen(function* () {

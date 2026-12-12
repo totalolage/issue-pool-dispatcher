@@ -65,6 +65,8 @@ class FakeTracker implements IssueTracker {
   async hasOpenBlockers() {
     return false;
   }
+  async workerClaimBoundary() { return 0; }
+  async workerClaimEvent(_number: number, _boundary?: number): Promise<number | null> { return 81; }
   async approvalRequestEvent(number: number) {
     return this.events.get(number) ?? null;
   }
@@ -424,11 +426,11 @@ describe("registration", () => {
     const { t3, registered } = setup();
     expect(registered.names).toEqual({ intake: "acme-intake", approval: "acme-approval", worker: "acme-worker" });
     const intake = t3.definitions.get("acme-intake")?.options;
-    expect(intake.version).toBe(3);
+    expect(intake.version).toBe(4);
     expect(intake.concurrency).toBe(1);
     expect(intake.triggers).toEqual([{ every: "5 minutes" }]);
     expect(t3.definitions.get("acme-approval")?.options.asks).toEqual({ approval: "Issue approval required", "approval-recovery": "Approval automation needs attention" });
-    expect(t3.definitions.get("acme-worker")?.options.version).toBe(3);
+    expect(t3.definitions.get("acme-worker")?.options.version).toBe(4);
   });
 
   test("honours schedule and version, and skips approval when not configured", () => {
@@ -1252,5 +1254,201 @@ describe("capacity, outages and rechecks", () => {
     });
     expect(agentCall(result.journal, "decide")?.options).toMatchObject({ timeout: "1 hour", quiet: "45 minutes" });
     expect(result.journal.find((e) => e.kind === "ask")?.options.timeout).toBe("3 days");
+  });
+});
+
+describe("automatic worker recovery", () => {
+  const blocked = () => ({
+    status: "blocked", summary: "Preview unavailable", providerExhausted: false,
+    retryReason: "preview", pullRequests: ["https://github.com/acme/app/pull/42"],
+  });
+  const recovering = () => setup(baseConfig({
+    worker: { ...baseConfig().worker, autoRecover: true },
+    admission: { maxWorkers: 1, minLaunchGapSeconds: 0 },
+  }), new FakeTracker([issue(1), issue(2)]));
+
+  test("continues only the original thread, rechecks admission and releases on closure", async () => {
+    const { t3, tracker } = recovering();
+    const result = await t3.execute("acme-worker", payload(1), { agents: {
+      work: blocked, "retry/1/work": blocked, "retry/2/work": () => {
+        Object.assign(tracker.issues[0]!, { state: "closed" });
+        return workDone.agents.work();
+      },
+    } });
+    expect(result.outcome).toBe("completed");
+    expect(result.journal.filter(e => e.kind === "sleep").map(e => e.options)).toEqual(["10 minutes", "30 minutes"]);
+    for (const n of [1, 2]) {
+      const options = agentCall(result.journal, `retry/${n}/work`)?.options;
+      expect(options.thread.threadId).toBe(`thread-${result.id}-work`);
+      expect(options.workspace).toBeUndefined();
+      expect(result.steps).toContain(`retry/${n}/admission/0`);
+    }
+    expect(tracker.calls.filter(x => x.startsWith("add "))).toEqual(["add 1 pool:claimed"]);
+    expect(tracker.issues[0]?.claimed).toBe(false);
+    expect(result.journal.some(e => e.kind === "ask")).toBe(false);
+  });
+
+  test("bounded retries produce a single actionable fallback and replay without relaunching", async () => {
+    const { t3 } = recovering();
+    const result = await t3.execute("acme-worker", payload(1), {
+      agents: { work: blocked, "retry/1/work": blocked, "retry/2/work": blocked },
+    });
+    expect(result.journal.filter(e => e.kind === "agent")).toHaveLength(3);
+    const asks = result.journal.filter(e => e.kind === "ask");
+    expect(asks).toHaveLength(1);
+    expect(asks[0]?.options.data.body).toContain("Preview unavailable");
+    const replay = await t3.execute("acme-worker", payload(1), {}, result);
+    expect(replay.steps).toEqual(result.steps);
+    expect(replay.outcome).toBe("stopped");
+  });
+
+  test("refuses ambiguous, human, provider and cancellation cases", async () => {
+    for (const change of [{ retryReason: undefined }, { status: "needs-human" }, { providerExhausted: true },
+      { pullRequests: ["https://github.com/other/app/pull/1"] }]) {
+      const { t3 } = recovering();
+      const result = await t3.execute("acme-worker", payload(1), { agents: { work: () => ({ ...blocked(), ...change }) } });
+      expect(result.journal.some(e => e.kind === "sleep")).toBe(false);
+      expect(result.journal.some(e => e.kind === "ask")).toBe(true);
+    }
+    for (const reason of ["the agent's turn was stopped: cancelled", "the agent's turn was cut short: failed; its turn could not be stopped"]) {
+      const { t3 } = recovering();
+      const result = await t3.execute("acme-worker", payload(1), { failures: { work: reason } });
+      expect(result.journal.some(e => e.kind === "sleep")).toBe(false);
+    }
+  });
+
+  test("a confirmed dead turn gets one probe after cooldown, then holds", async () => {
+    const { t3 } = recovering();
+    const key = "issue-pool/cooldown/acme/app/default";
+    const failure = "the agent's turn was cut short: failed";
+    const result = await t3.execute("acme-worker", payload(1), {
+      failures: { work: failure, "retry/1/work": failure },
+      afterSleep: () => {
+        expect(t3.store.get(key)).toBeLessThan(Number.MAX_SAFE_INTEGER);
+        t3.store.set(key, 0);
+      },
+    });
+    expect(result.journal.filter(e => e.kind === "sleep").map(e => e.options)).toEqual(["30 minutes"]);
+    expect(result.steps).toContain("retry/1/provider-backoff");
+    expect(t3.store.get(key)).toBe(Number.MAX_SAFE_INTEGER);
+  });
+
+  test("rechecks live ownership, eligibility, cooldown and closure after sleep", async () => {
+    for (const condition of ["changed", "closed", "blocked", "cooling"]) {
+      const { t3, tracker } = recovering();
+      const result = await t3.execute("acme-worker", payload(1), {
+        agents: { work: blocked }, afterSleep: () => {
+          if (condition === "changed") tracker.workerClaimEvent = async () => 82;
+          if (condition === "closed") Object.assign(tracker.issues[0]!, { state: "closed" });
+          if (condition === "cooling") t3.store.set("issue-pool/cooldown/acme/app/default", Number.MAX_SAFE_INTEGER);
+          if (condition === "blocked" || condition === "closed") tracker.unavailable.set(1, condition);
+        },
+      });
+      expect(result.journal.filter(e => e.kind === "agent")).toHaveLength(1);
+      expect(result.journal.some(e => e.kind === "ask")).toBe(["blocked", "cooling"].includes(condition));
+      expect(tracker.issues[0]?.claimed).toBe(condition !== "closed");
+      if (condition === "changed") expect(result.outcome).toBe("paused");
+    }
+  });
+
+  test("a paused claim lookup cannot adopt a replacement on replay", async () => {
+    const { tracker, t3 } = recovering();
+    let boundary = 73;
+    tracker.workerClaimBoundary = async () => boundary;
+    tracker.workerClaimEvent = async () => { throw new Error("offline"); };
+    const paused = await t3.execute("acme-worker", payload(1));
+    expect(paused.outcome).toBe("paused");
+    boundary = 75;
+    tracker.workerClaimEvent = async (_, before) => before === boundary ? 76 : null;
+    const replay = await t3.execute("acme-worker", payload(1), { agents: { work: blocked } }, paused);
+    expect(replay.outcome).toBe("paused");
+    expect(replay.journal.some(e => e.kind === "agent")).toBe(false);
+    expect(tracker.calls.filter(x => x.startsWith("add "))).toHaveLength(1);
+  });
+
+  test("replaying claim verification rechecks assignments, human approval and live blockers", async () => {
+    for (const change of ["assignment", "approval", "blocked", "control"]) {
+      const { tracker, t3 } = recovering();
+      tracker.workerClaimEvent = async () => { throw new Error("offline at claim-event"); };
+      const paused = await t3.execute("acme-worker", payload(1));
+      expect(paused.steps.at(-1)).toBe("claim");
+      tracker.workerClaimEvent = async () => 81;
+      if (change === "assignment") Object.assign(tracker.issues[0]!, { assignees: ["other"] });
+      if (change === "approval") Object.assign(tracker.issues[0]!, { approval: true });
+      if (change === "blocked") tracker.unavailable.set(1, "blocked");
+      const replay = await t3.execute("acme-worker", payload(1), workDone, paused);
+      expect(replay.journal.some(e => e.kind === "agent")).toBe(change === "control");
+      expect(tracker.calls.filter(x => x.startsWith("add "))).toHaveLength(1);
+    }
+  });
+
+  test("a failed add cannot adopt a later claim retained by the same GitHub actor", async () => {
+    const { t3, tracker } = recovering();
+    const add = tracker.addLabel.bind(tracker);
+    tracker.addLabel = async () => { throw new Error("offline at add"); };
+    const first = await t3.execute("acme-worker", payload(1));
+    expect(first.outcome).toBe("paused");
+    expect(first.steps.at(-1)).toBe("claim-boundary");
+    expect(first.journal.some(e => e.name === "acme:claim:1" && e.options.limit === 1)).toBe(true);
+    tracker.addLabel = add;
+    const second = await t3.execute("acme-worker", payload(1), {
+      agents: { work: () => ({ ...blocked(), status: "needs-human" }) },
+      asks: { recover: { choice: "keep claimed" } },
+    });
+    expect(second.reason).toBe("unresolved issue retained for manual follow-up");
+    const replay = await t3.execute("acme-worker", payload(1), { agents: { work: blocked } }, first);
+    expect(replay.outcome).toBe("paused");
+    expect(replay.journal.some(e => e.kind === "agent")).toBe(false);
+    expect(tracker.calls.filter(x => x.startsWith("add "))).toHaveLength(1);
+    Object.assign(tracker.issues[0]!, { claimed: false });
+    tracker.workerClaimBoundary = async () => 92;
+    const changed = await t3.execute("acme-worker", payload(1), {}, first);
+    expect(changed.outcome).toBe("paused");
+    expect(tracker.calls.filter(x => x.startsWith("add "))).toHaveLength(1);
+  });
+
+  test("rejects conflicting manual worker identities before claiming and accepts matching comment links", async () => {
+    for (const url of [payload(2).url, "https://github.com/elsewhere/app/issues/1", "https://github.com/acme/app/pull/1"]) {
+      const { tracker, t3 } = recovering();
+      const result = await t3.execute("acme-worker", { ...payload(1), url }, { agents: { work: blocked } });
+      expect(result.outcome).toBe("stopped");
+      expect(result.journal.some(e => e.kind === "agent")).toBe(false);
+      expect(tracker.calls).toEqual([]);
+    }
+    const { t3 } = recovering();
+    const result = await t3.execute("acme-worker", {
+      ...payload(1), url: "https://github.com/Acme/App/issues/1/?view=1#issuecomment-456",
+    }, { agents: { work: blocked, "retry/1/work": workDone.agents.work } });
+    expect(agentCall(result.journal, "retry/1/work")).toBeDefined();
+  });
+
+  test("respects new duplicate assignments and active sibling runs during backoff", async () => {
+    for (const owner of ["manual", "standard", "assigned", "comment", "unknown", "conflict", "foreign-title"]) {
+      const assigned = owner === "assigned";
+      const { tracker, t3 } = recovering();
+      const body = sourceMarker("same");
+      Object.assign(tracker.issues[0]!, { body });
+      const result = await t3.execute("acme-worker", payload(1), {
+        agents: { work: blocked },
+        afterSleep: () => {
+          Object.assign(tracker.issues[1]!, { body, assignees: assigned ? ["other"] : [] });
+          if (!assigned) t3.registry.push({ id: "another", workflow: "acme-worker",
+            title: owner === "unknown" ? "" : owner === "foreign-title" ? "other/repo#3 test" : "acme/app#2 test",
+            key: owner === "standard" ? "issue/2/worker/old/" : "manual-2",
+            subject: owner === "unknown" ? null : { kind: "url",
+              url: payload(owner === "conflict" || owner === "foreign-title" ? 3 : 2).url + (owner === "comment" ? "?view=1#issuecomment-456" : "") },
+            status: "paused", payload: payload(2) });
+        },
+      });
+      expect(result.journal.filter(e => e.kind === "agent")).toHaveLength(1);
+      expect(result.journal.some(e => e.kind === "ask")).toBe(true);
+    }
+  });
+
+  test("sleeping workers retain issue ownership without consuming an intake place", async () => {
+    const { t3 } = recovering();
+    t3.registry.push({ id: "old", workflow: "acme-worker", key: "issue/1/worker/old/", status: "waiting",
+      detail: "sleep worker-backoff/1", payload: payload(1) });
+    expect((await t3.execute("acme-intake", tick)).steps).toContain("start/worker/2");
   });
 });

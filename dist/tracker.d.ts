@@ -45,7 +45,15 @@ export interface IssueTracker {
     isAvailable(number: number, kind: "worker" | "approval", options?: {
         /** Enrolled through intake source links (`DispatchCandidate.enrolledBySource`), not only by label or marker. */
         readonly enrolledBySource?: boolean | undefined;
+        /** Continue an existing claim. Only the reported PR may already be open. */
+        readonly resume?: {
+            readonly pullRequest: string | null;
+        };
     }): Promise<Availability>;
+    /** Last removal event, or zero for an untouched claim. Reject an active claim. */
+    workerClaimBoundary?(number: number): Promise<number>;
+    /** Dispatcher-owned active claim, optionally immediately following the recorded boundary. */
+    workerClaimEvent?(number: number, boundary?: number): Promise<number | null>;
     hasOpenBlockers(number: number): Promise<boolean>;
     /** Id of the latest `labeled` event for the approval label, or null when absent. */
     approvalRequestEvent(number: number): Promise<number | null>;

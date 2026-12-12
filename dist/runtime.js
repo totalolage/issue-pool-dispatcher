@@ -27,7 +27,7 @@ export function createServicesFactory(now = Date.now) {
                 repo: config.repo,
                 // Some ambient tokens cannot read /user. The actor verifies reporterId and counts as a
                 // trusted commenter (so the pool finds its own markers) when trustedAuthors is set.
-                resolveActor: config.reporterId !== undefined || (config.trustedAuthors?.length ?? 0) > 0,
+                resolveActor: config.worker.autoRecover === true || config.reporterId !== undefined || (config.trustedAuthors?.length ?? 0) > 0,
             });
             const run = withGitHubAuth(base, auth.env);
             const expires = auth.expiresAt === undefined ? Number.NaN : Date.parse(auth.expiresAt);

@@ -22,6 +22,8 @@ class EndRun {
 export interface RunScript {
   /** Agent results by step name; receive the agent options. */
   readonly agents?: Record<string, (options: Any) => unknown>;
+  readonly failures?: Record<string, string>;
+  readonly afterSleep?: (name: string) => void;
   /** Ask answers by name: `{ choice, reason? }`, or `null` for a timeout. */
   readonly asks?: Record<string, { choice: string; reason?: string; answeredBySession?: string } | null>;
 }
@@ -44,6 +46,7 @@ export interface RunResult {
 }
 
 export interface FakeRun {
+  title?: string;
   id: string;
   workflow: string;
   key: string;
@@ -188,14 +191,16 @@ export function createFakeT3() {
         claim(state, name);
         strict("agent", agentOptions, options);
         if (options.project === undefined && options.thread === undefined) throw new Error("agent needs project");
+        const failure = state.script.failures?.[name];
+        if (failure) throw failure;
         const produced = state.replay.has(name) ? state.replay.get(name) : state.script.agents?.[name]?.(options) ?? "done";
         const value = options.returns === undefined ? produced : Schema.decodeUnknownSync(options.returns)(produced);
         state.journal.push({ kind: "agent", name, options, value });
-        return Effect.succeed({ value, thread: { threadId: `thread-${state.id}-${name}` } });
+        return Effect.succeed({ value, thread: options.thread ?? { threadId: `thread-${state.id}-${name}` } });
       });
   agent.try = (name: string, options: Any) => agent(name, options).pipe(
     Effect.map((result) => ({ outcome: "done", ...result })),
-    Effect.catchCause((cause) => Effect.succeed({ outcome: "failed", reason: String(Cause.squash(cause)) })),
+    Effect.catchCause((cause) => Effect.succeed({ outcome: "failed", reason: String(Cause.squash(cause)), thread: run().script.failures?.[name] ? options.thread ?? { threadId: `thread-${run().id}-${name}` } : undefined })),
   );
 
   const T3 = {
@@ -227,7 +232,8 @@ export function createFakeT3() {
         const state = run();
         bodyOnly("sleep");
         claim(state, name);
-        if (name.startsWith("council-backoff/") && state.pools.length) throw new Error("backoff holds a pool slot");
+        if (/^(council|worker)-backoff\//.test(name) && state.pools.length) throw new Error("backoff holds a pool slot");
+        state.script.afterSleep?.(name);
         Duration.fromInputUnsafe(duration as Any);
         state.journal.push({ kind: "sleep", name, options: duration });
         return Effect.void;
@@ -259,15 +265,18 @@ export function createFakeT3() {
         registry.push({ id, workflow: handle.name, key: options.key, status: "waiting", payload, subject: options.subject });
         return { runId: id };
       }),
-    runs: (filter: { workflow?: { name: string } | string; keyPrefix?: string; status?: string; kind?: string } = {}) =>
+    runs: (filter: { workflow?: { name: string } | string; keyPrefix?: string; subject?: string; before?: string; limit?: number; status?: string; kind?: string } = {}) =>
       inStepOnly("runs", () => {
         const workflow = typeof filter.workflow === "string" ? filter.workflow : filter.workflow?.name;
-        return registry.filter((r) =>
+        const offset = filter.before ? registry.findIndex(r => r.id === filter.before) + 1 : 0;
+        return registry.slice(offset).filter((r) =>
           (workflow === undefined || r.workflow === workflow) &&
           (filter.keyPrefix === undefined || r.key.startsWith(filter.keyPrefix)) &&
+          (filter.subject === undefined || r.subject === filter.subject ||
+            (r.subject as { url?: string } | undefined)?.url === filter.subject) &&
           (filter.status === undefined || r.status === filter.status) &&
           (filter.kind === undefined || r.kind === filter.kind)
-        ).map((r) => ({ ...r }));
+        ).slice(0, filter.limit ?? 500).map((r) => ({ ...r }));
       }),
     every: (interval: string) => {
       Duration.fromInputUnsafe(interval as Any);
