@@ -68,7 +68,7 @@ export function workerBranchName(prefix, issue) {
     return `${prefix}/issue-${issue}`;
 }
 /** Default workflow version; raised by this package whenever the generated bodies change. */
-export const poolWorkflowsVersion = 5;
+export const poolWorkflowsVersion = 6;
 /** Agent defaults: workers and decide agents wait across turns (PR checks, Council) before submitting. */
 export const defaultAgentTiming = {
     workerTimeout: "24 hours",

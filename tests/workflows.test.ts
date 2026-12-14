@@ -201,7 +201,7 @@ test("explicit provider exhaustion throttles subsequent intake", async () => {
         pullRequests: [],
       }),
     },
-    asks: { recover: { choice: "keep claimed" } },
+    asks: { recover: { choice: "Stop automatic work and keep the issue reserved for manual follow-up" } },
   });
   await t3.execute("acme-intake", tick);
   expect(t3.registry).toHaveLength(0);
@@ -256,7 +256,7 @@ test("issue closes while waiting on recovery", async () => {
     asks: {
       get recover() {
         Object.assign(original, { state: "closed", closedAt: "2026-12-11T00:00:00Z" });
-        return { choice: "keep claimed" };
+        return { choice: "Stop automatic work and keep the issue reserved for manual follow-up" };
       },
     },
   });
@@ -304,7 +304,7 @@ test("keep claimed after closure is reversed during removal", async () => {
     asks: {
       get recover() {
         expect(item.claimed).toBe(true);
-        return { choice: "keep claimed" };
+        return { choice: "Stop automatic work and keep the issue reserved for manual follow-up" };
       },
     },
   });
@@ -379,7 +379,7 @@ test("manual handoff on provider exhaustion", async () => {
         pullRequests: [],
       }),
     },
-    asks: { recover: { choice: "keep claimed" } },
+    asks: { recover: { choice: "Stop automatic work and keep the issue reserved for manual follow-up" } },
   });
   await t3.execute("acme-intake", tick);
   expect(t3.registry).toHaveLength(0);
@@ -394,7 +394,7 @@ test("closure while retrying explicit release", async () => {
   };
   const script = {
     agents: { work: () => ({ status: "blocked", summary: "pending", pullRequests: [] }) },
-    asks: { recover: { choice: "requeue" } },
+    asks: { recover: { choice: "Release for a new worker after eligibility checks" } },
   };
   const paused = await t3.execute("acme-worker", payload(1), script);
   expect(paused.outcome).toBe("paused");
@@ -414,7 +414,7 @@ test("an unrelated quota mentioned in a blocker should not disable this provider
         pullRequests: [],
       }),
     },
-    asks: { recover: { choice: "keep claimed" } },
+    asks: { recover: { choice: "Stop automatic work and keep the issue reserved for manual follow-up" } },
   });
   await t3.execute("acme-intake", tick);
   expect(t3.registry).toHaveLength(1);
@@ -423,7 +423,7 @@ test("structured provider exhaustion overrides a generic handoff", async () => {
   const { t3 } = tracked([issue(1), issue(2)]);
   await t3.execute("acme-worker", payload(1), {
     agents: { work: () => ({ status: "blocked", providerExhausted: true, summary: "try later", pullRequests: [] }) },
-    asks: { recover: { choice: "keep claimed" } },
+    asks: { recover: { choice: "Stop automatic work and keep the issue reserved for manual follow-up" } },
   });
   await t3.execute("acme-intake", tick);
   expect(t3.registry).toHaveLength(0);
@@ -434,21 +434,21 @@ describe("registration", () => {
     const { t3, registered } = setup();
     expect(registered.names).toEqual({ intake: "acme-intake", approval: "acme-approval", worker: "acme-worker" });
     const intake = t3.definitions.get("acme-intake")?.options;
-    expect(intake.version).toBe(5);
+    expect(intake.version).toBe(6);
     expect(intake.concurrency).toBe(1);
     expect(intake.triggers).toEqual([{ every: "5 minutes" }]);
     expect(t3.definitions.get("acme-approval")?.options.asks).toEqual({ approval: "Issue approval required", "approval-recovery": "Approval automation needs attention" });
-    expect(t3.definitions.get("acme-worker")?.options.version).toBe(5);
+    expect(t3.definitions.get("acme-worker")?.options.version).toBe(6);
   });
 
   test("honours schedule and version, and skips approval when not configured", () => {
     const { t3, registered } = setup(
-      baseConfig({ approval: undefined, workflow: { name: "acme", schedule: "30 minutes", version: 5 } }),
+      baseConfig({ approval: undefined, workflow: { name: "acme", schedule: "30 minutes", version: 6 } }),
     );
     expect(registered.approval).toBeNull();
     expect([...t3.definitions.keys()].sort()).toEqual(["acme-intake", "acme-worker"]);
     expect(t3.definitions.get("acme-intake")?.options.triggers).toEqual([{ every: "30 minutes" }]);
-    expect(t3.definitions.get("acme-worker")?.options.version).toBe(5);
+    expect(t3.definitions.get("acme-worker")?.options.version).toBe(6);
   });
 
   test("rejects invalid configs and relative project roots", () => {
@@ -457,7 +457,7 @@ describe("registration", () => {
       "collector name dup is used twice",
     );
     expect(() => validatePoolConfig(baseConfig({ workflow: { name: "Bad Name" } }))).toThrow("workflow.name");
-    for (const version of [1, 2, 3, 4]) {
+    for (const version of [1, 2, 3, 4, 5]) {
       expect(() => validatePoolConfig(baseConfig({ workflow: { name: "acme", version } }))).toThrow("workflow.version");
     }
     for (const maxDispatchesPerRound of [0, -1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
@@ -475,7 +475,7 @@ describe("worker", () => {
       const { t3, tracker } = setup(baseConfig(), new FakeTracker([issue(12)]));
       const result = await t3.execute("acme-worker", payload(12), {
         agents: { work: () => ({ status, summary: "pending", pullRequests: [] }) },
-        asks: { recover: { choice: status === "blocked" ? "requeue" : "keep claimed" } },
+        asks: { recover: { choice: status === "blocked" ? "Release for a new worker after eligibility checks" : "Stop automatic work and keep the issue reserved for manual follow-up" } },
       });
       expect(result.outcome).toBe("stopped");
       expect(result.journal.find(e => e.kind === "ask")?.options.data.status).toBe(status);
@@ -1401,7 +1401,7 @@ describe("automatic worker recovery", () => {
     tracker.addLabel = add;
     const second = await t3.execute("acme-worker", payload(1), {
       agents: { work: () => ({ ...blocked(), status: "needs-human" }) },
-      asks: { recover: { choice: "keep claimed" } },
+      asks: { recover: { choice: "Stop automatic work and keep the issue reserved for manual follow-up" } },
     });
     expect(second.reason).toBe("unresolved issue retained for manual follow-up");
     const replay = await t3.execute("acme-worker", payload(1), { agents: { work: blocked } }, first);
@@ -1619,4 +1619,92 @@ test("answers stay recorded without relaunching when claim or PR ownership canno
     expect(result.journal.filter(e => e.kind === "agent")).toHaveLength(1);
     expect(tracker.issues[0]?.claimed).toBe(true);
   }
+});
+
+describe("overlapping work owned by another PR", () => {
+  const url = "https://github.com/acme/app/pull/745";
+  const report = () => ({ status: "blocked", summary: "Another owner is upgrading both adapters",
+    waitForPullRequest: url, providerExhausted: false, pullRequests: [] });
+  const fixture = (...states: Array<"open" | "merged" | "closed">) => {
+    const item = issue(1);
+    const tracker = Object.assign(new FakeTracker([item, issue(2)]), {
+      async pullRequestState(number: number) {
+        expect(number).toBe(745);
+        const state = states.shift();
+        if (!state) throw new Error("unexpected PR read");
+        return state;
+      },
+    });
+    const { t3 } = setup(baseConfig({ admission: { maxWorkers: 1, minLaunchGapSeconds: 0 } }), tracker);
+    const finish = () => {
+      Object.assign(item, { state: "closed" });
+      return workDone.agents.work();
+    };
+    return { t3, item, tracker, finish };
+  };
+
+  test("a verified terminal PR resumes the original worker once even with technical retries off", async () => {
+    for (const state of ["closed", "merged"] as const) {
+      const { t3, item, finish } = fixture("open", state, state);
+      const result = await t3.execute("acme-worker", payload(1), {
+        agents: { work: report, "overlap/745/2/work": finish },
+        afterSleep: () => { expect(item.claimed).toBe(true); },
+      });
+      expect(result.outcome).toBe("completed");
+      expect(result.journal.filter(e => e.kind === "sleep").map(e => e.options)).toEqual(["15 minutes"]);
+      const options = agentCall(result.journal, "overlap/745/2/work")?.options;
+      expect(options.thread.threadId).toBe(`thread-${result.id}-work`);
+      expect(options.brief).toContain(state === "merged" ? "is merged" : "closed without merging");
+      expect(item.claimed).toBe(false);
+      expect(result.journal.some(e => e.kind === "ask")).toBe(false);
+      const replay = await t3.execute("acme-worker", payload(1), {}, result);
+      expect(replay.outcome).toBe("completed");
+      expect(replay.steps).toEqual(result.steps);
+    }
+  });
+
+  test("a reopened PR defers continuation until it closes again", async () => {
+    const { t3, finish } = fixture("closed", "open", "merged", "merged");
+    const result = await t3.execute("acme-worker", payload(1), { agents: { work: report, "overlap/745/2/work": finish } });
+    expect(result.outcome).toBe("completed");
+    expect(agentCall(result.journal, "overlap/745/1/work")).toBeUndefined();
+  });
+
+  test("independent closure releases the claim without another agent", async () => {
+    const { t3, item } = fixture("open");
+    const result = await t3.execute("acme-worker", payload(1), {
+      agents: { work: report }, afterSleep: () => { Object.assign(item, { state: "closed" }); },
+    });
+    expect(item.claimed).toBe(false);
+    expect(result.journal.filter(e => e.kind === "agent")).toHaveLength(1);
+    expect(result.journal.some(e => e.kind === "ask")).toBe(false);
+  });
+
+  test("a replacement claim prevents a second writer", async () => {
+    const { t3, tracker, item } = fixture("open", "merged");
+    const result = await t3.execute("acme-worker", payload(1), {
+      agents: { work: report }, afterSleep: () => { tracker.workerClaimEvent = async () => 82; },
+    });
+    expect(result.outcome).toBe("paused");
+    expect(item.claimed).toBe(true);
+    expect(result.journal.filter(e => e.kind === "agent")).toHaveLength(1);
+  });
+
+  test("never infers permission from prose, conflicting fields or another repository", async () => {
+    for (const change of [{ waitForPullRequest: undefined, summary: url }, { waitForPullRequest: url + "?x" },
+      { waitForPullRequest: url.replace("app", "other") }, { pullRequests: [url] }, { providerExhausted: true },
+      { retryReason: "ci" }, { status: "needs-human" }]) {
+      const { t3 } = fixture();
+      const result = await t3.execute("acme-worker", payload(1), { agents: { work: () => ({ ...report(), ...change }) } });
+      expect(result.journal.some(e => e.kind === "ask")).toBe(true);
+      expect(result.journal.some(e => e.kind === "sleep")).toBe(false);
+    }
+  });
+
+  test("waiting for an overlap releases the only slot but retains ownership", async () => {
+    const { t3 } = fixture();
+    t3.registry.push({ id: "old", workflow: "acme-worker", key: "issue/1/worker/old/", status: "waiting",
+      detail: "sleep worker-backoff/overlap/745/1/wait", payload: payload(1) });
+    expect((await t3.execute("acme-intake", tick)).steps).toContain("start/worker/2");
+  });
 });

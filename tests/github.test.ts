@@ -464,3 +464,54 @@ test("recovery requires a live claim and rejects missing or competing PRs", asyn
   expect(await tracker.workerClaimEvent?.(42, 11)).toBe(12);
   await expect(tracker.workerClaimBoundary!(42)).rejects.toThrow("already active");
 });
+
+describe("pullRequestState", () => {
+  const restPull = (overrides: Record<string, unknown> = {}) => ({
+    number: 7,
+    html_url: "https://github.com/Acme/App/pull/7",
+    state: "open",
+    merged_at: null,
+    ...overrides,
+  });
+  const stateOf = (response: () => unknown, number = 7) => {
+    const { run, calls } = fakeRun([[path("repos/Acme/App/pulls/"), response]]);
+    return { result: createIssueTracker({ config: baseConfig, run, actor }).pullRequestState!(number), calls };
+  };
+
+  test("reads open, merged and closed with one authenticated GET", async () => {
+    const { result, calls } = stateOf(() => restPull());
+    expect(await result).toBe("open");
+    expect(calls.map((call) => call.args)).toEqual([["api", "--hostname", "github.com", "repos/Acme/App/pulls/7"]]);
+    expect(await stateOf(() => restPull({ state: "closed", merged_at: "2026-12-01T00:00:00Z", merged: true })).result)
+      .toBe("merged");
+    expect(await stateOf(() => restPull({ state: "closed", merged: false })).result).toBe("closed");
+    expect(await stateOf(() => restPull({ html_url: "https://github.com/acme/app/pull/7" })).result).toBe("open");
+  });
+
+  test.each([
+    ["another repository", { html_url: "https://github.com/Other/App/pull/7" }],
+    ["another number in the URL", { html_url: "https://github.com/Acme/App/pull/8" }],
+    ["an issue URL", { html_url: "https://github.com/Acme/App/issues/7" }],
+    ["another host", { html_url: "https://ghe.example.com/Acme/App/pull/7" }],
+    ["a URL suffix", { html_url: "https://github.com/Acme/App/pull/7/files" }],
+    ["URL credentials", { html_url: "https://x@github.com/Acme/App/pull/7" }],
+    ["a mismatched number", { number: 8 }],
+    ["a missing URL", { html_url: undefined }],
+    ["a missing state", { state: undefined }],
+    ["an unknown state", { state: "draft" }],
+    ["an open merged PR", { merged_at: "2026-12-01T00:00:00Z" }],
+    ["a missing merged_at", { merged_at: undefined }],
+    ["merged disagreeing with merged_at", { state: "closed", merged: true }],
+  ])("rejects %s", async (_, overrides) => {
+    await expect(stateOf(() => restPull(overrides)).result).rejects.toThrow("Unexpected GitHub pull request response");
+  });
+
+  test("rejects malformed, failed and invalid lookups", async () => {
+    await expect(stateOf(() => "not json").result).rejects.toThrow("Unexpected GitHub pull request response");
+    await expect(stateOf(() => [restPull()]).result).rejects.toThrow("Unexpected GitHub pull request response");
+    await expect(stateOf(fail).result).rejects.toThrow("exit status 1");
+    const invalid = stateOf(() => restPull(), 0);
+    await expect(invalid.result).rejects.toThrow("positive integer");
+    expect(invalid.calls).toEqual([]);
+  });
+});

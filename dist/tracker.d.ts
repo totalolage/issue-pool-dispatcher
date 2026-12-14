@@ -74,6 +74,8 @@ export interface IssueTracker {
     }): Promise<PoolIssue>;
     /** A recently created issue whose body contains every marker, or null. */
     findIssueWithMarkers(markers: ReadonlyArray<string>): Promise<PoolIssue | null>;
+    /** State of a pull request in the configured repository; rejects anything unverifiable. */
+    pullRequestState?(number: number): Promise<"open" | "merged" | "closed">;
     /** Closed with a merged closing PR. */
     hasClosedWork(number: number): Promise<boolean>;
     /** A trusted comment carries a suppression marker. */
