@@ -1,6 +1,6 @@
 import { createCommandRunner, poolEnvironment } from "./command.ts";
 import { createIssueTracker } from "./github.ts";
-import { type GitHubActor, resolveGitHubAuth, withGitHubAuth } from "./github-auth.ts";
+import { type GitHubActor, resolveAmbientActor, resolveGitHubAuth, withGitHubAuth } from "./github-auth.ts";
 import type { IssueTracker } from "./tracker.ts";
 import type { Command, PoolConfig } from "./types.ts";
 
@@ -43,14 +43,20 @@ export function createServicesFactory(now: () => number = Date.now): ServicesFac
         env,
         run: base,
         repo: config.repo,
-        // Some ambient tokens cannot read /user. The actor verifies reporterId and counts as a
-        // trusted commenter (so the pool finds its own markers) when trustedAuthors is set.
         resolveActor: config.worker.autoRecover === true || config.reporterId !== undefined || (config.trustedAuthors?.length ?? 0) > 0,
       });
+      // Some ambient installations cannot read /user. Keep their existing
+      // dispatch path, but never offer automatic continuation without proof.
+      const actor = auth.actor ?? await resolveAmbientActor(base).catch(() => null);
       const run = withGitHubAuth(base, auth.env);
       const expires = auth.expiresAt === undefined ? Number.NaN : Date.parse(auth.expiresAt);
       if (Number.isFinite(expires)) entry.until = expires - refreshMarginMs;
-      return { run, actor: auth.actor, tracker: createIssueTracker({ config, run, actor: auth.actor }) };
+      const tracker = createIssueTracker({ config, run, actor });
+      if (actor) return { run, actor, tracker };
+      // A transient /user failure must not disable verification for the TTL.
+      if (cache.get(config) === entry) cache.delete(config);
+      const { workerClaimBoundary, workerClaimEvent, ...unverified } = tracker;
+      return { run, actor, tracker: unverified };
     })();
     cache.set(config, entry);
     entry.services.catch(() => {
