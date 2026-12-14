@@ -1574,3 +1574,49 @@ test("closure during a worker decision releases only the original claim and neve
   expect(result.journal.filter(e => e.kind === "agent")).toHaveLength(1);
   expect(item.claimed).toBe(false);
 });
+
+test("resuming an answered decision rechecks cooldown and host pressure without another question", async () => {
+  let memory = 64000;
+  const item = issue(1);
+  const { t3 } = setup(baseConfig({ admission: { minLaunchGapSeconds: 0 } }), new FakeTracker([item]),
+    { ...roomyHost, memoryMiB: async () => memory });
+  const key = "issue-pool/cooldown/acme/app/default";
+  const first = await t3.execute("acme-worker", payload(1), {
+    agents: { work: () => ({ status: "needs-human", summary: "Scope?", pullRequests: [] }) },
+    asks: { get "decision/1/answer"() {
+      t3.store.set(key, Number.MAX_SAFE_INTEGER);
+      return { choice: "Send my written answer", reason: "CSV", answeredBySession: "app" };
+    } },
+  });
+  expect(first.outcome).toBe("paused");
+  expect(first.steps).toContain("decision/1/admission/0");
+  t3.store.delete(key);
+  memory = 512;
+  const busy = await t3.execute("acme-worker", payload(1), {}, first);
+  expect(busy.outcome).toBe("paused");
+  expect(agentCall(busy.journal, "decision/1/work")).toBeUndefined();
+  memory = 64000;
+  const resumed = await t3.execute("acme-worker", payload(1), { agents: { "decision/1/work": () => {
+    Object.assign(item, { state: "closed" });
+    return workDone.agents.work();
+  } } }, busy);
+  expect(resumed.outcome).toBe("completed");
+  expect(agentCall(resumed.journal, "decision/1/work")?.options.brief).toContain('"answer":"CSV"');
+  expect(resumed.journal.filter(e => e.kind === "ask")).toHaveLength(1);
+});
+
+test("answers stay recorded without relaunching when claim or PR ownership cannot be verified", async () => {
+  for (const pulls of [[], ["https://github.com/acme/other/pull/42"], ["https://github.com/acme/app/pull/1", "https://github.com/acme/app/pull/2"]]) {
+    const tracker = new FakeTracker([issue(1)]);
+    if (!pulls.length) withoutHistory(tracker);
+    const { t3 } = setup(baseConfig(), tracker);
+    const result = await t3.execute("acme-worker", payload(1), {
+      agents: { work: () => ({ status: "needs-human", summary: "Choose scope", pullRequests: pulls }) },
+      asks: { "decision/1/answer": { choice: "Send my written answer", reason: "CSV", answeredBySession: "app" } },
+    });
+    expect(result.reason).toContain("answer recorded");
+    expect(result.journal.find(e => e.kind === "ask")?.options.data.body).toContain("manual follow-up");
+    expect(result.journal.filter(e => e.kind === "agent")).toHaveLength(1);
+    expect(tracker.issues[0]?.claimed).toBe(true);
+  }
+});

@@ -313,7 +313,7 @@ export function registerPoolWorkflows(globals, config, options) {
      * Host admission: checks, then durable sleeps between up to `maxRetries`
      * re-checks. Returns the last decision; the caller stops when not admitted.
      */
-    const admit = (runId, prefix = "") => Effect.gen(function* () {
+    const admit = (runId, prefix = "", reservation) => Effect.gen(function* () {
         if (limits === null) {
             return { admitted: true, reasons: [], memoryMiB: 0, loadPercent: 0, diskMiB: 0 };
         }
@@ -321,7 +321,7 @@ export function registerPoolWorkflows(globals, config, options) {
         for (let attempt = 0; attempt <= limits.maxRetries; attempt++) {
             if (attempt > 0)
                 yield* sleep(`${prefix}admission-wait/${attempt}`, limits.retryDelay);
-            decision = (yield* step(`${prefix}admission/${attempt}`, { returns: Admission }, admitOnce(limits, `${runId}/${prefix}${attempt}`)));
+            decision = (yield* step(`${prefix}admission/${attempt}`, { returns: Admission }, admitOnce(limits, reservation ?? `${runId}/${prefix}${attempt}`)));
             if (decision.admitted)
                 break;
         }
@@ -543,35 +543,30 @@ export function registerPoolWorkflows(globals, config, options) {
                 brief = `Resume ${config.repo}#${issue.number} in this checkout after a technical failure. Verify ownership and inspect existing work, PRs and active checks first. Stop for human follow-up if anything is ambiguous, cancelled or needs permission. Never duplicate a PR, a running job or another owner's work. Fetch origin/${baseBranch}, rebase if needed, fix failures, repeat checks and independent review, then follow the original instructions through completion.`;
             }
             const resumed = yield* within(agentPool, { limit: maxWorkers }, Effect.gen(function* () {
-                const admission = (yield* admit(run.id, prefix));
-                if (decision) {
-                    // Keep the journaled answer if admission or ownership is blocked.
-                    // A paused step rechecks live state on resume without asking again.
-                    yield* step(`${prefix}resume`, { returns: S.Null, retry }, Effect.gen(function* () {
-                        if (yield* cooling(config.worker))
-                            return yield* Effect.fail(new Error("worker provider cooling down"));
-                        if ((yield* verifiedClaim(issue, run.id, pulls[0] ?? null)) !== claim) {
-                            return yield* Effect.fail(new Error("Worker decision saved. Verify issue eligibility, ownership and PRs before resuming."));
-                        }
-                        if (!admission.admitted && limits !== null) {
-                            const check = yield* admitOnce(limits, `${run.id}/${prefix}resume`);
-                            if (!check.admitted)
-                                return yield* Effect.fail(new Error(check.reasons.join(", ")));
-                        }
-                        return null;
-                    }));
-                }
-                else {
-                    if (!admission.admitted)
-                        return null;
-                    const safe = yield* step(`${prefix}availability`, { returns: S.Boolean, retry }, Effect.gen(function* () {
-                        if (yield* cooling(config.worker))
-                            return false;
-                        return (yield* verifiedClaim(issue, run.id, pulls[0] ?? null)) === claim;
-                    }));
-                    if (!safe)
-                        return null;
-                }
+                // One launch reservation spans admission and the final live check.
+                // Replaying a successful admission must not bypass today's host limits.
+                const token = `${run.id}/${prefix}resume`;
+                const admission = (yield* admit(run.id, prefix, token));
+                if (!decision && !admission.admitted)
+                    return null;
+                const safe = yield* step(`${prefix}availability`, { returns: S.Boolean, retry }, Effect.gen(function* () {
+                    const refuse = (reason) => decision
+                        ? Effect.fail(new Error(`Worker decision saved. ${reason}`))
+                        : Effect.succeed(false);
+                    if (yield* cooling(config.worker))
+                        return yield* refuse("Worker provider cooling down.");
+                    if ((yield* verifiedClaim(issue, run.id, pulls[0] ?? null)) !== claim) {
+                        return yield* refuse("Verify issue eligibility, ownership and PRs before resuming.");
+                    }
+                    if (decision && limits !== null) {
+                        const check = yield* admitOnce(limits, token);
+                        if (!check.admitted)
+                            return yield* refuse(check.reasons.join(", "));
+                    }
+                    return true;
+                }));
+                if (!safe)
+                    return null;
                 const next = yield* agent.try(`${prefix}work`, {
                     thread: result.thread,
                     brief: `${brief}\n\n${guide}`,

@@ -1,6 +1,6 @@
 import { createCommandRunner, poolEnvironment } from "./command.ts";
 import { createIssueTracker } from "./github.ts";
-import { type GitHubActor, resolveGitHubAuth, withGitHubAuth } from "./github-auth.ts";
+import { type GitHubActor, resolveAmbientActor, resolveGitHubAuth, withGitHubAuth } from "./github-auth.ts";
 import type { IssueTracker } from "./tracker.ts";
 import type { Command, PoolConfig } from "./types.ts";
 
@@ -43,14 +43,18 @@ export function createServicesFactory(now: () => number = Date.now): ServicesFac
         env,
         run: base,
         repo: config.repo,
-        // A human answer can continue a worker even when technical retries
-        // are off. Pin its claim to the authenticated actor in either case.
-        resolveActor: true,
+        resolveActor: config.worker.autoRecover === true || config.reporterId !== undefined || (config.trustedAuthors?.length ?? 0) > 0,
       });
+      // Some ambient installations cannot read /user. Keep their existing
+      // dispatch path, but never offer automatic continuation without proof.
+      const actor = auth.actor ?? await resolveAmbientActor(base).catch(() => null);
       const run = withGitHubAuth(base, auth.env);
       const expires = auth.expiresAt === undefined ? Number.NaN : Date.parse(auth.expiresAt);
       if (Number.isFinite(expires)) entry.until = expires - refreshMarginMs;
-      return { run, actor: auth.actor, tracker: createIssueTracker({ config, run, actor: auth.actor }) };
+      const tracker = createIssueTracker({ config, run, actor });
+      if (actor) return { run, actor, tracker };
+      const { workerClaimBoundary, workerClaimEvent, ...unverified } = tracker;
+      return { run, actor, tracker: unverified };
     })();
     cache.set(config, entry);
     entry.services.catch(() => {

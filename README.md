@@ -48,7 +48,7 @@ When the worker needs a decision, it submits `needs-human` immediately. Include 
 
 A `worker-decision` question offers the worker's choices, a written answer through the Reason field, and a pause that retains ownership. A summary-only report still supports a written answer. The wait releases capacity. Only a choice stamped by the T3 app can continue the original thread. The answer and note stay in T3. The workflow rechecks admission, current enrollment, competing work, PRs and the original claim. An unsafe gate pauses with the answer saved. Withdrawal or an unverified response never authorizes work. A custom tracker without claim history, a missing thread, or multiple or cross-repository PRs require manual follow-up. The prompt says when the answer can only be recorded.
 
-This path is independent of automatic technical retries. The stock GitHub tracker needs a resolvable actor and readable label history. Custom clients should render `request.data.body`, `choices` and `choiceDetails`, honor `requireReason` and answer through the authenticated app. Use `data.ipd` for the worker thread and issue binding.
+This path is independent of automatic technical retries. With a known GitHub identity, v5 verifies claim history even when automatic technical retries are off. A replaced claim pauses the worker instead of being reacquired. Ambient tokens without access to `/user` can still dispatch without automatic continuation when no configured identity, trusted author list or automatic recovery requires that lookup. Custom clients should render `request.data.body`, `choices` and `choiceDetails`, honor `requireReason` and answer through the authenticated app. Use `data.ipd` for the worker thread and issue binding.
 
 ### Upgrading and recovering old questions
 

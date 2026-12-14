@@ -424,3 +424,28 @@ describe("GitHub App settings and helpers", () => {
     expect(source).not.toContain("Bun.spawn");
   });
 });
+
+test("ambient tokens without /user can still dispatch unless identity is required", async () => {
+  const { createServicesFactory } = await import("../src/runtime.ts");
+  const dir = makeTempDir();
+  writeFileSync(join(dir, "gh"), `#!/bin/sh
+case "$*" in
+  *" user") exit 1 ;;
+  *"repos/acme/app") echo '{"id":7,"full_name":"acme/app","owner":{"id":3}}' ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o700 });
+  const config = {
+    repo: "acme/app", labels: ["planned"], extraPath: [dir], workflow: { name: "test" },
+    worker: { title: () => "worker", brief: () => "work" },
+  };
+  const services = createServicesFactory();
+  const { tracker, actor } = await services(config);
+  expect(actor).toBeNull();
+  expect(tracker.workerClaimBoundary).toBeUndefined();
+  expect(tracker.workerClaimEvent).toBeUndefined();
+  expect((await tracker.resolveRepository()).id).toBe(7);
+  for (const strict of [{ trustedAuthors: [7] }, { reporterId: 7 }, { worker: { ...config.worker, autoRecover: true } }]) {
+    await expect(services({ ...config, ...strict })).rejects.toThrow();
+  }
+});
