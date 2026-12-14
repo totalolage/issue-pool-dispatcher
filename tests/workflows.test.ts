@@ -107,6 +107,13 @@ class FakeTracker implements IssueTracker {
   }
 }
 
+// A legacy integration without a claim history API can dispatch but cannot
+// safely continue a worker after an answer.
+function withoutHistory(tracker: FakeTracker) {
+  Object.assign(tracker, { workerClaimBoundary: undefined, workerClaimEvent: undefined });
+  return tracker;
+}
+
 const roomyHost: HostProbe = {
   memoryMiB: async () => 64_000,
   loadPercent: async () => 10,
@@ -281,6 +288,7 @@ test("reopening during paused label cleanup", async () => {
 test("keep claimed after closure is reversed during removal", async () => {
   const item = issue(1, { labels: ["issue-pool"] });
   const { t3, tracker } = tracked([item]);
+  withoutHistory(tracker);
   const remove = tracker.removeLabel;
   tracker.removeLabel = async (n, label) => {
     await remove(n, label);
@@ -426,21 +434,21 @@ describe("registration", () => {
     const { t3, registered } = setup();
     expect(registered.names).toEqual({ intake: "acme-intake", approval: "acme-approval", worker: "acme-worker" });
     const intake = t3.definitions.get("acme-intake")?.options;
-    expect(intake.version).toBe(4);
+    expect(intake.version).toBe(5);
     expect(intake.concurrency).toBe(1);
     expect(intake.triggers).toEqual([{ every: "5 minutes" }]);
     expect(t3.definitions.get("acme-approval")?.options.asks).toEqual({ approval: "Issue approval required", "approval-recovery": "Approval automation needs attention" });
-    expect(t3.definitions.get("acme-worker")?.options.version).toBe(4);
+    expect(t3.definitions.get("acme-worker")?.options.version).toBe(5);
   });
 
   test("honours schedule and version, and skips approval when not configured", () => {
     const { t3, registered } = setup(
-      baseConfig({ approval: undefined, workflow: { name: "acme", schedule: "30 minutes", version: 4 } }),
+      baseConfig({ approval: undefined, workflow: { name: "acme", schedule: "30 minutes", version: 5 } }),
     );
     expect(registered.approval).toBeNull();
     expect([...t3.definitions.keys()].sort()).toEqual(["acme-intake", "acme-worker"]);
     expect(t3.definitions.get("acme-intake")?.options.triggers).toEqual([{ every: "30 minutes" }]);
-    expect(t3.definitions.get("acme-worker")?.options.version).toBe(4);
+    expect(t3.definitions.get("acme-worker")?.options.version).toBe(5);
   });
 
   test("rejects invalid configs and relative project roots", () => {
@@ -449,7 +457,7 @@ describe("registration", () => {
       "collector name dup is used twice",
     );
     expect(() => validatePoolConfig(baseConfig({ workflow: { name: "Bad Name" } }))).toThrow("workflow.name");
-    for (const version of [1, 2]) {
+    for (const version of [1, 2, 3, 4]) {
       expect(() => validatePoolConfig(baseConfig({ workflow: { name: "acme", version } }))).toThrow("workflow.version");
     }
     for (const maxDispatchesPerRound of [0, -1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
@@ -492,7 +500,7 @@ describe("worker", () => {
   });
 
   test("admits, re-checks, claims and launches an isolated worktree agent inside the pool", async () => {
-    const { t3, tracker } = setup(baseConfig(), new FakeTracker([issue(12, { state: "closed" })]));
+    const { t3, tracker } = setup(baseConfig(), withoutHistory(new FakeTracker([issue(12, { state: "closed" })])));
     const result = await t3.execute("acme-worker", payload(12), workDone);
     expect(result.outcome).toBe("completed");
     expect(result.steps).toEqual(["repository", "admission/0", "availability", "claim-label", "claim", "release-closed"]);
@@ -534,7 +542,7 @@ describe("worker", () => {
   });
 
   test("skips the host guard with admission: false but keeps the pool limit", async () => {
-    const { t3 } = setup(baseConfig({ admission: false }), new FakeTracker([issue(12, { state: "closed" })]));
+    const { t3 } = setup(baseConfig({ admission: false }), withoutHistory(new FakeTracker([issue(12, { state: "closed" })])));
     const result = await t3.execute("acme-worker", payload(12), workDone);
     expect(result.outcome).toBe("completed");
     expect(result.steps).not.toContain("admission/0");
@@ -1150,7 +1158,7 @@ describe("capacity, outages and rechecks", () => {
   const human = verdict({ classification: "human-required", outcome: "human-required" });
 
   test("a host-wide launch gap holds back a second agent until the first shows in host readings", async () => {
-    const closed = new FakeTracker([issue(1, { state: "closed" }), issue(2, { state: "closed" })]);
+    const closed = withoutHistory(new FakeTracker([issue(1, { state: "closed" }), issue(2, { state: "closed" })]));
     const { t3, tracker } = setup(baseConfig(), closed);
     expect((await t3.execute("acme-worker", payload(1), workDone)).outcome).toBe("completed");
     const second = await t3.execute("acme-worker", payload(2), workDone);
@@ -1451,4 +1459,118 @@ describe("automatic worker recovery", () => {
       detail: "sleep worker-backoff/1", payload: payload(1) });
     expect((await t3.execute("acme-intake", tick)).steps).toContain("start/worker/2");
   });
+});
+
+describe("worker decisions in Workflows → Needs you", () => {
+  const request = () => ({
+    status: "needs-human", question: "Which formats should the export support?",
+    choices: ["CSV only", "CSV and JSON"], recommendation: "CSV only for the first release",
+    summary: "Both formats can use the existing export service.", pullRequests: [],
+  });
+  const answer = { choice: "CSV only", answeredBySession: "app", reason: "Keep it small" };
+  const fixture = () => setup(baseConfig({ admission: { maxWorkers: 1, minLaunchGapSeconds: 0 } }),
+    new FakeTracker([issue(1), issue(2)]));
+
+  test("asks the actual question outside the pool and resumes the same thread once, even without automatic recovery", async () => {
+    const { t3, tracker } = fixture();
+    let continuations = 0;
+    const result = await t3.execute("acme-worker", payload(1), {
+      agents: { work: request, "decision/1/work": () => {
+        continuations++;
+        Object.assign(tracker.issues[0]!, { state: "closed" });
+        return workDone.agents.work();
+      } },
+      asks: { "decision/1/answer": answer },
+    });
+    expect(result.outcome).toBe("completed");
+    const asks = result.journal.filter(e => e.kind === "ask");
+    expect(asks).toHaveLength(1);
+    const prompt = asks[0]?.options;
+    expect(prompt.kind).toBe("worker-decision");
+    expect(prompt.title).toContain(request().question);
+    expect(prompt.data.body).toContain(request().recommendation);
+    expect(prompt.data.body).toContain(request().summary);
+    expect(prompt.data.ipd.threadId).toBe(`thread-${result.id}-work`);
+    expect(prompt.choices).toEqual([...request().choices, { value: "Send my written answer", requireReason: true }, "Pause and keep ownership"]);
+    const resumed = agentCall(result.journal, "decision/1/work")?.options;
+    expect(resumed.thread.threadId).toBe(prompt.data.ipd.threadId);
+    expect(resumed.workspace).toBeUndefined();
+    expect(resumed.brief).toContain('"answer":"CSV only"');
+    expect(resumed.brief).toContain("Keep it small");
+    expect(tracker.issues[0]?.claimed).toBe(false);
+    expect(tracker.comments).toHaveLength(0);
+    const replay = await t3.execute("acme-worker", payload(1), {}, result);
+    expect(replay.outcome).toBe("completed");
+    expect(continuations).toBe(1);
+  });
+
+  test("a legacy summary accepts a written answer and a follow-up has its own journal key", async () => {
+    const { t3 } = fixture();
+    const result = await t3.execute("acme-worker", payload(1), {
+      agents: {
+        work: () => ({ status: "needs-human", summary: "Choose an export format", pullRequests: [] }),
+        "decision/1/work": request,
+      },
+      asks: {
+        "decision/1/answer": { ...answer, choice: "Send my written answer", reason: "Text files" },
+        "decision/2/answer": { ...answer, choice: "Pause and keep ownership" },
+      },
+    });
+    const questions = result.journal.filter(e => e.kind === "ask");
+    expect(questions.map(e => e.name)).toEqual(["decision/1/answer", "decision/2/answer"]);
+    expect(questions[0]?.options.title).toContain("Choose an export format");
+    expect(agentCall(result.journal, "decision/1/work")?.options.brief).toContain("Text files");
+    expect(agentCall(result.journal, "decision/2/work")).toBeUndefined();
+  });
+
+  test("withdrawal, forged answers, invalid choices and missing required text cannot release or continue", async () => {
+    for (const response of [null, { choice: "CSV only" }, { ...answer, choice: "requeue" },
+      { ...answer, choice: "Send my written answer", reason: " " }, { ...answer, choice: "Pause and keep ownership" }]) {
+      const { t3, tracker } = fixture();
+      const result = await t3.execute("acme-worker", payload(1), {
+        agents: { work: request }, asks: { "decision/1/answer": response },
+      });
+      expect(result.outcome).toBe("stopped");
+      expect(result.journal.filter(e => e.kind === "agent")).toHaveLength(1);
+      expect(tracker.issues[0]?.claimed).toBe(true);
+    }
+  });
+
+  test("a changed claim or new owner blocks continuation after an answer", async () => {
+    for (const replaced of [false, true]) {
+      const { t3, tracker } = fixture();
+      const result = await t3.execute("acme-worker", payload(1), {
+        agents: { work: request }, asks: { get "decision/1/answer"() {
+          if (replaced) tracker.workerClaimEvent = async () => 82;
+          else tracker.unavailable.set(1, "assigned");
+          return answer;
+        } },
+      });
+      expect(result.outcome).toBe("paused");
+      expect(result.journal.filter(e => e.kind === "agent")).toHaveLength(1);
+      expect(tracker.calls).not.toContain("remove 1 pool:claimed");
+    }
+  });
+
+  test("pending decision keeps its issue but gives another worker the slot", async () => {
+    const { t3 } = fixture();
+    t3.registry.push({ id: "waiting", workflow: "acme-worker", key: "issue/1/worker/x/", status: "waiting", kind: "worker-decision", payload: {} });
+    await t3.execute("acme-intake", tick);
+    expect(t3.registry.map(r => r.key.split("/")[1])).toEqual(["1", "2"]);
+  });
+});
+
+test("closure during a worker decision releases only the original claim and never relaunches", async () => {
+  const item = issue(37);
+  const { t3 } = setup(baseConfig(), new FakeTracker([item]));
+  const result = await t3.execute("acme-worker", payload(37), {
+    agents: { work: () => ({ status: "needs-human", summary: "Which scope?", pullRequests: [] }) },
+    asks: { get "decision/1/answer"() {
+      Object.assign(item, { state: "closed", closedAt: "2026-12-14T11:00:00Z" });
+      return { choice: "Send my written answer", reason: "Skip it", answeredBySession: "app" };
+    } },
+  });
+  expect(result.reason).toBe("issue closed while awaiting the worker decision");
+  expect(result.journal.filter(e => e.kind === "agent")).toHaveLength(1);
+  expect(item.claimed).toBe(false);
 });

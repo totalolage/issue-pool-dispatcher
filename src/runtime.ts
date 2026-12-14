@@ -43,9 +43,9 @@ export function createServicesFactory(now: () => number = Date.now): ServicesFac
         env,
         run: base,
         repo: config.repo,
-        // Some ambient tokens cannot read /user. The actor verifies reporterId and counts as a
-        // trusted commenter (so the pool finds its own markers) when trustedAuthors is set.
-        resolveActor: config.worker.autoRecover === true || config.reporterId !== undefined || (config.trustedAuthors?.length ?? 0) > 0,
+        // A human answer can continue a worker even when technical retries
+        // are off. Pin its claim to the authenticated actor in either case.
+        resolveActor: true,
       });
       const run = withGitHubAuth(base, auth.env);
       const expires = auth.expiresAt === undefined ? Number.NaN : Date.parse(auth.expiresAt);
