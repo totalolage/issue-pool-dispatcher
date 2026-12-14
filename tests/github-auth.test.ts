@@ -449,3 +449,28 @@ esac
     await expect(services({ ...config, ...strict })).rejects.toThrow();
   }
 });
+
+test("a failed optional identity lookup is retried and only verified services are cached", async () => {
+  const { createServicesFactory } = await import("../src/runtime.ts");
+  const dir = makeTempDir();
+  const marker = join(dir, "attempted");
+  writeFileSync(join(dir, "gh"), `#!/bin/sh
+case "$*" in
+  *" user")
+    if [ ! -f "${marker}" ]; then touch "${marker}"; exit 1; fi
+    echo '{"id":9,"login":"bot","type":"User"}' ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o700 });
+  const config = {
+    repo: "acme/app", labels: ["planned"], extraPath: [dir], workflow: { name: "test" },
+    worker: { title: () => "worker", brief: () => "work" },
+  };
+  const services = createServicesFactory(() => 0);
+  expect((await services(config)).actor).toBeNull();
+  const verified = await services(config);
+  expect(verified.actor?.id).toBe(9);
+  expect(verified.tracker.workerClaimBoundary).toBeFunction();
+  expect(verified.tracker.workerClaimEvent).toBeFunction();
+  expect(await services(config)).toBe(verified);
+});

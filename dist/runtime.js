@@ -37,6 +37,9 @@ export function createServicesFactory(now = Date.now) {
             const tracker = createIssueTracker({ config, run, actor });
             if (actor)
                 return { run, actor, tracker };
+            // A transient /user failure must not disable verification for the TTL.
+            if (cache.get(config) === entry)
+                cache.delete(config);
             const { workerClaimBoundary, workerClaimEvent, ...unverified } = tracker;
             return { run, actor, tracker: unverified };
         })();

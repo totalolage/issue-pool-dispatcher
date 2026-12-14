@@ -353,6 +353,11 @@ export function registerPoolWorkflows(
       }
     });
 
+  function claimEvent(tracker: PoolServices["tracker"], number: number, boundary?: number) {
+    if (!tracker.workerClaimEvent) throw new Error("Cannot verify worker claim: GitHub identity or claim history unavailable");
+    return tracker.workerClaimEvent(number, boundary);
+  }
+
   const verifyRepository = () =>
     withServices(async ({ tracker }) => {
       const repo = await tracker.resolveRepository();
@@ -459,7 +464,7 @@ export function registerPoolWorkflows(
       const issue: PoolIssue = yield* read();
       if (issue.state === "open" && whenOpen === "wait") return false;
       if (claim != null && (issue.claimed || whenOpen === "keep") &&
-          (!issue.claimed || (yield* withServices(async ({ tracker }) => tracker.workerClaimEvent?.(number))) !== claim)) {
+          (!issue.claimed || (yield* withServices(({ tracker }) => claimEvent(tracker, number))) !== claim)) {
         return yield* Effect.fail(new Error("worker claim changed; verify ownership before resuming"));
       }
       const beforeState = issue.state;
@@ -554,7 +559,8 @@ export function registerPoolWorkflows(
                   if (!candidate) return yield* Effect.fail(new Error("Worker group no longer eligible"));
                   return yield* withServices(async ({ tracker }) => {
                     const live = await tracker.isAvailable(issue.number, "worker", sourceEnrollment(candidate));
-                    if (!live.available || await tracker.workerClaimBoundary?.(issue.number) !== boundary) {
+                    if (!tracker.workerClaimBoundary) throw new Error("Missing claim history support");
+                    if (!live.available || await tracker.workerClaimBoundary(issue.number) !== boundary) {
                       throw new Error("Worker eligibility or claim history changed before acquisition");
                     }
                     await tracker.addLabel(issue.number, labels.claim);
@@ -1307,7 +1313,7 @@ export function registerPoolWorkflows(
           ...sourceEnrollment(candidate), resume: { pullRequest },
         });
         if (!live.available) return null;
-        return await tracker.workerClaimEvent?.(number, boundary) ?? null;
+        return claimEvent(tracker, number, boundary);
       });
     });
   }

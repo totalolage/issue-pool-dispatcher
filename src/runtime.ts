@@ -53,6 +53,8 @@ export function createServicesFactory(now: () => number = Date.now): ServicesFac
       if (Number.isFinite(expires)) entry.until = expires - refreshMarginMs;
       const tracker = createIssueTracker({ config, run, actor });
       if (actor) return { run, actor, tracker };
+      // A transient /user failure must not disable verification for the TTL.
+      if (cache.get(config) === entry) cache.delete(config);
       const { workerClaimBoundary, workerClaimEvent, ...unverified } = tracker;
       return { run, actor, tracker: unverified };
     })();
