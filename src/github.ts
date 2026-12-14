@@ -487,6 +487,23 @@ export function createIssueTracker(options: {
     return issue.nodes.some((pr) => pr.state === "MERGED");
   }
 
+  async function pullRequestState(number: number): Promise<"open" | "merged" | "closed"> {
+    const message = "Unexpected GitHub pull request response";
+    if (!isInt(number) || number < 1) throw new PoolError("Pull request number must be a positive integer");
+    const pull = decode(await api(run, [`${base()}/pulls/${number}`]), isRecord, message);
+    const url = pull["html_url"];
+    if (!isString(url) || url.toLowerCase() !== `https://github.com/${repoSlug()}/pull/${number}`.toLowerCase() ||
+        pull["number"] !== number) throw new PoolError(message);
+    const mergedAt = pull["merged_at"];
+    const merged = pull["merged"];
+    if (!isNullOr(isString)(mergedAt) || (merged !== undefined && merged !== (mergedAt !== null))) {
+      throw new PoolError(message);
+    }
+    if (pull["state"] === "open" && mergedAt === null) return "open";
+    if (pull["state"] === "closed") return mergedAt === null ? "closed" : "merged";
+    throw new PoolError(message);
+  }
+
   async function suppressesRecurrence(number: number): Promise<boolean> {
     const comments = await trustedComments(number, false);
     return comments.some(({ body }) => suppressionMarkers.some((marker) => (body ?? "").includes(marker)));
@@ -521,6 +538,7 @@ export function createIssueTracker(options: {
     createIssue,
     findIssueWithMarkers,
     hasClosedWork,
+    pullRequestState,
     suppressesRecurrence,
   };
 }

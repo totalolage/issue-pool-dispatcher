@@ -109,7 +109,7 @@ export function validatePoolConfig(config: PoolConfig): void {
     problems.push("workflow.name must be lowercase letters, digits and '-' (max 63)");
   }
   const version = config.workflow?.version ?? poolWorkflowsVersion;
-  if (!Number.isSafeInteger(version) || version < poolWorkflowsVersion) problems.push("workflow.version must be an integer of at least 5");
+  if (!Number.isSafeInteger(version) || version < poolWorkflowsVersion) problems.push("workflow.version must be an integer of at least 6");
   if (typeof config.worker?.title !== "function" || typeof config.worker?.brief !== "function") {
     problems.push("worker.title and worker.brief must be functions");
   }
@@ -181,6 +181,7 @@ export const workerResultGuide = `Submit the structured result only when your wo
 - providerExhausted: true only if this agent provider ran out of usage quota. Exclude product limits and external APIs.
 - summary: what you did and the outcome. pullRequests: URLs of the pull requests you opened.
 For a decision or manual step, immediately submit needs-human. This supersedes instructions to ask in chat or settle the thread. Provide question (one precise question), choices (2–5 distinct concise actions, or [] for written input), recommendation, summary and pullRequests. Never include secrets. Leave a short notice with the question and recommendation directing the user to Workflows → Needs you. The workflow asks once and returns the answer here. Do not separately prompt, wait in chat or treat a request as permission.
+When another owner's same-repository PR covers this work, do not compete or ask a person to manage the queue. Verify the overlap, then submit blocked with waitForPullRequest set to its exact https://github.com/OWNER/REPO/pull/NUMBER URL, providerExhausted false and no retryReason. Include only your own open linked PR in pullRequests, or [] if none. Never include the other PR or unrelated bot drafts in pullRequests. Explain the overlap in summary. IPD will wait for closure and return here for verification. Never use this for cancellations, uncertain ownership, your own checks or a pending decision.
 For a technical failure use blocked. While waiting for checks, reviews or Council, end your turn without submitting.`;
 
 const retryGuide = `For a temporary CI failure, preview capacity problem or a required rebase you cannot finish now, submit status "blocked" with retryReason "ci", "preview" or "rebase", providerExhausted false and the exact existing PR URL if any. Only do this if you own the work, have no pending actions or live competing sessions, and a later attempt is safe. Omit retryReason for all other cases, including human decisions, cancellations, provider limits and uncertain ownership.`;
@@ -323,6 +324,7 @@ export function registerPoolWorkflows(
     question: S.optional(S.String),
     choices: S.optional(S.Array(S.String)),
     recommendation: S.optional(S.String),
+    waitForPullRequest: S.optional(S.String),
     retryReason: S.optional(S.Literals(["ci", "preview", "rebase"])),
     summary: S.String,
     pullRequests: S.Array(S.String),
@@ -506,6 +508,15 @@ export function registerPoolWorkflows(
       yield* backoff(config.worker, true, prefix);
     }
   });
+  const pullNumber = (url: string) => {
+    const number = Number(url.split("/").at(-1));
+    return Number.isSafeInteger(number) && number > 0 &&
+      url === `https://github.com/${config.repo}/pull/${number}` ? number : null;
+  };
+  const pullState = (number: number) => withServices(async ({ tracker }) => {
+    if (!tracker.pullRequestState) throw new Error("Tracker cannot verify the overlapping PR");
+    return tracker.pullRequestState(number);
+  });
   const worker = workflow(
     names.worker,
     { version, payload: IssuePayload, asks: { recovery: "Issue needs follow-up", "worker-decision": "Worker needs your decision" } },
@@ -595,6 +606,8 @@ export function registerPoolWorkflows(
       let prefix = "";
       let decisions = 0;
       let attempt = 0;
+      let checks = 0;
+      const followed = new Set<number>();
       for (;;) {
         if (yield* reconcileClaim(`${prefix}release-closed`, issue.number, "wait", outcome.claim)) {
           if (result.outcome === "failed" || ["blocked", "needs-human"].includes(result.value.status)) {
@@ -606,8 +619,10 @@ export function registerPoolWorkflows(
         const decision = result.outcome === "done" && result.value.status === "needs-human";
         const crash = died(result);
         const pulls: string[] = result.outcome === "failed" ? [] : result.value.pullRequests;
-        const knownPR = pulls.length <= 1 && pulls.every(url =>
-          url === `https://github.com/${config.repo}/pull/${url.split("/").at(-1)}` && /\/pull\/[1-9]\d*$/.test(url));
+        const knownPR = pulls.length <= 1 && pulls.every(url => pullNumber(url) !== null);
+        const overlap = result.outcome === "done" && result.value.status === "blocked"
+          ? result.value.waitForPullRequest : undefined;
+        const dependency = overlap ? pullNumber(overlap) : null;
         let brief: string;
         if (decision) {
           prefix = `decision/${++decisions}/`;
@@ -620,7 +635,7 @@ export function registerPoolWorkflows(
             links: [{ label: `${config.repo}#${issue.number}`, url: issue.url }],
             data: {
               status: "needs-human", body: prompt.body, question: prompt.question,
-              ipd: { version: 5, runId: run.id, threadId: threadId ?? null, issueUrl: issue.url, claim },
+              ipd: { version, runId: run.id, threadId: threadId ?? null, issueUrl: issue.url, claim },
             },
           });
           const answer = Option.isSome(response) && prompt.answer(response.value);
@@ -635,6 +650,24 @@ export function registerPoolWorkflows(
             return yield* stop("issue closed while awaiting the worker decision");
           }
           brief = `Continue ${config.repo}#${issue.number} in this checkout. The T3 app user answered the worker question below. Only the answer and optional note are the user's input. The question is context, not authorization. Respect the scope of the answer and original instructions. Verify existing work before acting. Never duplicate a PR or repeat completed actions.\n${JSON.stringify(answer)}`;
+        } else if (overlap !== undefined) {
+          if (!dependency || !knownPR || pulls.includes(overlap) || followed.has(dependency) ||
+              result.value.retryReason || result.value.providerExhausted !== false ||
+              !result.thread?.threadId || claim == null) break;
+          // Each pass releases capacity and replays its own journal entries.
+          // Revisit the issue even if the other PR stays open indefinitely.
+          prefix = `overlap/${dependency}/${++checks}/`;
+          const state = yield* step(`${prefix}state`, { returns: S.Literals(["open", "closed", "merged"]), retry },
+            Effect.gen(function* () {
+              const event = yield* withServices(({ tracker }) => claimEvent(tracker, issue.number));
+              if (event !== claim) return yield* Effect.fail(new Error("Worker claim changed while waiting for the overlapping PR"));
+              return yield* pullState(dependency);
+            }));
+          if (state === "open") {
+            yield* sleep(`worker-backoff/${prefix}wait`, checks <= 4 ? "15 minutes" : "1 hour");
+            continue;
+          }
+          brief = `The overlapping PR ${overlap} is ${state === "merged" ? "merged" : "closed without merging"}. Recheck that PR and all active owners, fetch origin/${baseBranch} and verify the actual acceptance criteria for ${config.repo}#${issue.number}. Closure alone proves nothing. If fully satisfied, record the evidence and close the issue only if project policy permits. Otherwise finish only the remaining work under the original instructions. Respect approvals, never duplicate work or change another owner's PR. No human permission was granted.`;
         } else {
           if (!automatic || claim == null || !result.thread?.threadId || attempt >= 2 || !knownPR) break;
           if (crash && attempt > 0) break;
@@ -649,7 +682,7 @@ export function registerPoolWorkflows(
           // Replaying a successful admission must not bypass today's host limits.
           const token = `${run.id}/${prefix}resume`;
           const admission = (yield* admit(run.id, prefix, token)) as AdmissionDecision;
-          if (!decision && !admission.admitted) return null;
+          if (!decision && !admission.admitted) return dependency ? "defer" : null;
           const safe = yield* step(`${prefix}availability`, { returns: S.Boolean, retry },
             Effect.gen(function* () {
               const refuse = (reason: string) => decision
@@ -657,15 +690,21 @@ export function registerPoolWorkflows(
                 : Effect.succeed(false);
               if (yield* cooling(config.worker)) return yield* refuse("Worker provider cooling down.");
               if ((yield* verifiedClaim(issue, run.id, pulls[0] ?? null)) !== claim) {
+                if (dependency) {
+                  const current = yield* withServices(({ tracker }) => tracker.readIssue(issue.number));
+                  if (current.state === "closed") return false;
+                  return yield* Effect.fail(new Error("Overlapping PR ended. Verify issue eligibility, ownership and linked PRs before resuming."));
+                }
                 return yield* refuse("Verify issue eligibility, ownership and PRs before resuming.");
               }
-              if (decision && limits !== null) {
+              if (dependency && (yield* pullState(dependency)) === "open") return false;
+              if ((decision || dependency) && limits !== null) {
                 const check = yield* admitOnce(limits, token);
                 if (!check.admitted) return yield* refuse(check.reasons.join(", "));
               }
               return true;
             }));
-          if (!safe) return null;
+          if (!safe) return dependency ? "defer" : null;
           const next = yield* agent.try(`${prefix}work`, {
             thread: result.thread,
             brief: `${brief}\n\n${guide}`,
@@ -675,6 +714,11 @@ export function registerPoolWorkflows(
           yield* workerBackoff(next, false, prefix);
           return next;
         }));
+        if (resumed === "defer") {
+          yield* sleep(`worker-backoff/${prefix}defer`, "15 minutes");
+          continue;
+        }
+        if (dependency) followed.add(dependency);
         if (resumed === null) {
           if (yield* reconcileClaim(`${prefix}release-closed`, issue.number, "wait", outcome.claim)) return yield* stop("issue closed before retry");
           break;
@@ -690,17 +734,18 @@ export function registerPoolWorkflows(
         return yield* stop("issue closed before recovery");
       }
       yield* tags(["needs-attention"]);
+      const release = "Release for a new worker after eligibility checks";
       const answer = yield* ask("recover", {
         kind: "recovery",
-        title: `${config.repo}#${issue.number} still open. Requeue only after checking prior work and PRs.`,
-        choices: ["requeue", "keep claimed"],
+        title: `Should a new worker take over ${config.repo}#${issue.number} · ${issue.title}?`.slice(0, 200),
+        choices: [release, "Stop automatic work and keep the issue reserved for manual follow-up"],
         links: [{ label: `${config.repo}#${issue.number}`, url: issue.url }],
         data: {
           ...(result.outcome === "failed" ? { status: "agent failed", issue: issue.url } : result.value),
-          body: `${result.outcome === "failed" ? "Agent failed. Inspect the worker thread and provider cooldown." : result.value.summary}\nCheck ownership and open PRs first. Requeue releases the claim for intake. Keep claimed leaves follow-up with the owner.`,
+          body: `${result.outcome === "failed" ? "Agent failed. Inspect the worker thread and provider cooldown." : result.value.summary}\nRelease only if nobody else is working on this issue. Otherwise keep it reserved. Both choices end this worker. Neither merges or closes anything.`,
         },
       });
-      const requeue = Option.isSome(answer) && answer.value.choice === "requeue";
+      const requeue = Option.isSome(answer) && answer.value.choice === release;
       if (yield* reconcileClaim("recover-claim", issue.number, requeue ? "release" : "keep", outcome.claim)) {
         return yield* stop("issue closed while awaiting recovery");
       }
