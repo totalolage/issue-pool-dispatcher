@@ -23,6 +23,22 @@ export function isGitHubRepositorySlug(value: string): boolean {
   return repoSlugPattern.test(value) && value.trim() === value;
 }
 
+export function repositoryPullNumber(repo: string, url: string): number | null {
+  const match = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/([1-9]\d*)$/i.exec(url);
+  if (match?.[1]?.toLowerCase() !== repo.toLowerCase()) return null;
+  const number = Number(match[2]);
+  return Number.isSafeInteger(number) ? number : null;
+}
+
+function mentionsPull(body: string, url: string, number: number): boolean {
+  // Require a standalone reference, excluding foreign repo#123 and URL fragments.
+  const references = /(?:^|[\s([<{"'`])(#\d+|https:\/\/github\.com\/[\w-]+\/[\w.-]+\/pull\/\d+)(?=$|[\s)\]>}"'`,;:!]|\.(?:\s|$))/gi;
+  for (const [, reference] of body.matchAll(references)) {
+    if (reference === `#${number}` || reference?.toLowerCase() === url.toLowerCase()) return true;
+  }
+  return false;
+}
+
 export interface TrackerActor {
   readonly id: number;
   readonly login: string;
@@ -342,7 +358,8 @@ export function createIssueTracker(options: {
 
     const references = await closingReferences(number);
     if (resume && (references?.state !== "OPEN" || references.nodes.length >= 100)) return unavailable("uncertain closing work");
-    const ours = (url: unknown) => typeof url === "string" && url === resume?.pullRequest;
+    const reported = resume?.pullRequest;
+    const ours = (url: unknown) => typeof url === "string" && url.toLowerCase() === reported?.toLowerCase();
     if ((references?.nodes ?? []).some((pr) => pr.state === "OPEN" && !ours(pr.url))) {
       return unavailable("open closing pull request");
     }
@@ -353,8 +370,12 @@ export function createIssueTracker(options: {
       "Unexpected GitHub pull request response",
     );
     if (branchPulls.length > 1 || branchPulls.some(pr => !isRecord(pr) || !ours(pr["html_url"]))) return unavailable("open worker branch pull request");
-    if (resume?.pullRequest && !branchPulls.length &&
-        !references?.nodes.some(pr => pr.state === "OPEN" && ours(pr.url))) return unavailable("reported PR no longer linked");
+    if (reported && !branchPulls.length && !references?.nodes.some(pr => pr.state === "OPEN" && ours(pr.url))) {
+      // An adopted bot draft may not have a closing keyword or a worker branch yet.
+      const pull = repositoryPullNumber(repoSlug(), reported);
+      if (pull === null || !mentionsPull(issue.body ?? "", reported, pull)) return unavailable("reported PR no longer linked");
+      if (await pullRequestState(pull) !== "open") return unavailable("reported PR is closed");
+    }
     return { available: true, blocked: false, reason: "available" };
   }
 

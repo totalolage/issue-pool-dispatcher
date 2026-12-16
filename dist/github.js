@@ -15,6 +15,22 @@ const recentIssueWindow = 50;
 export function isGitHubRepositorySlug(value) {
     return repoSlugPattern.test(value) && value.trim() === value;
 }
+export function repositoryPullNumber(repo, url) {
+    const match = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/([1-9]\d*)$/i.exec(url);
+    if (match?.[1]?.toLowerCase() !== repo.toLowerCase())
+        return null;
+    const number = Number(match[2]);
+    return Number.isSafeInteger(number) ? number : null;
+}
+function mentionsPull(body, url, number) {
+    // Require a standalone reference, excluding foreign repo#123 and URL fragments.
+    const references = /(?:^|[\s([<{"'`])(#\d+|https:\/\/github\.com\/[\w-]+\/[\w.-]+\/pull\/\d+)(?=$|[\s)\]>}"'`,;:!]|\.(?:\s|$))/gi;
+    for (const [, reference] of body.matchAll(references)) {
+        if (reference === `#${number}` || reference?.toLowerCase() === url.toLowerCase())
+            return true;
+    }
+    return false;
+}
 const isRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 const isInt = (value) => Number.isSafeInteger(value);
 const isString = (value) => typeof value === "string";
@@ -255,7 +271,8 @@ export function createIssueTracker(options) {
         const references = await closingReferences(number);
         if (resume && (references?.state !== "OPEN" || references.nodes.length >= 100))
             return unavailable("uncertain closing work");
-        const ours = (url) => typeof url === "string" && url === resume?.pullRequest;
+        const reported = resume?.pullRequest;
+        const ours = (url) => typeof url === "string" && url.toLowerCase() === reported?.toLowerCase();
         if ((references?.nodes ?? []).some((pr) => pr.state === "OPEN" && !ours(pr.url))) {
             return unavailable("open closing pull request");
         }
@@ -263,9 +280,14 @@ export function createIssueTracker(options) {
         const branchPulls = decode(await api(run, [`${base()}/pulls?state=open&head=${head}&per_page=${resume ? 2 : 1}`]), Array.isArray, "Unexpected GitHub pull request response");
         if (branchPulls.length > 1 || branchPulls.some(pr => !isRecord(pr) || !ours(pr["html_url"])))
             return unavailable("open worker branch pull request");
-        if (resume?.pullRequest && !branchPulls.length &&
-            !references?.nodes.some(pr => pr.state === "OPEN" && ours(pr.url)))
-            return unavailable("reported PR no longer linked");
+        if (reported && !branchPulls.length && !references?.nodes.some(pr => pr.state === "OPEN" && ours(pr.url))) {
+            // An adopted bot draft may not have a closing keyword or a worker branch yet.
+            const pull = repositoryPullNumber(repoSlug(), reported);
+            if (pull === null || !mentionsPull(issue.body ?? "", reported, pull))
+                return unavailable("reported PR no longer linked");
+            if (await pullRequestState(pull) !== "open")
+                return unavailable("reported PR is closed");
+        }
         return { available: true, blocked: false, reason: "available" };
     }
     async function hasOpenBlockers(number) {
