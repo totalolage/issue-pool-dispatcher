@@ -227,6 +227,59 @@ describe("isAvailable", () => {
       .toBe("open worker branch pull request");
   });
 
+  describe("resuming with an adopted draft", () => {
+    const url = "https://github.com/acme/app/pull/768";
+    const claimed = { labels: [{ name: "planned" }, { name: "pool:claimed" }] };
+    const resume = { resume: { pullRequest: url } };
+    const draft = { number: 768, html_url: "https://github.com/Acme/App/pull/768", draft: true,
+      head: { ref: "renovate/dependency-upgrade" }, body: "", state: "open", merged_at: null };
+
+    async function check(body: string, pull = {}) {
+      const { run } = fakeRun([
+        [path("issues/785"), () => restIssue({ ...claimed, number: 785, body })],
+        [graphql, () => closing([])],
+        [path("/pulls?"), () => []],
+        [path("repos/Acme/App/pulls/768"), () => ({ ...draft, ...pull })],
+      ]);
+      return createIssueTracker({ config: baseConfig, run, actor }).isAvailable(785, "worker", resume);
+    }
+
+    test.each(["(draft PR #768)", "[draft](https://github.com/ACME/App/pull/768)"])("accepts %s", async body => {
+      expect((await check(body)).available).toBe(true);
+    });
+
+    test.each([null, "2026-12-01T00:00:00Z"])("rejects terminal drafts with merged_at %s", async merged_at => {
+      expect((await check("#768", { state: "closed", merged_at })).reason).toBe("reported PR is closed");
+    });
+
+    test.each(["", "#76", "#7680", "#768abc", "other/repo#768", "path/#768", url + "/files",
+      url + "0", "https://example.org/" + url, url.replace("acme", "other")])("rejects %s without fetching", async body => {
+      const { tracker } = setup({ ...claimed, body });
+      expect((await tracker.isAvailable(42, "worker", resume)).reason).toBe("reported PR no longer linked");
+    });
+
+    test("rejects a foreign reported PR even with the same number", async () => {
+      const { tracker } = setup({ ...claimed, body: "#768" });
+      expect((await tracker.isAvailable(42, "worker", { resume: { pullRequest: url.replace("app", "other") } })).reason)
+        .toBe("reported PR no longer linked");
+    });
+
+    test("existing links need no body reference or extra PR lookup", async () => {
+      const closing = { state: "OPEN", url: draft.html_url };
+      expect((await setup(claimed, [closing]).tracker.isAvailable(42, "worker", resume)).available).toBe(true);
+      expect((await setup(claimed, [], [draft]).tracker.isAvailable(42, "worker", resume)).available).toBe(true);
+    });
+
+    test("body references cannot override competing work", async () => {
+      const issue = { ...claimed, body: "#768" };
+      const other = { state: "OPEN", url: "https://github.com/acme/app/pull/769" };
+      expect((await setup(issue, [other]).tracker.isAvailable(42, "worker", resume)).reason)
+        .toBe("open closing pull request");
+      expect((await setup(issue, [], [{ html_url: other.url }]).tracker.isAvailable(42, "worker", resume)).reason)
+        .toBe("open worker branch pull request");
+    });
+  });
+
   test("source enrollment admits an unlabelled issue", async () => {
     const { tracker } = setup({ labels: [], body: "<!-- vercel-comment:abc -->" });
     expect((await tracker.isAvailable(42, "worker")).reason).toBe("not enrolled");

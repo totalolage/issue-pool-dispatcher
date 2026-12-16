@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createIssueTracker } from "../src/github.ts";
 import type { HostProbe } from "../src/admission.ts";
 import { sourceMarker } from "../src/planning.ts";
 import type { PoolServices } from "../src/runtime.ts";
@@ -1663,6 +1664,42 @@ describe("overlapping work owned by another PR", () => {
     }
   });
 
+  test.each(["(draft PR #768)", "unlinked"])("rechecks the adopted draft after merge with body %s", async body => {
+    const { t3, item, tracker, finish } = fixture("open", "merged", "merged");
+    const draft = "https://github.com/Acme/App/pull/768";
+    const github = createIssueTracker({
+      config: baseConfig(), actor: null,
+      run: async ({ args }) => {
+        if (args.includes("graphql")) return JSON.stringify({ data: { repository: { issue: {
+          state: "OPEN", closedByPullRequestsReferences: { nodes: [] },
+        } } } });
+        const path = args.at(-1);
+        if (path === "repos/acme/app/issues/1") return JSON.stringify({
+          number: 1, title: item.title, html_url: item.url, state: "open", created_at: item.createdAt,
+          closed_at: null, body, user: { id: 1 }, labels: [{ name: "issue-pool" }, { name: "pool:claimed" }], assignees: [],
+        });
+        if (path?.startsWith("repos/acme/app/pulls?")) return "[]";
+        if (path === "repos/acme/app/pulls/768") return JSON.stringify({
+          number: 768, html_url: draft, state: "open", merged_at: null, draft: true,
+          head: { ref: "renovate/dependency-upgrade" }, body: "",
+        });
+        throw new Error("unexpected GitHub call");
+      },
+    });
+    const result = await t3.execute("acme-worker", payload(1), {
+      agents: { work: () => ({ ...report(), pullRequests: [draft] }), "overlap/745/2/work": finish },
+      afterSleep: () => { tracker.isAvailable = github.isAvailable; },
+    });
+    if (body === "unlinked") {
+      expect(result.outcome).toBe("paused");
+      expect(result.reason).toContain("Overlapping PR ended (reported PR no longer linked)");
+      expect(item.claimed).toBe(true);
+    } else {
+      expect(result.outcome).toBe("completed");
+      expect(agentCall(result.journal, "overlap/745/2/work")?.options.thread.threadId).toBe(`thread-${result.id}-work`);
+    }
+  });
+
   test("a reopened PR defers continuation until it closes again", async () => {
     const { t3, finish } = fixture("closed", "open", "merged", "merged");
     const result = await t3.execute("acme-worker", payload(1), { agents: { work: report, "overlap/745/2/work": finish } });
@@ -1692,7 +1729,7 @@ describe("overlapping work owned by another PR", () => {
 
   test("never infers permission from prose, conflicting fields or another repository", async () => {
     for (const change of [{ waitForPullRequest: undefined, summary: url }, { waitForPullRequest: url + "?x" },
-      { waitForPullRequest: url.replace("app", "other") }, { pullRequests: [url] }, { providerExhausted: true },
+      { waitForPullRequest: url.replace("app", "other") }, { pullRequests: [url] }, { pullRequests: [url.replace("acme", "Acme")] }, { providerExhausted: true },
       { retryReason: "ci" }, { status: "needs-human" }]) {
       const { t3 } = fixture();
       const result = await t3.execute("acme-worker", payload(1), { agents: { work: () => ({ ...report(), ...change }) } });

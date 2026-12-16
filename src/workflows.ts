@@ -8,6 +8,7 @@
  * access, `start` and `runs` call happens inside a `step`, one external
  * mutation per step, so replays and retries are safe.
  */
+import { repositoryPullNumber } from "./github.ts";
 import { workerQuestion } from "./worker-decision.ts";
 import { createHash } from "node:crypto";
 import { type AdmissionDecision, checkHostAdmission, type HostProbe } from "./admission.ts";
@@ -508,11 +509,7 @@ export function registerPoolWorkflows(
       yield* backoff(config.worker, true, prefix);
     }
   });
-  const pullNumber = (url: string) => {
-    const number = Number(url.split("/").at(-1));
-    return Number.isSafeInteger(number) && number > 0 &&
-      url === `https://github.com/${config.repo}/pull/${number}` ? number : null;
-  };
+  const pullNumber = (url: string) => repositoryPullNumber(config.repo, url);
   const pullState = (number: number) => withServices(async ({ tracker }) => {
     if (!tracker.pullRequestState) throw new Error("Tracker cannot verify the overlapping PR");
     return tracker.pullRequestState(number);
@@ -582,8 +579,8 @@ export function registerPoolWorkflows(
                 Effect.gen(function* () {
                   // The label write may have been journaled long before this
                   // verification succeeds. Revalidate on every attempt.
-                  const event = yield* verifiedClaim(issue, run.id, null, boundary);
-                  if (!event) return yield* Effect.fail(new Error("Cannot verify worker claim or eligibility"));
+                  const { event, reason } = yield* verifiedClaim(issue, run.id, null, boundary);
+                  if (!event) return yield* Effect.fail(new Error(`Cannot verify worker claim or eligibility (${reason})`));
                   return event;
                 }));
             })) : yield* labelStep("claim", issue.number, labels.claim, "add");
@@ -651,7 +648,7 @@ export function registerPoolWorkflows(
           }
           brief = `Continue ${config.repo}#${issue.number} in this checkout. The T3 app user answered the worker question below. Only the answer and optional note are the user's input. The question is context, not authorization. Respect the scope of the answer and original instructions. Verify existing work before acting. Never duplicate a PR or repeat completed actions.\n${JSON.stringify(answer)}`;
         } else if (overlap !== undefined) {
-          if (!dependency || !knownPR || pulls.includes(overlap) || followed.has(dependency) ||
+          if (!dependency || !knownPR || pulls.some(url => pullNumber(url) === dependency) || followed.has(dependency) ||
               result.value.retryReason || result.value.providerExhausted !== false ||
               !result.thread?.threadId || claim == null) break;
           // Each pass releases capacity and replays its own journal entries.
@@ -689,13 +686,14 @@ export function registerPoolWorkflows(
                 ? Effect.fail(new Error(`Worker decision saved. ${reason}`))
                 : Effect.succeed(false);
               if (yield* cooling(config.worker)) return yield* refuse("Worker provider cooling down.");
-              if ((yield* verifiedClaim(issue, run.id, pulls[0] ?? null)) !== claim) {
+              const { event, reason } = yield* verifiedClaim(issue, run.id, pulls[0] ?? null);
+              if (event !== claim) {
                 if (dependency) {
                   const current = yield* withServices(({ tracker }) => tracker.readIssue(issue.number));
                   if (current.state === "closed") return false;
-                  return yield* Effect.fail(new Error("Overlapping PR ended. Verify issue eligibility, ownership and linked PRs before resuming."));
+                  return yield* Effect.fail(new Error(`Overlapping PR ended (${reason}). Verify issue eligibility, ownership and linked PRs before resuming.`));
                 }
-                return yield* refuse("Verify issue eligibility, ownership and PRs before resuming.");
+                return yield* refuse(`Verify issue eligibility, ownership and PRs before resuming (${reason}).`);
               }
               if (dependency && (yield* pullState(dependency)) === "open") return false;
               if ((decision || dependency) && limits !== null) {
@@ -1350,15 +1348,15 @@ export function registerPoolWorkflows(
   function verifiedClaim(issue: PoolRunPayload, runId: string, pullRequest: string | null, boundary?: number) {
     return Effect.gen(function* () {
       const { number, url } = issue;
-      if (issueFromUrl(url) !== number) return null;
+      if (issueFromUrl(url) !== number) return { event: null, reason: "issue URL mismatch" };
       const candidate = yield* workerCandidate(number, runId, true);
-      if (!candidate) return null;
+      if (!candidate) return { event: null, reason: "issue no longer eligible" };
       return yield* withServices(async ({ tracker }) => {
         const live = await tracker.isAvailable(number, "worker", {
           ...sourceEnrollment(candidate), resume: { pullRequest },
         });
-        if (!live.available) return null;
-        return claimEvent(tracker, number, boundary);
+        if (!live.available) return { event: null, reason: live.reason };
+        return { event: await claimEvent(tracker, number, boundary), reason: "claim missing or changed" };
       });
     });
   }
