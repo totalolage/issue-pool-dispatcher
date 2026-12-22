@@ -356,6 +356,26 @@ export function registerPoolWorkflows(globals, config, options) {
     const legacyLimit = /you['’]ve hit your usage limit|individual quota reached|(?:codex|antigravity|claude|provider|model) (?:usage limit|quota) (?:reached|exceeded|exhausted)/i;
     const cooldown = (settings) => store.entry(`issue-pool/cooldown/${settings.model?.instanceId ?? config.repo}/${settings.model?.model ?? "default"}`, S.Number);
     // Under the guarded runtime, quota admission and recovery belong to its agent.
+    const guardedStopReason = (error) => {
+        if (error === null || typeof error !== "object")
+            return null;
+        const e = error;
+        if (typeof e.reason !== "string")
+            return null;
+        if (e._tag === "WorkflowStop" && e.skipped !== true)
+            return e.reason;
+        if (e.outcome === "stopped")
+            return e.reason;
+        return null;
+    };
+    const runAgent = (name, options) => guarded
+        ? Effect.catch(agent.try(name, options), (error) => {
+            const reason = guardedStopReason(error);
+            return reason === null
+                ? Effect.fail(error)
+                : Effect.succeed({ outcome: "failed", reason, guardedStop: true });
+        })
+        : agent.try(name, options);
     const backoff = (settings, exhausted, prefix = "") => guarded ? Effect.succeed(null) :
         step(`${prefix}provider-backoff`, { returns: S.Null }, Effect.gen(function* () {
             const until = exhausted ? Number.MAX_SAFE_INTEGER : Date.now() + 30 * 60_000;
@@ -493,7 +513,7 @@ export function registerPoolWorkflows(globals, config, options) {
                     return event;
                 }));
             })) : yield* labelStep("claim", issue.number, labels.claim, "add");
-            const result = yield* agent.try("work", {
+            const result = yield* runAgent("work", {
                 project: projectRoot,
                 ...issueBinding(issue.url),
                 title: config.worker.title(ctx),
@@ -622,7 +642,7 @@ export function registerPoolWorkflows(globals, config, options) {
                 }));
                 if (!safe)
                     return dependency ? "defer" : null;
-                const next = yield* agent.try(`${prefix}work`, {
+                const next = yield* runAgent(`${prefix}work`, {
                     thread: result.thread,
                     brief: `${brief}\n\n${guide}`,
                     returns: WorkerResult,
@@ -765,14 +785,15 @@ export function registerPoolWorkflows(globals, config, options) {
             return { issue: issue.number, approved: kind };
         });
         let threadId = null;
+        let threadEnv = null;
         const binding = () => ({
-            version: 3, runId: run.id, threadId, issueUrl: issue.url, event,
+            version: 3, runId: run.id, threadId, ...(threadEnv ? { environment: threadEnv } : {}), issueUrl: issue.url, event,
         });
         const issueLinks = [{ label: `${config.repo}#${issue.number}`, url: issue.url }];
         const recover = (diagnostic) => Effect.gen(function* () {
             if (!(yield* reserveQuestion("before-recovery")))
                 return yield* stop("approval no longer pending");
-            if (threadId)
+            if (!guarded && threadId)
                 yield* subject({ threadId });
             const instructions = "Check Council, provider settings and cooldowns. Retry returns the request to intake. Hold waits for a new approval label event. Neither choice approves the issue.";
             const response = yield* ask("recover-approval", {
@@ -812,7 +833,7 @@ export function registerPoolWorkflows(globals, config, options) {
                 if (attempt > 0 && !guarded && (yield* step(`${prefix}cooling`, { returns: S.Boolean }, cooling(approvalConfig)))) {
                     return { failure: "Decision provider is on cooldown", terminal: true };
                 }
-                const result = yield* agent.try(`${prefix}decide`, {
+                const result = yield* runAgent(`${prefix}decide`, {
                     project: projectRoot,
                     ...issueBinding(issue.url),
                     title: `${config.repo}#${issue.number} approval`,
@@ -826,12 +847,17 @@ export function registerPoolWorkflows(globals, config, options) {
                     }),
                 });
                 if (result.outcome === "failed") {
+                    const guardedStop = result.guardedStop === true;
                     const exhausted = exhaustion.test(result.reason);
-                    const terminal = exhausted || attempt === delays.length;
+                    const terminal = guardedStop || exhausted || attempt === delays.length;
                     if (terminal)
                         yield* backoff(approvalConfig, exhausted);
                     return {
-                        failure: terminal ? `Decision agent failed. Inspect its run${guarded ? "" : " and provider backoff"}.` : "Decision agent failed",
+                        failure: guardedStop
+                            ? `Decision agent stopped by guarded runtime (${result.reason}). Inspect its run.`
+                            : terminal
+                                ? `Decision agent failed. Inspect its run${guarded ? "" : " and provider backoff"}.`
+                                : "Decision agent failed",
                         terminal, thread: result.thread,
                     };
                 }
@@ -848,6 +874,7 @@ export function registerPoolWorkflows(globals, config, options) {
         for (let attempt = 0;; attempt++) {
             const decision = (yield* attemptDecision(attempt));
             threadId = decision.thread?.threadId || threadId;
+            threadEnv = decision.thread?.environment || threadEnv;
             if (decision.stopped) {
                 return yield* stop(decision.stopped);
             }
@@ -868,7 +895,7 @@ export function registerPoolWorkflows(globals, config, options) {
         }
         if (!(yield* reserveQuestion("before-question")))
             return yield* stop("approval no longer pending");
-        if (threadId)
+        if (!guarded && threadId)
             yield* subject({ threadId });
         const scope = verdict.approvalRequired.trim() || verdict.decision.trim() || verdict.recommendation.trim() || verdict.summary.trim();
         const body = [
