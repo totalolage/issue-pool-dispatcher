@@ -18,6 +18,15 @@ export interface RegisterOptions {
     readonly services?: ServicesFactory | undefined;
     /** Overrides host readings for the admission guard (tests). */
     readonly hostProbe?: HostProbe | undefined;
+    /**
+     * Set when `globals.T3` is t3-workflows' `safeRuntime(T3)`. Its agent owns
+     * quota admission, machine load and quota recovery questions, and its
+     * isolated worker peer cannot bind primary-environment issues. Agents then
+     * get no `issue` option (`subject` still links each run to its issue), and
+     * the pool neither reads nor writes `issue-pool/cooldown/` holds. The pool
+     * limit and host admission (including free disk) still apply.
+     */
+    readonly guardedRuntime?: boolean | undefined;
 }
 export interface PoolWorkflowNames {
     readonly intake: string;

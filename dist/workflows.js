@@ -165,6 +165,9 @@ export function registerPoolWorkflows(globals, config, options) {
     const projectRoot = options.projectRoot;
     const services = options.services ?? defaultServices;
     const probe = options.hostProbe;
+    const guarded = options.guardedRuntime === true;
+    /** The guarded runtime's worker peer rejects `issue`; `subject(issue.url)` links the run instead. */
+    const issueBinding = (url) => guarded ? {} : { issue: { project: projectRoot, url } };
     const names = poolWorkflowNames(config.workflow.name);
     const version = config.workflow.version ?? poolWorkflowsVersion;
     const labels = resolveLabels(config);
@@ -352,12 +355,14 @@ export function registerPoolWorkflows(globals, config, options) {
     // provider messages, never an arbitrary mention of a product quota.
     const legacyLimit = /you['’]ve hit your usage limit|individual quota reached|(?:codex|antigravity|claude|provider|model) (?:usage limit|quota) (?:reached|exceeded|exhausted)/i;
     const cooldown = (settings) => store.entry(`issue-pool/cooldown/${settings.model?.instanceId ?? config.repo}/${settings.model?.model ?? "default"}`, S.Number);
-    const backoff = (settings, exhausted, prefix = "") => step(`${prefix}provider-backoff`, { returns: S.Null }, Effect.gen(function* () {
-        const until = exhausted ? Number.MAX_SAFE_INTEGER : Date.now() + 30 * 60_000;
-        yield* cooldown(settings).update((old) => Option.isSome(old) ? Math.max(old.value, until) : until);
-        return null;
-    }));
-    const cooling = (settings) => Effect.gen(function* () {
+    // Under the guarded runtime, quota admission and recovery belong to its agent.
+    const backoff = (settings, exhausted, prefix = "") => guarded ? Effect.succeed(null) :
+        step(`${prefix}provider-backoff`, { returns: S.Null }, Effect.gen(function* () {
+            const until = exhausted ? Number.MAX_SAFE_INTEGER : Date.now() + 30 * 60_000;
+            yield* cooldown(settings).update((old) => Option.isSome(old) ? Math.max(old.value, until) : until);
+            return null;
+        }));
+    const cooling = (settings) => guarded ? Effect.succeed(false) : Effect.gen(function* () {
         const until = yield* cooldown(settings).get;
         return Option.isSome(until) && until.value > Date.now();
     });
@@ -490,7 +495,7 @@ export function registerPoolWorkflows(globals, config, options) {
             })) : yield* labelStep("claim", issue.number, labels.claim, "add");
             const result = yield* agent.try("work", {
                 project: projectRoot,
-                issue: { project: projectRoot, url: issue.url },
+                ...issueBinding(issue.url),
                 title: config.worker.title(ctx),
                 workspace,
                 brief: `${config.worker.brief(ctx)}\n\n${guide}`,
@@ -655,7 +660,7 @@ export function registerPoolWorkflows(globals, config, options) {
             links: [{ label: `${config.repo}#${issue.number}`, url: issue.url }],
             data: {
                 ...(result.outcome === "failed" ? { status: "agent failed", issue: issue.url } : result.value),
-                body: `${result.outcome === "failed" ? "Agent failed. Inspect the worker thread and provider cooldown." : result.value.summary}\nRelease only if nobody else is working on this issue. Otherwise keep it reserved. Both choices end this worker. Neither merges or closes anything.`,
+                body: `${result.outcome === "failed" ? `Agent failed. Inspect the worker thread${guarded ? "" : " and provider cooldown"}.` : result.value.summary}\nRelease only if nobody else is working on this issue. Otherwise keep it reserved. Both choices end this worker. Neither merges or closes anything.`,
             },
         });
         const requeue = Option.isSome(answer) && answer.value.choice === release;
@@ -804,12 +809,12 @@ export function registerPoolWorkflows(globals, config, options) {
                 }
                 if (!(yield* stillRequested(`${prefix}availability`)))
                     return { stopped: "approval request changed before release" };
-                if (attempt > 0 && (yield* step(`${prefix}cooling`, { returns: S.Boolean }, cooling(approvalConfig)))) {
+                if (attempt > 0 && !guarded && (yield* step(`${prefix}cooling`, { returns: S.Boolean }, cooling(approvalConfig)))) {
                     return { failure: "Decision provider is on cooldown", terminal: true };
                 }
                 const result = yield* agent.try(`${prefix}decide`, {
                     project: projectRoot,
-                    issue: { project: projectRoot, url: issue.url },
+                    ...issueBinding(issue.url),
                     title: `${config.repo}#${issue.number} approval`,
                     workspace,
                     brief: `${approvalConfig.brief(ctx)}\n\n${approvalVerdictGuide(humanName, `${config.repo}#${issue.number}`, attempt === delays.length)}`,
@@ -826,7 +831,7 @@ export function registerPoolWorkflows(globals, config, options) {
                     if (terminal)
                         yield* backoff(approvalConfig, exhausted);
                     return {
-                        failure: terminal ? "Decision agent failed. Inspect its run and provider backoff." : "Decision agent failed",
+                        failure: terminal ? `Decision agent failed. Inspect its run${guarded ? "" : " and provider backoff"}.` : "Decision agent failed",
                         terminal, thread: result.thread,
                     };
                 }

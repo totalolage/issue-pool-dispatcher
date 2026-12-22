@@ -28,6 +28,17 @@ A worker must report a finished disposition and the issue must be closed on GitH
 
 Usage limits, quota errors and opaque cut-short turns hold further dispatches on that provider and model until an operator verifies recovery. Run `t3 workflow store list issue-pool/cooldown/` and clear just the recovered key with `t3 workflow store delete <key>`. Other agent failures apply a 30-minute hold. A closed issue retains its closure timestamp in the store so duplicate detection survives label cleanup. Project defaults without a configured model use a repository-specific hold. Intake still collects signals. An exhausted decision provider opens a recovery question immediately. A transient decision agent failure gets bounded retries before the provider hold. A hold affects new dispatch plans, so already admitted work may still run.
 
+#### Guarded runtime
+
+When the workflow file passes t3-workflows' `safeRuntime(T3)` as `T3`, also pass `guardedRuntime: true` in the options. The guarded agent owns quota admission, machine-load gating and quota recovery questions, so IPD neither reads nor writes `issue-pool/cooldown/` holds. Agents get no `issue` option, because the guarded worker peer cannot bind primary-environment issues. `subject` still links each run to its issue. The agent pool limit and host admission still apply, including free disk, which machine-load gating does not check. Worker and approval models pass through unchanged, so a config can name an explicit model such as `DRONE`. Raise `workflow.version` when you switch modes, because the journal steps differ.
+
+```ts
+registerPoolWorkflows({ T3: safeRuntime(T3), Effect, Schema, Option, Duration, Schedule }, config, {
+  projectRoot: "/home/dev/Projects/app",
+  guardedRuntime: true,
+});
+```
+
 ### Approval questions in workflow version 3
 
 Use **Workflows → Needs you** in T3. The decision brief instructs the agent to leave a visible session notice before submitting a verdict. The workflow creates the question after submission and a live request check. On T3 0.1.16 the inbox owns the controls. A completed agent thread can show zero pending chat requests. A failed agent may leave no message or thread. The inbox still shows the recovery question with the issue link.
