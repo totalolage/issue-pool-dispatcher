@@ -30,7 +30,7 @@ export default definePool({
   priorityLabels: ["dependency-security"],
   envFile: "/nonexistent/issue-pool.env",
   extraPath: ["%h/.npm-global/bin"],
-  workflow: { name: "fixture-pool", version: 6 },
+  workflow: { name: "fixture-pool", version: 8 },
   intake: {
     maxIssuesPerPass: 3,
     poolLabel: "issue-pool",
@@ -46,8 +46,16 @@ export default definePool({
       }),
     ],
   },
-  approval: { humanName: "Filip", brief: ({ issue }) => \`Decide #\${issue}\` },
-  worker: { title: ({ issue }) => \`Fixture #\${issue}\`, brief: ({ url }) => \`Fix \${url}\` },
+  approval: {
+    humanName: "Filip",
+    model: { instanceId: "codex", model: "gpt-6.3-astra" },
+    brief: ({ issue }) => \`Decide #\${issue}\`,
+  },
+  worker: {
+    title: ({ issue }) => \`Fixture #\${issue}\`,
+    model: { instanceId: "codex", model: "gpt-6.3-astra" },
+    brief: ({ url }) => \`Fix \${url}\`,
+  },
   admission: { maxWorkers: 2 },
 });
 `;
@@ -124,8 +132,10 @@ describe("rendered workflow file", () => {
     });
     expect(text).not.toMatch(/from\s+["']effect/);
     expect(text).toContain(`projectRoot: ${JSON.stringify(project)}`);
+    expect(text).toContain('import { limitedAgent } from "./lib/agent-limits-v1.ts";');
     const file = join(root, "workflows", "fixture-pool.ts");
-    await mkdir(join(root, "workflows"), { recursive: true });
+    await mkdir(join(root, "workflows", "lib"), { recursive: true });
+    await writeFile(join(root, "workflows", "lib", "agent-limits-v1.ts"), "export function limitedAgent() { return { try() {} }; }\n");
     await writeFile(file, text);
     const report = await check(file);
     expect(report).toEqual({
@@ -133,9 +143,9 @@ describe("rendered workflow file", () => {
       mode: "effect",
       forbiddenImports: [],
       workflows: [
-        { name: "fixture-pool-worker", version: 6, triggers: 0, asks: ["recovery", "worker-decision"] },
-        { name: "fixture-pool-approval", version: 6, triggers: 0, asks: ["approval", "approval-recovery"] },
-        { name: "fixture-pool-intake", version: 6, triggers: 1, concurrency: 1 },
+        { name: "fixture-pool-worker", version: 8, triggers: 0, asks: ["recovery", "worker-decision"] },
+        { name: "fixture-pool-approval", version: 8, triggers: 0, asks: ["approval", "approval-recovery"] },
+        { name: "fixture-pool-intake", version: 8, triggers: 1, concurrency: 1 },
       ],
     });
   });
@@ -202,10 +212,12 @@ describe("CLI", () => {
       }),
     );
     const dir = join(root, "installed");
+    await mkdir(join(dir, "lib"), { recursive: true });
+    await writeFile(join(dir, "lib", "agent-limits-v1.ts"), "export function limitedAgent() { return { try() {} }; }\n");
     expect(await runCli(["workflow", "install", "--dir", dir], io(out, err))).toBe(0);
     expect(err).toEqual([]);
     expect(await readFile(join(dir, "fixture-pool.ts"), "utf8")).toBe(out[0] as string);
-    expect(await readdir(dir)).toEqual(["fixture-pool.ts"]);
+    expect((await readdir(dir)).sort()).toEqual(["fixture-pool.ts", "lib"]);
   }, 30_000);
 
   test("install refuses a config Node cannot load and writes nothing", async () => {

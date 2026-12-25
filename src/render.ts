@@ -70,9 +70,11 @@ export function renderWorkflowFile(options: RenderWorkflowOptions): string {
 // Changes to the imported config or package take effect after a T3 Code server restart.
 import config from ${JSON.stringify(configUrl)};
 import { registerPoolWorkflows } from ${JSON.stringify(entryUrl)};
+import { limitedAgent } from "./lib/agent-limits-v1.ts";
 
 registerPoolWorkflows({ T3, Effect, Schema, Option, Duration, Schedule }, config, {
   projectRoot: ${JSON.stringify(projectRoot)},
+  limitedAgent,
 });
 `;
 }

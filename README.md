@@ -11,8 +11,8 @@ Version 0.2 replaces the systemd timer, `flock`, `pool.sqlite`, T3 SQLite scrapi
 | Workflow | Started by | Does |
 | --- | --- | --- |
 | `<name>-intake` | `every(workflow.schedule)` (default 5 minutes), `concurrency: 1` | Verifies repository identity and git origin, runs each collector in its own `step`, files or updates issues (at most `maxIssuesPerPass` new issues per pass), then starts approval and worker runs in priority order up to the free agent capacity. A busy host starts nothing. Ends as `skipped` ("no new work") when it filed, appended and started nothing and nothing failed. Its steps never pause the run: a failed collector, filing or comment is reported in the result and tagged `collector-failed` / `intake-failed`, and a failed identity check or dispatch plan stops the pass, so a GitHub outage cannot leave the single intake place held by a paused run. |
-| `<name>-approval` | intake, key `issue/<n>/approval/<labeled event id>/<intake run id>/` | Inside the agent pool: host admission, a live re-check, then `agent.try("decide")` returning a typed verdict. A Council consensus with a decision is recorded on the issue and the labels move `approval-needed` → `planned`. Human decisions open one workflow question. Council outages enter bounded retries and technical recovery. |
-| `<name>-worker` | intake, key `issue/<n>/worker/<intake run id>/` | Inside the agent pool: host admission (a few short durable sleeps between re-checks), a live availability re-check, the claim label, then `agent.try("work")` in a `{ type: "worktree", baseRef: "origin/<baseBranch>", startFromOrigin: true }` workspace linked to the issue. The worker submits `{ status, summary, pullRequests }` when it is finished; until then it ends waiting turns without submitting (`quiet` 45 minutes, `timeout` 24 hours by default), so its pool place covers the whole job. |
+| `<name>-approval` | intake, key `issue/<n>/approval/<labeled event id>/<intake run id>/` | Inside the agent pool: host admission, a live re-check, then `limitedAgent(T3, run).try("decide")` returning a typed verdict. A Council consensus with a decision is recorded on the issue and the labels move `approval-needed` → `planned`. Human decisions open one workflow question. Council outages enter bounded retries and technical recovery. |
+| `<name>-worker` | intake, key `issue/<n>/worker/<intake run id>/` | Inside the agent pool: host admission (a few short durable sleeps between re-checks), a live availability re-check, the claim label, then `limitedAgent(T3, run).try("work")` in a `{ type: "worktree", baseRef: "origin/<baseBranch>", startFromOrigin: true }` workspace linked to the issue. The worker submits `{ status, summary, pullRequests }` when it is finished; until then it ends waiting turns without submitting (`quiet` 45 minutes, `timeout` 24 hours by default), so its pool place covers the whole job. |
 
 Rules the workflows follow:
 
@@ -24,34 +24,43 @@ Rules the workflows follow:
 
 ### Recovery in workflow version 2
 
-A worker must report a finished disposition and the issue must be closed on GitHub. Closed issues lose the pool claim. For an open issue the workflow releases capacity. When no decision, overlapping PR wait or safe retry applies, it asks whether to release the issue for a new worker or keep it reserved for manual follow-up. Check existing branches, PRs and sessions before releasing it. The latter ends the run as stopped. Use `t3 workflow questions --kind recovery` to find pending decisions.
+A worker must report a finished disposition and the issue must be closed on GitHub. Closed issues lose the pool claim and retain their closure timestamp in `store` so duplicate detection survives label cleanup. For an open issue the workflow releases capacity. When no decision, overlapping PR wait or safe retry applies, it asks whether to release the issue for a new worker or keep it reserved for manual follow-up. Check existing branches, PRs and sessions before releasing it. The latter ends the run as stopped. Use `t3 workflow questions --kind recovery` to find pending decisions.
 
-Usage limits, quota errors and opaque cut-short turns hold further dispatches on that provider and model until an operator verifies recovery. Run `t3 workflow store list issue-pool/cooldown/` and clear just the recovered key with `t3 workflow store delete <key>`. Other agent failures apply a 30-minute hold. A closed issue retains its closure timestamp in the store so duplicate detection survives label cleanup. Project defaults without a configured model use a repository-specific hold. Intake still collects signals. An exhausted decision provider opens a recovery question immediately. A transient decision agent failure gets bounded retries before the provider hold. A hold affects new dispatch plans, so already admitted work may still run.
+### Quota and cut-off handling in workflow version 8 (`limitedAgent`)
 
-#### Guarded runtime
-
-When the workflow file passes t3-workflows' `safeRuntime(T3)` as `T3`, also pass `guardedRuntime: true` in the options. The guarded agent owns quota admission, machine-load gating and quota recovery questions, so IPD neither reads nor writes `issue-pool/cooldown/` holds. Agents get no `issue` option, because the guarded worker peer cannot bind primary-environment issues. `subject` stays linked to the issue URL throughout (including on approval questions, where `data.ipd.environment` carries the worker peer ID). If the guarded agent stops a run (for example when admission is closed or "Keep stopped" is chosen on a quota card), IPD converts that stop into a normal failure so claimed issues still reach `recover` and approval runs enter `recover-approval` instead of stranding claims or re-asking on later ticks. Note two guarded-mode limits: (1) `autoRecover` retries for explicit `ci`/`preview`/`rebase` blocks continue working, whereas a crashed turn without a returned thread goes straight to `recover` because the one-shot relay rejects automatic second attempts; (2) guarded quota questions run inside `within(<name>:agents)`, so unanswered quota stops count toward `maxWorkers`. The agent pool limit and host admission still apply, including free disk, which machine-load gating does not check. Worker and approval models pass through unchanged, so a config can name an explicit model such as `DRONE`. Raise `workflow.version` when you switch modes, because the journal steps differ.
+Every worker launch, worker resume and approval `decide` call runs through t3-workflows' `limitedAgent(T3, run).try(...)` with `delegates: true`, injected through `options.limitedAgent`. The package never imports t3-workflows itself; the workflow file wires it in:
 
 ```ts
-registerPoolWorkflows({ T3: safeRuntime(T3), Effect, Schema, Option, Duration, Schedule }, config, {
+import config from "file:///home/dev/Projects/app/issue-pool.config.ts";
+import { registerPoolWorkflows } from "file:///home/dev/Projects/app/node_modules/issue-pool-dispatcher/dist/index.js";
+import { limitedAgent } from "./lib/agent-limits-v1.ts";
+
+registerPoolWorkflows({ T3, Effect, Schema, Option, Duration, Schedule }, config, {
   projectRoot: "/home/dev/Projects/app",
-  guardedRuntime: true,
+  limitedAgent,
 });
 ```
+
+- **Explicit models required.** `registerPoolWorkflows` refuses to register unless `options.limitedAgent` is a function and both `worker.model` and (when approval is configured) `approval.model` name an explicit `{ instanceId, model }`.
+- **No shared holds.** IPD keeps no provider cooldown state and neither reads nor deletes any existing `issue-pool/cooldown/` keys. `limitedAgent` waits before starting when quota is low, network is down, host load is high or admission is disarmed; on a usage limit it settles the limited thread, sleeps until reset and continues the same thread; on a transient cut-off it continues up to `cuts` times (default 3).
+- **Pool slot and claim during quota waits.** A run waiting for quota inside `limitedAgent` keeps its place in `within("<name>:agents", { limit: maxWorkers })` and its issue claim. That is intentional: all agents of a pool share the same model. Other free places in the same pool still dispatch normally.
+- **Failures and `receipt.state: "unknown"`.** A failed `limitedAgent` result routes to `recover` (or `recover-approval`). When `receipt.state` is `"unknown"`, a turn may still be running in the thread; the recovery prompt warns to check the thread before releasing or retrying, and approval stops without starting a competing thread.
+- **`providerExhausted` compatibility.** `WorkerResult.providerExhausted` stays in the schema for existing briefs and delegated-provider reports. It creates no hold and routes a blocked worker straight to `recover`.
+- **Old runs keep their pinned artifact.** Keep the original workflow module paths, definitions and config for unfinished v1 through v7 runs while registering v8 from a separate artifact.
 
 ### Approval questions in workflow version 3
 
 Use **Workflows → Needs you** in T3. The decision brief instructs the agent to leave a visible session notice before submitting a verdict. The workflow creates the question after submission and a live request check. On T3 0.1.16 the inbox owns the controls. A completed agent thread can show zero pending chat requests. A failed agent may leave no message or thread. The inbox still shows the recovery question with the issue link.
 
 - **Policy** (`human-approval`, kind `approval`). Approve releases the stated scope. Reject comments and stops. Defer and timeout leave labels unchanged. A new approval label event is needed to reconsider. The workflow requires a T3 app session stamp for a decision. A chat reply, a model result claiming consent or a CLI signal cannot approve. The stamp identifies a client session, not an individual. Grant app access only to trusted reviewers.
-- **Technical** (`recover-approval`, kind `approval-recovery`). Council failures retry after 5 and 30 minutes. Each attempt rechecks admission, capacity and the label event. Sleeping runs and open questions retain issue ownership without occupying an agent slot. After the last failure, or if a provider hold prevents retries, repair the service and check cooldowns before choosing **retry** to return the same request to intake. **Hold** parks it until a new label event. Neither choice releases work or posts a decision. Recovery stays open until answered or cancelled. Withdrawing it or supplying an unverified recovery answer parks the event.
+- **Technical** (`recover-approval`, kind `approval-recovery`). Council failures retry after 5 and 30 minutes. Each attempt rechecks admission, capacity and the label event. Usage limits are waited out inside `limitedAgent` without consuming a retry or opening a recovery question. Sleeping runs and open questions retain issue ownership without occupying an agent slot. After the last failure, repair the service and check provider settings before choosing **retry** to return the same request to intake. **Hold** parks it until a new label event. Neither choice releases work or posts a decision. Recovery stays open until answered or cancelled. Withdrawing it or supplying an unverified recovery answer parks the event.
 - **Custom clients** can project the same open question into its session. Match the environment, run ID and question name, verify the associated agent thread, and use `request.data.ipd` with `version: 3`, `runId`, `threadId` (nullable), `issueUrl` and the pinned approval label `event`. Read `request.data.body`, `request.links` and `request.choices`. Submit through the authenticated `workflowsAnswer` RPC with `runId`, `name`, `choice` and optional `reason`. Refresh on conflict or close. Never create a second prompt or forward an answer through an agent.
 
 ### Automatic worker recovery in workflow version 4
 
-Set `worker.autoRecover: true` to opt in. A blocked worker can explicitly report `retryReason` of `ci`, `preview` or `rebase` with `providerExhausted: false`. After 10 minutes and then 30 minutes the workflow can continue the original T3 thread and checkout. It retains the claim but releases pool capacity during the delay. A retry must pass host admission, provider cooldown, live eligibility, the same claim label event and PR checks. Only one matching open closing or worker-branch PR reported by that worker is allowed. A per-issue lock serializes acquisition. Every label write attempt checks live eligibility and the recorded history before claiming. The dispatcher records the pre-claim history and verifies the next claim event belongs to its GitHub identity. It rechecks duplicate-group eligibility and ownership by run key and issue URL before continuing. A custom tracker needs `workerClaimBoundary`, `workerClaimEvent` and support for `isAvailable` with `resume`.
+Set `worker.autoRecover: true` to opt in. A blocked worker can explicitly report `retryReason` of `ci`, `preview` or `rebase` with `providerExhausted: false`. After 10 minutes and then 30 minutes the workflow can continue the original T3 thread and checkout. It retains the claim but releases pool capacity during the delay. A retry must pass host admission, live eligibility, the same claim label event and PR checks. Only one matching open closing or worker-branch PR reported by that worker is allowed. A per-issue lock serializes acquisition. Every label write attempt checks live eligibility and the recorded history before claiming. The dispatcher records the pre-claim history and verifies the next claim event belongs to its GitHub identity. It rechecks duplicate-group eligibility and ownership by run key and issue URL before continuing. A custom tracker needs `workerClaimBoundary`, `workerClaimEvent` and support for `isAvailable` with `resume`.
 
-T3's exact terminal failure `the agent's turn was cut short: failed` gets one delayed probe after a shared 30-minute cooldown if the initial step returned a thread and no open work conflicts. Repeated cut-short failures and explicit provider exhaustion require operator reset. Interrupted, cancelled, ambiguous or human-dependent work never triggers automatic continuation. Unresolved work goes to **Workflows → Needs you**. A missing or replaced claim pauses reconciliation for inspection. Check paused runs before resuming. Never restore an old claim over a new owner's work.
+Transiently cut-off turns are continued directly by `limitedAgent`. Once `limitedAgent` returns a failure, the run goes to **Workflows → Needs you** (`recover`) without an extra crash probe. Interrupted, cancelled, ambiguous or human-dependent work never triggers automatic continuation. A missing or replaced claim pauses reconciliation for inspection. Check paused runs before resuming. Never restore an old claim over a new owner's work.
 
 ### Worker decisions in workflow version 5
 
@@ -65,11 +74,11 @@ This path is independent of automatic technical retries. With a known GitHub ide
 
 Every pool can wait for another owner’s PR, including pools without technical retries. Report `blocked`, `providerExhausted: false`, and `waitForPullRequest` with that PR’s canonical GitHub URL in the configured repository. Omit `retryReason`. List only your own linked work in `pullRequests`. A mention in prose never starts a wait. Use `needs-human` for actual decisions.
 
-The worker retains its claim and releases its agent slot. IPD checks the issue, claim and PR every 15 minutes for the first hour and hourly thereafter while open. Independent issue closure ends the wait. After merge or closure, IPD checks admission, cooldown, ownership, eligibility and PR state again. The original thread verifies what landed and handles remaining work under its existing permissions. A PR merge alone never closes an issue. The same PR cannot trigger repeated continuations. A tracker needs claim history and `pullRequestState` for this path. Failed lookups retry and then pause for inspection.
+The worker retains its claim and releases its agent slot. IPD checks the issue, claim and PR every 15 minutes for the first hour and hourly thereafter while open. Independent issue closure ends the wait. After merge or closure, IPD checks admission, ownership, eligibility and PR state again. The original thread verifies what landed and handles remaining work under its existing permissions. A PR merge alone never closes an issue. The same PR cannot trigger repeated continuations. A tracker needs claim history and `pullRequestState` for this path. Failed lookups retry and then pause for inspection.
 
 ### Upgrading and recovering old questions
 
-1. Keep the original module paths, definitions and config for unfinished v1 through v5 runs. Register v6 under the same workflow names from a separate artifact. Leave the version unset or use a fresh version of at least 6. T3 uses the highest version for new triggers. Old runs replay against their original definitions. An old worker recovery prompt cannot answer a scope question. Before requeueing, verify the original claim, idle thread, clean checkout and absence of conflicting work or existing PRs. Keep ambiguous cases with their owner.
+1. Keep the original module paths, definitions and config for unfinished v1 through v7 runs. Register v8 under the same workflow names from a separate artifact. Leave the version unset or use a fresh version of at least 8. T3 uses the highest version for new triggers. Old runs replay against their original definitions. An old worker recovery prompt cannot answer a scope question. Before requeueing, verify the original claim, idle thread, clean checkout and absence of conflicting work or existing PRs. Keep ambiguous cases with their owner.
 2. Keep project policy and Council procedure in `approval.brief`. Remove legacy output instructions and directions to escalate Council outages for human authorization. Confirm the new definitions loaded before touching old waits.
 3. Inspect `t3 workflow questions --kind approval`, `t3 workflow show <run>`, the current approval label event and the issue history. Leave genuine human questions for the reviewer. For an **unanswered, technical-only** old wait with the same pending event and no decision or partial release, cancel that specific run with `t3 workflow cancel <run> --reason "Retry technical failure under v3"`. Verify cancellation and that the event is unsettled before letting normal intake retry. Do not signal a decision or withdraw the old question. Withdrawal follows the old timeout path and settles the event.
 4. For a settled event, a changed request or partial effects, reconcile the issue and run first. Manual approval runs pin the current label event before launching an agent and stop if no event exists. A temporary dependency can pause a release without discarding the decision. Rejections still apply to the same blocked request. An `asking` entry reserves a question even for a run with a custom key. Cancelling a v3 question leaves that reservation in place, so use a new label event after reconciliation. An `applying` entry under `issue-pool/<name>/approval/<issue>/<event>` reserves an in-progress write. Resume its paused owner after fixing the failure. If a fresh review is intended after reconciliation, remove and re-add the approval label. Never clear a decision record to force release. Retire old registrations only after their runs end.
@@ -132,13 +141,14 @@ export default definePool({
     timeout: "7 days",                 // how long the human question stays open (default)
     brief: ({ repo, issue, url, humanName }) => `Decide ${url} ...`,
     agentTimeout: "4 hours",           // per decide-agent attempt (default); quiet defaults to 45 minutes
-    // model, runtimeMode, interactionMode, quiet: passed to the decide agent
+    model: { instanceId: "codex", model: "gpt-6.3-astra" }, // required by limitedAgent
+    // runtimeMode, interactionMode, quiet: passed through to limitedAgent
   },
   worker: {
     title: ({ issue }) => `Acme issue #${issue}`,
     brief: ({ repo, issue, title, url, branch }) => `$full-send\n\nOwn ${url} ...`,
-    // model: { instanceId, model, options }, runtimeMode, interactionMode,
-    // timeout (default "24 hours"), quiet (default "45 minutes")
+    model: { instanceId: "codex", model: "gpt-6.3-astra" }, // required by limitedAgent
+    // runtimeMode, interactionMode, timeout (default "24 hours"), quiet (default "45 minutes")
   },
   admission: {
     maxWorkers: 2,        // agents at once (workers + approval decisions)
@@ -184,9 +194,11 @@ Run it from the consuming repository (for example `bunx issue-pool workflow inst
 ```ts
 import config from "file:///home/dev/Projects/app/issue-pool.config.ts";
 import { registerPoolWorkflows } from "file:///home/dev/Projects/app/node_modules/issue-pool-dispatcher/dist/index.js";
+import { limitedAgent } from "./lib/agent-limits-v1.ts";
 
 registerPoolWorkflows({ T3, Effect, Schema, Option, Duration, Schedule }, config, {
   projectRoot: "/home/dev/Projects/app",
+  limitedAgent,
 });
 ```
 
