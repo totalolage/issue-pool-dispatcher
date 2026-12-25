@@ -799,6 +799,8 @@ export function registerPoolWorkflows(globals, config, options) {
                     brief: `${approvalConfig.brief(ctx)}\n\n${approvalVerdictGuide(humanName, `${config.repo}#${issue.number}`, attempt === delays.length)}`,
                     returns: ApprovalVerdict,
                     delegates: true,
+                    // The loop below retries a cut-off decision itself, on its own schedule.
+                    cuts: 0,
                     ...agentSettings({
                         ...approvalConfig,
                         timeout: approvalConfig.agentTimeout ?? defaultAgentTiming.decideTimeout,

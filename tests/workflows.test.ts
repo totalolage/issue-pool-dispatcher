@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
@@ -1270,7 +1270,7 @@ describe("capacity, outages and rechecks", () => {
       agents: { decide: () => human },
       asks: { "human-approval": { answeredBySession: "app", choice: "defer" } },
     });
-    expect(agentCall(result.journal, "decide")?.options).toMatchObject({ timeout: "1 hour", quiet: "45 minutes" });
+    expect(agentCall(result.journal, "decide")?.options).toMatchObject({ timeout: "1 hour", quiet: "45 minutes", cuts: 0 });
     expect(result.journal.find((e) => e.kind === "ask")?.options.timeout).toBe("3 days");
   });
 });
@@ -2002,7 +2002,11 @@ describe("limitedAgent integration", () => {
     expect(t3.registry.map(r => r.key.split("/")[1])).toEqual(["2"]);
   });
 
-  const realAgentLimitsPath = "/home/dev/Projects/t3-workflows/runtime/lib/agent-limits-v1.ts";
+  // Runs only where a t3-workflows checkout is available. Set T3_WORKFLOWS_DIR to use another one.
+  const realAgentLimitsPath = join(
+    process.env["T3_WORKFLOWS_DIR"] ?? join(homedir(), "Projects", "t3-workflows"),
+    "runtime/lib/agent-limits-v1.ts",
+  );
   test.skipIf(!existsSync(realAgentLimitsPath))(
     "runs real t3-workflows limitedAgent through a usage limit without network",
     async () => {
@@ -2077,8 +2081,8 @@ describe("limitedAgent integration", () => {
               ...host.agent,
               try: (stepName: string, opts: Record<string, unknown>) =>
                 t3.globals.Effect.suspend(() => {
-                  // Strip `delegates` if the local t3-workflows copy has not yet merged the parallel option.
-                  const { delegates: _d, ...cleanOpts } = opts;
+                  expect(opts).not.toHaveProperty("delegates");
+                  expect(opts["brief"]).not.toContain("Work alone");
                   if (stepName === "work") {
                     const tid = "t-real-1";
                     sql.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)").run(
@@ -2098,7 +2102,7 @@ describe("limitedAgent integration", () => {
                     );
                     return t3.globals.Effect.succeed({ outcome: "failed", reason: "usage limit", thread: { threadId: tid } });
                   }
-                  const tid = (cleanOpts["thread"] as { threadId: string }).threadId;
+                  const tid = (opts["thread"] as { threadId: string }).threadId;
                   const turnId = `${tid}:2`;
                   const started = iso();
                   now += 60_000;
@@ -2108,7 +2112,7 @@ describe("limitedAgent integration", () => {
                   sql.prepare("INSERT INTO workflow_steps VALUES (?, ?, 'agent', 'completed', 1, ?, NULL, ?)").run(
                     run.id, stepName, tid, iso(),
                   );
-                  return host.agent.try(stepName, cleanOpts);
+                  return host.agent.try(stepName, opts);
                 }),
             },
           };
