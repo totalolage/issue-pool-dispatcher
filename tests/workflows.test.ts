@@ -1265,12 +1265,13 @@ describe("capacity, outages and rechecks", () => {
   });
 
   test("the decide agent gets finite timing defaults and the ask keeps its own timeout", async () => {
-    const { t3 } = manualApproval(baseConfig({ approval: { model: defaultModel, brief: () => "b", timeout: "3 days", agentTimeout: "1 hour" } }));
+    const { t3, limitedCalls } = manualApproval(baseConfig({ approval: { model: defaultModel, brief: () => "b", timeout: "3 days", agentTimeout: "1 hour" } }));
     const result = await t3.execute("acme-approval", payload(5), {
       agents: { decide: () => human },
       asks: { "human-approval": { answeredBySession: "app", choice: "defer" } },
     });
-    expect(agentCall(result.journal, "decide")?.options).toMatchObject({ timeout: "1 hour", quiet: "45 minutes", cuts: 0 });
+    expect(agentCall(result.journal, "decide")?.options).toMatchObject({ timeout: "1 hour", quiet: "45 minutes" });
+    expect(limitedCalls.map(c => [c.name, c.options["cuts"]])).toEqual([["decide", 0]]);
     expect(result.journal.find((e) => e.kind === "ask")?.options.timeout).toBe("3 days");
   });
 });
