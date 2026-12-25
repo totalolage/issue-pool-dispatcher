@@ -1978,6 +1978,33 @@ describe("limitedAgent integration", () => {
     });
     expect(agentsStarted(result.journal)).toBe(0);
     expect(result.journal.filter(e => e.kind === "ask").map(e => e.name)).toEqual(["recover"]);
+    expect(result.journal.find(e => e.kind === "ask")?.options.data.body).toContain("could not continue: assigned");
+  });
+
+  test.each(["holds", "limits"])("a claim replaced while a worker waits (%s) pauses the run and keeps the label", async kind => {
+    const item = issue(1);
+    const tracker = new FakeTracker([item]);
+    const { t3 } = setup(noGap(), tracker, roomyHost, createFakeT3(), { [kind]: new Set(["work"]) });
+    const result = await t3.execute("acme-worker", payload(1), {
+      ...workDone, afterSleep: () => { tracker.workerClaimEvent = async () => 82; },
+    });
+    expect(result.outcome).toBe("paused");
+    expect(agentsStarted(result.journal)).toBe(0);
+    expect(result.journal.some(e => e.kind === "ask")).toBe(false);
+    expect(item.claimed).toBe(true);
+  });
+
+  test("an answered decision whose resume waited pauses when the issue changed meanwhile", async () => {
+    const item = issue(1);
+    const { t3 } = setup(noGap(), new FakeTracker([item]), roomyHost, createFakeT3(), { holds: new Set(["decision/1/work"]) });
+    const result = await t3.execute("acme-worker", payload(1), {
+      agents: { work: () => ({ status: "needs-human", question: "Ship?", choices: ["Yes", "No"], recommendation: "Yes", summary: "ready", pullRequests: [] }) },
+      asks: { "decision/1/answer": { choice: "Yes", answeredBySession: "app" } },
+      afterSleep: () => { Object.assign(item, { assignees: ["human"] }); },
+    });
+    expect(result.outcome).toBe("paused");
+    expect(result.reason).toContain("Worker decision saved");
+    expect(result.journal.filter(e => e.kind === "agent").map(e => e.name)).toEqual(["work"]);
   });
 
   test("a resume that waited repeats the resume check before its turn", async () => {

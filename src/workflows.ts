@@ -790,7 +790,9 @@ export function registerPoolWorkflows(
       const unknownTurn = result.outcome === "failed" && result.receipt?.state === "unknown";
       const failureSummary = unknownTurn
         ? "Agent failed and a turn may still be running. Check the worker thread before releasing."
-        : "Agent failed. Inspect the worker thread.";
+        : result.refused === true
+          ? `The worker waited for its agent and could not continue: ${result.reason}. Inspect the worker thread.`
+          : "Agent failed. Inspect the worker thread.";
       const answer = yield* ask("recover", {
         kind: "recovery",
         title: `Should a new worker take over ${config.repo}#${issue.number} · ${issue.title}?`.slice(0, 200),
