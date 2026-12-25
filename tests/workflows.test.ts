@@ -162,6 +162,8 @@ interface FakeReceipt {
 }
 
 interface FakeLimitedBehavior {
+  /** Steps that wait before their first turn, as for low quota. */
+  readonly holds?: ReadonlySet<string>;
   readonly limits?: ReadonlySet<string>;
   readonly failed?: Readonly<Record<string, { reason: string; receipt: FakeReceipt; thread?: { threadId: string } }>>;
 }
@@ -182,10 +184,25 @@ function createFakeLimitedAgent(
         if (scriptedFailure !== undefined) {
           return { outcome: "failed" as const, ...scriptedFailure };
         }
-        const { delegates: _delegates, cuts: _cuts, notAfter: _notAfter, fallback: _fallback, fallbackUnsentOnly: _fbUnsent, ...agentOpts } = rawOptions;
+        const { delegates: _delegates, cuts: _cuts, recheck, notAfter: _notAfter, fallback: _fallback, fallbackUnsentOnly: _fbUnsent, ...agentOpts } = rawOptions;
+        const check = recheck as (at: { step: string; begun: boolean }) => ReturnType<typeof T3.stop>;
+        if (behavior.holds?.has(name)) {
+          yield* T3.sleep(`limits/hold/1/${name}`, "5 hours");
+          const refused = (yield* check({ step: name, begun: false })) as string;
+          if (refused) {
+            const tid = (agentOpts["thread"] as { threadId: string } | undefined)?.threadId ?? "";
+            return { outcome: "failed" as const, reason: refused, refused: true, ...(tid && { thread: { threadId: tid } }),
+              receipt: { state: "unsent", end: "", thread: tid, turn: "", path: "", startedAt: "", endedAt: "", error: "" } satisfies FakeReceipt };
+          }
+        }
         if (behavior.limits?.has(name)) {
           const thread = (agentOpts["thread"] as { threadId: string } | undefined) ?? { threadId: `thread-${run.id}-${name}` };
           yield* T3.sleep(`limits/reset/${name}`, "30 minutes");
+          const refused = (yield* check({ step: `${name}/continue-1`, begun: true })) as string;
+          if (refused) {
+            return { outcome: "failed" as const, reason: refused, refused: true, thread,
+              receipt: { state: "finished", end: "limit", thread: thread.threadId, turn: "1", path: "", startedAt: "", endedAt: "", error: "" } satisfies FakeReceipt };
+          }
           const { model: _m, project: _p, workspace: _w, title: _t, runtimeMode: _r, interactionMode: _i, ...inThread } = agentOpts;
           const continued = yield* T3.agent.try(`${name}/continue-1`, { ...inThread, thread });
           const tid = continued.thread?.threadId ?? thread.threadId;
@@ -1906,6 +1923,88 @@ describe("limitedAgent integration", () => {
     expect(appRes.journal.filter(e => e.kind === "subject").at(-1)?.value).toEqual({ threadId: "t-maybe-live" });
   });
 
+  const agentsStarted = (journal: ReadonlyArray<{ kind: string }>) => journal.filter(e => e.kind === "agent").length;
+
+  test.each<[string, (item: PoolIssue, tracker: FakeTracker) => void]>([
+    ["closed", item => { Object.assign(item, { state: "closed", closedAt: "2026-12-25T00:00:00Z" }); }],
+    ["assigned to a person", item => { Object.assign(item, { assignees: ["human"] }); }],
+    ["sent back for approval", item => { Object.assign(item, { approval: true }); }],
+    ["given an open PR", (_, tracker) => { tracker.unavailable.set(1, "open closing pull request"); }],
+  ])("an issue %s while its worker waits for quota starts no agent and loses its claim", async (_, change) => {
+    const item = issue(1);
+    const tracker = new FakeTracker([item]);
+    const { t3 } = setup(noGap(), tracker, roomyHost, createFakeT3(), { holds: new Set(["work"]) });
+    const result = await t3.execute("acme-worker", payload(1), { ...workDone, afterSleep: () => change(item, tracker) });
+    expect(result.outcome).toBe("stopped");
+    expect(result.reason).toContain("issue changed while waiting for the agent");
+    expect(agentsStarted(result.journal)).toBe(0);
+    expect(item.claimed).toBe(false);
+    expect(result.journal.some(e => e.kind === "ask")).toBe(false);
+  });
+
+  test("a worker whose wait ends on a full host waits for room and then starts", async () => {
+    const item = issue(1);
+    let disk = 500_000;
+    const probe: HostProbe = { ...roomyHost, diskMiB: async () => disk };
+    const { t3 } = setup(noGap(), new FakeTracker([item]), probe, createFakeT3(), { holds: new Set(["work"]) });
+    const result = await t3.execute("acme-worker", payload(1), {
+      agents: { work: () => { Object.assign(item, { state: "closed" }); return workDone.agents.work(); } },
+      afterSleep: name => { disk = name.startsWith("limits/hold/") || name.endsWith("/1") ? 100 : 500_000; },
+    });
+    expect(result.outcome).toBe("completed");
+    expect(result.journal.filter(e => e.kind === "sleep").map(e => e.name)).toEqual([
+      "limits/hold/1/work", "recheck/work/admission-wait/1", "recheck/work/admission-wait/2",
+    ]);
+  });
+
+  test("a worker cut off by a limit continues although its own PR is open", async () => {
+    const item = issue(1);
+    const tracker = new FakeTracker([item]);
+    const { t3 } = setup(noGap(), tracker, roomyHost, createFakeT3(), { limits: new Set(["work"]) });
+    const result = await t3.execute("acme-worker", payload(1), {
+      agents: { "work/continue-1": () => { Object.assign(item, { state: "closed" }); return workDone.agents.work(); } },
+      afterSleep: () => { tracker.unavailable.set(1, "open worker branch pull request"); },
+    });
+    expect(result.outcome).toBe("completed");
+    expect(agentsStarted(result.journal)).toBe(1);
+  });
+
+  test("a worker cut off by a limit does not continue on an issue a person took over", async () => {
+    const item = issue(1);
+    const { t3 } = setup(noGap(), new FakeTracker([item]), roomyHost, createFakeT3(), { limits: new Set(["work"]) });
+    const result = await t3.execute("acme-worker", payload(1), {
+      afterSleep: () => { Object.assign(item, { assignees: ["human"] }); },
+      asks: { recover: { choice: "Stop automatic work and keep the issue reserved for manual follow-up" } },
+    });
+    expect(agentsStarted(result.journal)).toBe(0);
+    expect(result.journal.filter(e => e.kind === "ask").map(e => e.name)).toEqual(["recover"]);
+  });
+
+  test("a resume that waited repeats the resume check before its turn", async () => {
+    const item = issue(1);
+    const config = noGap({ worker: { ...baseConfig().worker, autoRecover: true } });
+    const { t3 } = setup(config, new FakeTracker([item]), roomyHost, createFakeT3(), { holds: new Set(["retry/1/work"]) });
+    const result = await t3.execute("acme-worker", payload(1), {
+      agents: { work: () => ({ status: "blocked", summary: "CI flake", providerExhausted: false, retryReason: "ci", pullRequests: [] }) },
+      afterSleep: name => { if (name.startsWith("limits/hold/")) Object.assign(item, { assignees: ["human"] }); },
+      asks: { recover: { choice: "Stop automatic work and keep the issue reserved for manual follow-up" } },
+    });
+    expect(result.journal.filter(e => e.kind === "agent").map(e => e.name)).toEqual(["work"]);
+    expect(result.journal.some(e => e.name === "recheck/retry/1/work/ownership")).toBe(true);
+    expect(result.journal.filter(e => e.kind === "ask").map(e => e.name)).toEqual(["recover"]);
+  });
+
+  test("an approval request withdrawn during a quota wait starts no decision agent", async () => {
+    const tracker = new FakeTracker([issue(5, { approval: true, labels: ["approval-needed"] })]);
+    tracker.events.set(5, 91);
+    const { t3 } = setup(noGap(), tracker, roomyHost, createFakeT3(), { holds: new Set(["decide"]) });
+    const result = await t3.execute("acme-approval", { ...payload(5), event: 91 }, {
+      agents: { decide: () => verdict() }, afterSleep: () => { tracker.events.set(5, 92); },
+    });
+    expect(result).toMatchObject({ outcome: "stopped", reason: "approval request changed before release" });
+    expect(agentsStarted(result.journal)).toBe(0);
+  });
+
   test("approval usage limit does not consume a retry or open a recovery question", async () => {
     const tracker = new FakeTracker([issue(5, { approval: true, labels: ["approval-needed"] })]);
     tracker.events.set(5, 91);
@@ -2151,6 +2250,22 @@ describe("limitedAgent integration", () => {
         expect(agentCall(result.journal, "work/continue-1")?.options.thread).toEqual({ threadId: "t-real-1" });
         expect(result.journal.some(e => e.kind === "ask")).toBe(false);
         expect(cooldowns(t3.store)).toEqual([]);
+        expect(item.claimed).toBe(false);
+        expect(result.journal.some(e => e.name === "recheck/work/continue-1/ownership")).toBe(true);
+
+        // Quota is used up before the first turn, and a person takes the issue during the wait.
+        Object.assign(item, { state: "open", closedAt: null });
+        const quota = (percent: number) => writeFileSync(
+          join(root, "caches", "delegation-quota", "windows-v2.json"),
+          JSON.stringify({ data: { Codex: { weekly: [percent, now / 1000 + 86400, now / 1000 - 1] } } }),
+        );
+        quota(0);
+        const refused = await t3.execute("acme-worker", payload(1), {
+          ...workDone,
+          afterSleep: () => { Object.assign(item, { assignees: ["human"] }); quota(80); },
+        });
+        expect(refused).toMatchObject({ outcome: "stopped" });
+        expect(refused.journal.some(e => e.kind === "agent")).toBe(false);
         expect(item.claimed).toBe(false);
       } finally {
         db?.close();

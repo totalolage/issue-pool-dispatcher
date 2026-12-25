@@ -17,7 +17,8 @@ export interface RegisterOptions {
     /**
      * t3-workflows' `limitedAgent` (`import { limitedAgent } from "./lib/agent-limits-v1.ts"`).
      * Runs every pool agent on the primary T3 server and handles quota admission,
-     * usage-limit waits and cut-off turn continuations.
+     * usage-limit waits and cut-off turn continuations. It must support
+     * `recheck`, which repeats the pool's live checks after a wait.
      */
     readonly limitedAgent: (T3: Any, run: {
         id: string;

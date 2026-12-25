@@ -349,6 +349,23 @@ export function registerPoolWorkflows(globals, config, options) {
         }
         return decision;
     });
+    /**
+     * Host admission after `limitedAgent` waited. The run already owns its issue
+     * and pool place, so it waits for the host instead of giving up. The launch
+     * gap also spreads out workers that wake at the same quota reset.
+     */
+    const readmit = (stepName, token) => Effect.gen(function* () {
+        if (limits === null)
+            return;
+        for (let attempt = 0;; attempt++) {
+            if (attempt > 0) {
+                yield* sleep(`recheck/${stepName}/admission-wait/${attempt}`, attempt > limits.maxRetries ? "15 minutes" : limits.retryDelay);
+            }
+            const decision = (yield* step(`recheck/${stepName}/admission/${attempt}`, { returns: Admission }, admitOnce(limits, token)));
+            if (decision.admitted)
+                return;
+        }
+    });
     const issueContext = (repo, issue) => ({
         repo,
         issue: issue.number,
@@ -415,6 +432,36 @@ export function registerPoolWorkflows(globals, config, options) {
             throw new Error("Tracker cannot verify the overlapping PR");
         return tracker.pullRequestState(number);
     });
+    /**
+     * Why a worker that waited may not start now, or "". Once work has begun, the
+     * worker's own unreported PR or branch is expected, so only ownership counts.
+     */
+    const ownershipProblem = (issue, runId, claim, begun) => Effect.gen(function* () {
+        if (!begun && claim !== null) {
+            const { event, reason } = yield* verifiedClaim(issue, runId, null);
+            return event === claim ? "" : reason;
+        }
+        if (!begun && !(yield* workerCandidate(issue.number, runId, true)))
+            return "issue no longer eligible";
+        return yield* withServices(async ({ tracker }) => {
+            const current = await tracker.readIssue(issue.number);
+            if (current.state !== "open")
+                return "issue closed";
+            if (current.assignees.length > 0)
+                return "assigned";
+            if (current.approval)
+                return "awaiting approval";
+            if (!current.claimed || (claim !== null && await claimEvent(tracker, issue.number) !== claim))
+                return "claim missing or changed";
+            return "";
+        });
+    });
+    const recheckOwnership = (issue, runId, claim) => ({ step: name, begun }) => Effect.gen(function* () {
+        yield* readmit(name, `${runId}/recheck/${name}`);
+        return yield* step(`recheck/${name}/ownership`, { returns: S.String, retry }, ownershipProblem(issue, runId, claim, begun));
+    });
+    /** `limitedAgent` waited, the live checks then refused the start, and no work on the task had begun. */
+    const refusedUnsent = (result) => result.outcome === "failed" && result.refused === true && result.receipt?.state === "unsent";
     const worker = workflow(names.worker, { version, payload: IssuePayload, asks: { recovery: "Issue needs follow-up", "worker-decision": "Worker needs your decision" } }, Effect.fn(function* (issue, run) {
         // Validate before the first side effect, including on journal replay.
         if (issueFromUrl(issue.url) !== issue.number)
@@ -481,8 +528,14 @@ export function registerPoolWorkflows(globals, config, options) {
                 brief: `${config.worker.brief(ctx)}\n\n${guide}`,
                 returns: WorkerResult,
                 delegates: true,
+                recheck: recheckOwnership(issue, run.id, claim ?? null),
                 ...agentSettings({ ...config.worker, ...timing }),
             });
+            if (refusedUnsent(result)) {
+                // Nothing was started. Give the issue back unless somebody else holds the claim by now.
+                yield* reconcileClaim("release-refused", issue.number, "release", claim);
+                return { stopped: `issue changed while waiting for the agent: ${result.reason}` };
+            }
             return { stopped: null, result, claim };
         })));
         if (outcome.stopped !== null)
@@ -572,7 +625,7 @@ export function registerPoolWorkflows(globals, config, options) {
                 const admission = (yield* admit(run.id, prefix, token));
                 if (!decision && !admission.admitted)
                     return dependency ? "defer" : null;
-                const safe = yield* step(`${prefix}availability`, { returns: S.Boolean, retry }, Effect.gen(function* () {
+                const mayResume = (name, token) => step(name, { returns: S.Boolean, retry }, Effect.gen(function* () {
                     const refuse = (reason) => decision
                         ? Effect.fail(new Error(`Worker decision saved. ${reason}`))
                         : Effect.succeed(false);
@@ -595,16 +648,27 @@ export function registerPoolWorkflows(globals, config, options) {
                     }
                     return true;
                 }));
-                if (!safe)
+                if (!(yield* mayResume(`${prefix}availability`, token)))
                     return dependency ? "defer" : null;
-                return yield* limitedAgent(T3, run).try(`${prefix}work`, {
+                const next = yield* limitedAgent(T3, run).try(`${prefix}work`, {
                     thread: result.thread,
                     issue: { project: projectRoot, url: issue.url },
                     brief: `${brief}\n\n${guide}`,
                     returns: WorkerResult,
                     delegates: true,
+                    // Before this turn begins, a wait repeats the full resume check, which can also pause the run.
+                    recheck: (at) => at.begun
+                        ? recheckOwnership(issue, run.id, claim ?? null)(at)
+                        : Effect.gen(function* () {
+                            const again = `${run.id}/recheck/${at.step}`;
+                            yield* readmit(at.step, again);
+                            return (yield* mayResume(`recheck/${at.step}/ownership`, again)) ? "" : "issue changed while waiting for the agent";
+                        }),
                     ...timing,
                 });
+                if (refusedUnsent(next))
+                    return dependency ? "defer" : null;
+                return next;
             }));
             if (resumed === "defer") {
                 yield* sleep(`worker-backoff/${prefix}defer`, "15 minutes");
@@ -746,9 +810,8 @@ export function registerPoolWorkflows(globals, config, options) {
             return { issue: issue.number, approved: kind };
         });
         let threadId = null;
-        let threadEnv = null;
         const binding = () => ({
-            version: 3, runId: run.id, threadId, ...(threadEnv ? { environment: threadEnv } : {}), issueUrl: issue.url, event,
+            version: 3, runId: run.id, threadId, issueUrl: issue.url, event,
         });
         const issueLinks = [{ label: `${config.repo}#${issue.number}`, url: issue.url }];
         const recover = (diagnostic) => Effect.gen(function* () {
@@ -801,6 +864,10 @@ export function registerPoolWorkflows(globals, config, options) {
                     delegates: true,
                     // The loop below retries a cut-off decision itself, on its own schedule.
                     cuts: 0,
+                    recheck: ({ step: name }) => Effect.gen(function* () {
+                        yield* readmit(name, `${run.id}/recheck/${name}`);
+                        return (yield* stillRequested(`recheck/${name}/availability`)) ? "" : "approval request changed before release";
+                    }),
                     ...agentSettings({
                         ...approvalConfig,
                         timeout: approvalConfig.agentTimeout ?? defaultAgentTiming.decideTimeout,
@@ -808,6 +875,8 @@ export function registerPoolWorkflows(globals, config, options) {
                     }),
                 });
                 if (result.outcome === "failed") {
+                    if (result.refused === true)
+                        return { stopped: result.reason };
                     const unknownTurn = result.receipt?.state === "unknown";
                     const terminal = unknownTurn || attempt === delays.length;
                     const thread = result.thread ?? (result.receipt?.thread ? { threadId: result.receipt.thread } : undefined);
@@ -833,7 +902,6 @@ export function registerPoolWorkflows(globals, config, options) {
         for (let attempt = 0;; attempt++) {
             const decision = (yield* attemptDecision(attempt));
             threadId = decision.thread?.threadId || threadId;
-            threadEnv = decision.thread?.environment || threadEnv;
             if (decision.stopped) {
                 return yield* stop(decision.stopped);
             }
