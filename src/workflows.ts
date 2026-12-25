@@ -17,6 +17,7 @@ import { planDispatch, planIntake, sourceMarker } from "./planning.ts";
 import { defaultServices, type PoolServices, type ServicesFactory } from "./runtime.ts";
 import type { IntakeAction, PoolIssue, SourceLinks } from "./tracker.ts";
 import {
+  type AgentModel,
   type AgentSettings,
   type ApprovalBriefContext,
   defaultAgentTiming,
@@ -49,19 +50,19 @@ export interface WorkflowGlobals {
 export interface RegisterOptions {
   /** Absolute path of the project the pool works on (agent `project`, git origin check, collector root). */
   readonly projectRoot: string;
+  /**
+   * t3-workflows' `limitedAgent` (`import { limitedAgent } from "./lib/agent-limits-v1.ts"`).
+   * Runs every pool agent on the primary T3 server and handles quota admission,
+   * usage-limit waits and cut-off turn continuations. It must support
+   * `recheck`, which repeats the pool's live checks after a wait.
+   */
+  readonly limitedAgent: (T3: Any, run: { id: string }) => {
+    try(name: string, options: Record<string, unknown>): Any;
+  };
   /** Overrides how steps reach GitHub (tests). */
   readonly services?: ServicesFactory | undefined;
   /** Overrides host readings for the admission guard (tests). */
   readonly hostProbe?: HostProbe | undefined;
-  /**
-   * Set when `globals.T3` is t3-workflows' `safeRuntime(T3)`. Its agent owns
-   * quota admission, machine load and quota recovery questions, and its
-   * isolated worker peer cannot bind primary-environment issues. Agents then
-   * get no `issue` option (`subject` still links each run to its issue), and
-   * the pool neither reads nor writes `issue-pool/cooldown/` holds. The pool
-   * limit and host admission (including free disk) still apply.
-   */
-  readonly guardedRuntime?: boolean | undefined;
 }
 
 export interface PoolWorkflowNames {
@@ -108,6 +109,11 @@ export const runKeys = {
   worker: (issue: number, intakeRunId: string) => `issue/${issue}/worker/${intakeRunId}/`,
 } as const;
 
+const hasExplicitModel = (model: AgentModel | undefined): boolean =>
+  model !== undefined &&
+  typeof model.instanceId === "string" && model.instanceId.trim() !== "" &&
+  typeof model.model === "string" && model.model.trim() !== "";
+
 /** Throws a descriptive error for a config the workflows cannot run. */
 export function validatePoolConfig(config: PoolConfig): void {
   const problems: string[] = [];
@@ -119,12 +125,20 @@ export function validatePoolConfig(config: PoolConfig): void {
     problems.push("workflow.name must be lowercase letters, digits and '-' (max 63)");
   }
   const version = config.workflow?.version ?? poolWorkflowsVersion;
-  if (!Number.isSafeInteger(version) || version < poolWorkflowsVersion) problems.push("workflow.version must be an integer of at least 6");
+  if (!Number.isSafeInteger(version) || version < poolWorkflowsVersion) {
+    problems.push(`workflow.version must be an integer of at least ${poolWorkflowsVersion}`);
+  }
   if (typeof config.worker?.title !== "function" || typeof config.worker?.brief !== "function") {
     problems.push("worker.title and worker.brief must be functions");
   }
+  if (!hasExplicitModel(config.worker?.model)) {
+    problems.push("worker.model must specify instanceId and model");
+  }
   if (config.approval !== undefined && typeof config.approval.brief !== "function") {
     problems.push("approval.brief must be a function");
+  }
+  if (config.approval !== undefined && !hasExplicitModel(config.approval.model)) {
+    problems.push("approval.model must specify instanceId and model");
   }
   if (config.worker?.autoRecover !== undefined && typeof config.worker.autoRecover !== "boolean") {
     problems.push("worker.autoRecover must be a boolean");
@@ -188,7 +202,7 @@ export function normalizeSignals(signals: ReadonlyArray<Signal>): Signal[] {
 /** Library-owned instructions appended to the worker brief. */
 export const workerResultGuide = `Submit the structured result only when your work on this issue is finished:
 - status: "completed" (fixed, merged or closed with a verified disposition), "not-actionable", "needs-human" (handed to a person), or "blocked".
-- providerExhausted: true only if this agent provider ran out of usage quota. Exclude product limits and external APIs.
+- providerExhausted: true if a delegated agent provider ran out of usage quota (the workflow handles this worker's own usage limits automatically). Exclude product limits and external APIs.
 - summary: what you did and the outcome. pullRequests: URLs of the pull requests you opened.
 For a decision or manual step, immediately submit needs-human. This supersedes instructions to ask in chat or settle the thread. Provide question (one precise question), choices (2–5 distinct concise actions, or [] for written input), recommendation, summary and pullRequests. Never include secrets. Leave a short notice with the question and recommendation directing the user to Workflows → Needs you. The workflow asks once and returns the answer here. Do not separately prompt, wait in chat or treat a request as permission.
 When another owner's same-repository PR covers this work, do not compete or ask a person to manage the queue. Verify the overlap, then submit blocked with waitForPullRequest set to its exact https://github.com/OWNER/REPO/pull/NUMBER URL, providerExhausted false and no retryReason. Include only your own open linked PR in pullRequests, or [] if none. Never include the other PR or unrelated bot drafts in pullRequests. Explain the overlap in summary. IPD will wait for closure and return here for verification. Never use this for cancellations, uncertain ownership, your own checks or a pending decision.
@@ -225,8 +239,8 @@ function agentSettings(settings: AgentSettings): Record<string, unknown> {
 
 /**
  * Registers `<name>-intake`, `<name>-approval` and `<name>-worker` with T3.
- * Call it from a workflow file with the injected globals:
- * `registerPoolWorkflows({ T3, Effect, Schema, Option, Duration, Schedule }, config, { projectRoot })`.
+ * Call it from a workflow file with the injected globals and t3-workflows' `limitedAgent`:
+ * `registerPoolWorkflows({ T3, Effect, Schema, Option, Duration, Schedule }, config, { projectRoot, limitedAgent })`.
  */
 export function registerPoolWorkflows(
   globals: WorkflowGlobals,
@@ -237,16 +251,17 @@ export function registerPoolWorkflows(
   if (typeof options?.projectRoot !== "string" || !options.projectRoot.startsWith("/")) {
     throw new Error("registerPoolWorkflows needs an absolute projectRoot");
   }
+  if (typeof options.limitedAgent !== "function") {
+    throw new Error("registerPoolWorkflows requires options.limitedAgent (t3-workflows' limitedAgent)");
+  }
   const { T3, Effect, Schema: S, Option, Schedule } = globals;
-  const { workflow, step, agent, ask, sleep, title, subject, tags, stop, skip, within, store, start, runs, every, Tick } =
+  const { workflow, step, ask, sleep, title, subject, tags, stop, skip, within, store, start, runs, every, Tick } =
     T3;
 
   const projectRoot = options.projectRoot;
+  const limitedAgent = options.limitedAgent;
   const services: ServicesFactory = options.services ?? defaultServices;
   const probe = options.hostProbe;
-  const guarded = options.guardedRuntime === true;
-  /** The guarded runtime's worker peer rejects `issue`; `subject(issue.url)` links the run instead. */
-  const issueBinding = (url: string) => guarded ? {} : { issue: { project: projectRoot, url } };
   const names = poolWorkflowNames(config.workflow.name);
   const version = config.workflow.version ?? poolWorkflowsVersion;
   const labels = resolveLabels(config);
@@ -424,6 +439,23 @@ export function registerPoolWorkflows(
       return decision as AdmissionDecision;
     });
 
+  /**
+   * Host admission after `limitedAgent` waited. The run already owns its issue
+   * and pool place, so it waits for the host instead of giving up. The launch
+   * gap also spreads out workers that wake at the same quota reset.
+   */
+  const readmit = (stepName: string, token: string) =>
+    Effect.gen(function* () {
+      if (limits === null) return;
+      for (let attempt = 0;; attempt++) {
+        if (attempt > 0) {
+          yield* sleep(`recheck/${stepName}/admission-wait/${attempt}`, attempt > limits.maxRetries ? "15 minutes" : limits.retryDelay);
+        }
+        const decision = (yield* step(`recheck/${stepName}/admission/${attempt}`, { returns: Admission }, admitOnce(limits, token))) as AdmissionDecision;
+        if (decision.admitted) return;
+      }
+    });
+
   const issueContext = (repo: RepositoryInfo, issue: { number: number; title: string; url: string }) => ({
     repo,
     issue: issue.number,
@@ -440,43 +472,6 @@ export function registerPoolWorkflows(
         return null;
       }),
     );
-
-  // A cut-short turn can hide provider exhaustion. The agent result alone
-  // cannot tell us when quota resets. Use an operator-reset hold in that case.
-  const exhaustion = /quota|usage[ -]limit|rate[ -]limit|provider limit|turn was cut short|resource.exhausted/i;
-  // Legacy worker reports may predate the structured flag. Accept known
-  // provider messages, never an arbitrary mention of a product quota.
-  const legacyLimit = /you['’]ve hit your usage limit|individual quota reached|(?:codex|antigravity|claude|provider|model) (?:usage limit|quota) (?:reached|exceeded|exhausted)/i;
-  const cooldown = (settings: AgentSettings) =>
-    store.entry(`issue-pool/cooldown/${settings.model?.instanceId ?? config.repo}/${settings.model?.model ?? "default"}`, S.Number);
-  // Under the guarded runtime, quota admission and recovery belong to its agent.
-  const guardedStopReason = (error: unknown): string | null => {
-    if (error === null || typeof error !== "object") return null;
-    const e = error as { _tag?: unknown; outcome?: unknown; skipped?: unknown; reason?: unknown };
-    if (typeof e.reason !== "string") return null;
-    if (e._tag === "WorkflowStop" && e.skipped !== true) return e.reason;
-    if (e.outcome === "stopped") return e.reason;
-    return null;
-  };
-  const runAgent = (name: string, options: Record<string, unknown>) =>
-    guarded
-      ? Effect.catch(agent.try(name, options), (error: unknown) => {
-          const reason = guardedStopReason(error);
-          return reason === null
-            ? Effect.fail(error)
-            : Effect.succeed({ outcome: "failed" as const, reason, guardedStop: true });
-        })
-      : agent.try(name, options);
-  const backoff = (settings: AgentSettings, exhausted: boolean, prefix = "") => guarded ? Effect.succeed(null) :
-    step(`${prefix}provider-backoff`, { returns: S.Null }, Effect.gen(function* () {
-      const until = exhausted ? Number.MAX_SAFE_INTEGER : Date.now() + 30 * 60_000;
-      yield* cooldown(settings).update((old: Any) => Option.isSome(old) ? Math.max(old.value, until) : until);
-      return null;
-    }));
-  const cooling = (settings: AgentSettings) => guarded ? Effect.succeed(false) : Effect.gen(function* () {
-    const until = yield* cooldown(settings).get;
-    return Option.isSome(until) && until.value > Date.now();
-  });
 
   // Preserve evidence for duplicate suppression across claim cleanup. Tie it
   // to this particular closure, never a later reopening of the same issue.
@@ -527,23 +522,39 @@ export function registerPoolWorkflows(
     timeout: config.worker.timeout ?? defaultAgentTiming.workerTimeout,
     quiet: config.worker.quiet ?? defaultAgentTiming.quiet,
   };
-  // T3 reports interruption, cancellation and a turn that could still be
-  // running separately. Only this exact terminal failure gets one probe.
-  const died = (result: Any) => result.outcome === "failed" &&
-    result.reason === "the agent's turn was cut short: failed" && !!result.thread?.threadId;
-  const workerBackoff = (result: Any, probe: boolean, prefix = "") => Effect.gen(function* () {
-    if (result.outcome === "failed") {
-      yield* backoff(config.worker, !probe && exhaustion.test(result.reason), prefix);
-    } else if (["blocked", "needs-human"].includes(result.value.status) &&
-        (result.value.providerExhausted ?? legacyLimit.test(result.value.summary))) {
-      yield* backoff(config.worker, true, prefix);
-    }
-  });
   const pullNumber = (url: string) => repositoryPullNumber(config.repo, url);
   const pullState = (number: number) => withServices(async ({ tracker }) => {
     if (!tracker.pullRequestState) throw new Error("Tracker cannot verify the overlapping PR");
     return tracker.pullRequestState(number);
   });
+  /**
+   * Why a worker that waited may not start now, or "". Once work has begun, the
+   * worker's own unreported PR or branch is expected, so only ownership counts.
+   */
+  const ownershipProblem = (issue: PoolRunPayload, runId: string, claim: number | null, begun: boolean) =>
+    Effect.gen(function* () {
+      if (!begun && claim !== null) {
+        const { event, reason } = yield* verifiedClaim(issue, runId, null);
+        return event === claim ? "" : reason;
+      }
+      if (!begun && !(yield* workerCandidate(issue.number, runId, true))) return "issue no longer eligible";
+      return yield* withServices(async ({ tracker }) => {
+        const current = await tracker.readIssue(issue.number);
+        if (current.state !== "open") return "issue closed";
+        if (current.assignees.length > 0) return "assigned";
+        if (current.approval) return "awaiting approval";
+        if (!current.claimed || (claim !== null && await claimEvent(tracker, issue.number) !== claim)) return "claim missing or changed";
+        return "";
+      });
+    });
+  const recheckOwnership = (issue: PoolRunPayload, runId: string, claim: number | null) =>
+    ({ step: name, begun }: { step: string; begun: boolean }) => Effect.gen(function* () {
+      yield* readmit(name, `${runId}/recheck/${name}`);
+      return yield* step(`recheck/${name}/ownership`, { returns: S.String, retry }, ownershipProblem(issue, runId, claim, begun));
+    });
+  /** `limitedAgent` waited, the live checks then refused the start, and no work on the task had begun. */
+  const refusedUnsent = (result: Any): boolean => result.outcome === "failed" && result.refused === true && result.receipt?.state === "unsent";
+
   const worker = workflow(
     names.worker,
     { version, payload: IssuePayload, asks: { recovery: "Issue needs follow-up", "worker-decision": "Worker needs your decision" } },
@@ -614,16 +625,22 @@ export function registerPoolWorkflows(
                   return event;
                 }));
             })) : yield* labelStep("claim", issue.number, labels.claim, "add");
-          const result = yield* runAgent("work", {
+          const result = yield* limitedAgent(T3, run).try("work", {
             project: projectRoot,
-            ...issueBinding(issue.url),
+            issue: { project: projectRoot, url: issue.url },
             title: config.worker.title(ctx),
             workspace,
             brief: `${config.worker.brief(ctx)}\n\n${guide}`,
             returns: WorkerResult,
+            delegates: true,
+            recheck: recheckOwnership(issue, run.id, claim ?? null),
             ...agentSettings({ ...config.worker, ...timing }),
           });
-          yield* workerBackoff(result, automatic && claim !== null && died(result));
+          if (refusedUnsent(result)) {
+            // Nothing was started. Give the issue back unless somebody else holds the claim by now.
+            yield* reconcileClaim("release-refused", issue.number, "release", claim);
+            return { stopped: `issue changed while waiting for the agent: ${result.reason}` };
+          }
           return { stopped: null, result, claim };
         }),
       )) as { stopped: string | null; result?: Any; claim?: number | null };
@@ -644,7 +661,6 @@ export function registerPoolWorkflows(
         }
         const claim = outcome.claim;
         const decision = result.outcome === "done" && result.value.status === "needs-human";
-        const crash = died(result);
         const pulls: string[] = result.outcome === "failed" ? [] : result.value.pullRequests;
         const knownPR = pulls.length <= 1 && pulls.every(url => pullNumber(url) !== null);
         const overlap = result.outcome === "done" && result.value.status === "blocked"
@@ -697,11 +713,10 @@ export function registerPoolWorkflows(
           brief = `The overlapping PR ${overlap} is ${state === "merged" ? "merged" : "closed without merging"}. Recheck that PR and all active owners, fetch origin/${baseBranch} and verify the actual acceptance criteria for ${config.repo}#${issue.number}. Closure alone proves nothing. If fully satisfied, record the evidence and close the issue only if project policy permits. Otherwise finish only the remaining work under the original instructions. Respect approvals, never duplicate work or change another owner's PR. No human permission was granted.`;
         } else {
           if (!automatic || claim == null || !result.thread?.threadId || attempt >= 2 || !knownPR) break;
-          if (crash && attempt > 0) break;
-          if (!crash && (result.outcome !== "done" || result.value.status !== "blocked" ||
-              !result.value.retryReason || result.value.providerExhausted !== false)) break;
+          if (result.outcome !== "done" || result.value.status !== "blocked" ||
+              !result.value.retryReason || result.value.providerExhausted !== false) break;
           prefix = `retry/${++attempt}/`;
-          yield* sleep(`worker-backoff/${attempt}`, crash || attempt > 1 ? "30 minutes" : "10 minutes");
+          yield* sleep(`worker-backoff/${attempt}`, attempt > 1 ? "30 minutes" : "10 minutes");
           brief = `Resume ${config.repo}#${issue.number} in this checkout after a technical failure. Verify ownership and inspect existing work, PRs and active checks first. Stop for human follow-up if anything is ambiguous, cancelled or needs permission. Never duplicate a PR, a running job or another owner's work. Fetch origin/${baseBranch}, rebase if needed, fix failures, repeat checks and independent review, then follow the original instructions through completion.`;
         }
         const resumed = yield* within(agentPool, { limit: maxWorkers }, Effect.gen(function* () {
@@ -710,12 +725,11 @@ export function registerPoolWorkflows(
           const token = `${run.id}/${prefix}resume`;
           const admission = (yield* admit(run.id, prefix, token)) as AdmissionDecision;
           if (!decision && !admission.admitted) return dependency ? "defer" : null;
-          const safe = yield* step(`${prefix}availability`, { returns: S.Boolean, retry },
+          const mayResume = (name: string, token: string) => step(name, { returns: S.Boolean, retry },
             Effect.gen(function* () {
               const refuse = (reason: string) => decision
                 ? Effect.fail(new Error(`Worker decision saved. ${reason}`))
                 : Effect.succeed(false);
-              if (yield* cooling(config.worker)) return yield* refuse("Worker provider cooling down.");
               const { event, reason } = yield* verifiedClaim(issue, run.id, pulls[0] ?? null);
               if (event !== claim) {
                 if (dependency) {
@@ -732,14 +746,24 @@ export function registerPoolWorkflows(
               }
               return true;
             }));
-          if (!safe) return dependency ? "defer" : null;
-          const next = yield* runAgent(`${prefix}work`, {
+          if (!(yield* mayResume(`${prefix}availability`, token))) return dependency ? "defer" : null;
+          const next = yield* limitedAgent(T3, run).try(`${prefix}work`, {
             thread: result.thread,
+            issue: { project: projectRoot, url: issue.url },
             brief: `${brief}\n\n${guide}`,
             returns: WorkerResult,
+            delegates: true,
+            // Before this turn begins, a wait repeats the full resume check, which can also pause the run.
+            recheck: (at: { step: string; begun: boolean }) => at.begun
+              ? recheckOwnership(issue, run.id, claim ?? null)(at)
+              : Effect.gen(function* () {
+                const again = `${run.id}/recheck/${at.step}`;
+                yield* readmit(at.step, again);
+                return (yield* mayResume(`recheck/${at.step}/ownership`, again)) ? "" : "issue changed while waiting for the agent";
+              }),
             ...timing,
           });
-          yield* workerBackoff(next, false, prefix);
+          if (refusedUnsent(next)) return dependency ? "defer" : null;
           return next;
         }));
         if (resumed === "defer") {
@@ -763,14 +787,22 @@ export function registerPoolWorkflows(
       }
       yield* tags(["needs-attention"]);
       const release = "Release for a new worker after eligibility checks";
+      const unknownTurn = result.outcome === "failed" && result.receipt?.state === "unknown";
+      const failureSummary = unknownTurn
+        ? "Agent failed and a turn may still be running. Check the worker thread before releasing."
+        : result.refused === true
+          ? `The worker waited for its agent and could not continue: ${result.reason}. Inspect the worker thread.`
+          : "Agent failed. Inspect the worker thread.";
       const answer = yield* ask("recover", {
         kind: "recovery",
         title: `Should a new worker take over ${config.repo}#${issue.number} · ${issue.title}?`.slice(0, 200),
         choices: [release, "Stop automatic work and keep the issue reserved for manual follow-up"],
         links: [{ label: `${config.repo}#${issue.number}`, url: issue.url }],
         data: {
-          ...(result.outcome === "failed" ? { status: "agent failed", issue: issue.url } : result.value),
-          body: `${result.outcome === "failed" ? `Agent failed. Inspect the worker thread${guarded ? "" : " and provider cooldown"}.` : result.value.summary}\nRelease only if nobody else is working on this issue. Otherwise keep it reserved. Both choices end this worker. Neither merges or closes anything.`,
+          ...(result.outcome === "failed"
+            ? { status: "agent failed", issue: issue.url, ...(result.receipt ? { receipt: result.receipt } : {}) }
+            : result.value),
+          body: `${result.outcome === "failed" ? failureSummary : result.value.summary}\nRelease only if nobody else is working on this issue. Otherwise keep it reserved. Both choices end this worker. Neither merges or closes anything.`,
         },
       });
       const requeue = Option.isSome(answer) && answer.value.choice === release;
@@ -880,15 +912,14 @@ export function registerPoolWorkflows(
       });
 
       let threadId: string | null = null;
-      let threadEnv: string | null = null;
       const binding = () => ({
-        version: 3, runId: run.id, threadId, ...(threadEnv ? { environment: threadEnv } : {}), issueUrl: issue.url, event,
+        version: 3, runId: run.id, threadId, issueUrl: issue.url, event,
       });
       const issueLinks = [{ label: `${config.repo}#${issue.number}`, url: issue.url }];
       const recover = (diagnostic: string) => Effect.gen(function* () {
         if (!(yield* reserveQuestion("before-recovery"))) return yield* stop("approval no longer pending");
-        if (!guarded && threadId) yield* subject({ threadId });
-        const instructions = "Check Council, provider settings and cooldowns. Retry returns the request to intake. Hold waits for a new approval label event. Neither choice approves the issue.";
+        if (threadId) yield* subject({ threadId });
+        const instructions = "Check Council and provider settings. Retry returns the request to intake. Hold waits for a new approval label event. Neither choice approves the issue.";
         const response = yield* ask("recover-approval", {
           title: `Repair Council or retry approval for ${config.repo}#${issue.number}`.slice(0, 200),
           kind: "approval-recovery",
@@ -922,16 +953,20 @@ export function registerPoolWorkflows(
             return attempt === 0 ? { stopped: reason } : { terminal: true, failure: reason };
           }
           if (!(yield* stillRequested(`${prefix}availability`))) return { stopped: "approval request changed before release" };
-          if (attempt > 0 && !guarded && (yield* step(`${prefix}cooling`, { returns: S.Boolean }, cooling(approvalConfig)))) {
-            return { failure: "Decision provider is on cooldown", terminal: true };
-          }
-          const result = yield* runAgent(`${prefix}decide`, {
+          const result = yield* limitedAgent(T3, run).try(`${prefix}decide`, {
             project: projectRoot,
-            ...issueBinding(issue.url),
+            issue: { project: projectRoot, url: issue.url },
             title: `${config.repo}#${issue.number} approval`,
             workspace,
             brief: `${approvalConfig.brief(ctx)}\n\n${approvalVerdictGuide(humanName, `${config.repo}#${issue.number}`, attempt === delays.length)}`,
             returns: ApprovalVerdict,
+            delegates: true,
+            // The loop below retries a cut-off decision itself, on its own schedule.
+            cuts: 0,
+            recheck: ({ step: name }: { step: string }) => Effect.gen(function* () {
+              yield* readmit(name, `${run.id}/recheck/${name}`);
+              return (yield* stillRequested(`recheck/${name}/availability`)) ? "" : "approval request changed before release";
+            }),
             ...agentSettings({
               ...approvalConfig,
               timeout: approvalConfig.agentTimeout ?? defaultAgentTiming.decideTimeout,
@@ -939,17 +974,17 @@ export function registerPoolWorkflows(
             }),
           });
           if (result.outcome === "failed") {
-            const guardedStop = result.guardedStop === true;
-            const exhausted = exhaustion.test(result.reason);
-            const terminal = guardedStop || exhausted || attempt === delays.length;
-            if (terminal) yield* backoff(approvalConfig, exhausted);
+            if (result.refused === true) return { stopped: result.reason };
+            const unknownTurn = result.receipt?.state === "unknown";
+            const terminal = unknownTurn || attempt === delays.length;
+            const thread = result.thread ?? (result.receipt?.thread ? { threadId: result.receipt.thread } : undefined);
             return {
-              failure: guardedStop
-                ? `Decision agent stopped by guarded runtime (${result.reason}). Inspect its run.`
+              failure: unknownTurn
+                ? "Decision agent failed and a turn may still be running. Check the thread before retrying."
                 : terminal
-                  ? `Decision agent failed. Inspect its run${guarded ? "" : " and provider backoff"}.`
+                  ? "Decision agent failed. Inspect its run."
                   : "Decision agent failed",
-              terminal, thread: result.thread,
+              terminal, thread,
             };
           }
           const value = result.value;
@@ -973,10 +1008,9 @@ export function registerPoolWorkflows(
       let verdict: Verdict;
       for (let attempt = 0; ; attempt++) {
         const decision = (yield* attemptDecision(attempt)) as {
-          verdict?: Verdict; thread?: { threadId: string; environment?: string }; stopped?: string; failure?: string; terminal?: boolean;
+          verdict?: Verdict; thread?: { threadId: string }; stopped?: string; failure?: string; terminal?: boolean;
         };
         threadId = decision.thread?.threadId || threadId;
-        threadEnv = decision.thread?.environment || threadEnv;
         if (decision.stopped) {
           return yield* stop(decision.stopped);
         }
@@ -1000,7 +1034,7 @@ export function registerPoolWorkflows(
       }
 
       if (!(yield* reserveQuestion("before-question"))) return yield* stop("approval no longer pending");
-      if (!guarded && threadId) yield* subject({ threadId });
+      if (threadId) yield* subject({ threadId });
       const scope = verdict.approvalRequired.trim() || verdict.decision.trim() || verdict.recommendation.trim() || verdict.summary.trim();
       const body = [
         `Decision requested: ${scope}`,
@@ -1233,15 +1267,9 @@ export function registerPoolWorkflows(
           }
           const selected: Array<Record<string, unknown>> = [];
           const skipped: string[] = [];
-          const workerCooling = yield* cooling(config.worker);
-          const approvalCooling = approvalConfig !== undefined && (yield* cooling(approvalConfig));
           for (const candidate of plan.candidates) {
             if (capacity <= 0 || selected.length >= (limits?.maxDispatchesPerRound ?? maxWorkers)) break;
             if (owned.has(candidate.number) || hasActiveRun(candidate.number)) continue;
-            if (candidate.kind === "approval" ? approvalCooling : workerCooling) {
-              skipped.push(`#${candidate.number}: provider backoff`);
-              continue;
-            }
             if (yield* stillOwned(candidate.number, plan.duplicateGroups, issues, skipped)) continue;
             if (candidate.kind === "approval") {
               if (approval === null) continue;
@@ -1313,12 +1341,6 @@ export function registerPoolWorkflows(
         skipped: ReadonlyArray<string>;
       };
 
-      const holding = dispatch.skipped.some(reason => reason.endsWith(": provider backoff"));
-      if (holding && dispatch.selected.length === 0) {
-        yield* tags(["provider-backoff", ...(failedSources.length ? ["collector-failed"] : []),
-          ...(failures.length ? ["intake-failed"] : [])]);
-        return yield* stop("provider backoff: check issue-pool/cooldown/ before resetting");
-      }
       const started: number[] = [];
       for (const item of dispatch.selected) {
         const target = item.kind === "approval" ? approval : worker;

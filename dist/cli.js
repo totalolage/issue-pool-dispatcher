@@ -7,7 +7,8 @@ var __rewriteRelativeImportExtension = (this && this.__rewriteRelativeImportExte
     return path;
 };
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -95,6 +96,9 @@ export async function runCli(argv, io = defaultIo) {
         if (values["no-check"] !== true) {
             const scratch = await mkdtemp(join(tmpdir(), "issue-pool-check-"));
             try {
+                const libDir = join(dir, "lib");
+                if (existsSync(libDir))
+                    await symlink(libDir, join(scratch, "lib"));
                 const candidate = join(scratch, `${config.workflow.name}.ts`);
                 await writeFile(candidate, text);
                 const checked = await checkWithNode(candidate);

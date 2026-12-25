@@ -1,6 +1,6 @@
 {
   "name": "issue-pool-dispatcher",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "GitHub issue-pool intake, approval and worker dispatch as T3 Code workflows",
   "type": "module",
   "license": "MIT",
