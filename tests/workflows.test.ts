@@ -1745,3 +1745,369 @@ describe("overlapping work owned by another PR", () => {
     expect((await t3.execute("acme-intake", tick)).steps).toContain("start/worker/2");
   });
 });
+
+describe("guarded runtime (t3-workflows safeRuntime)", () => {
+  // DRONE from t3-workflows/runtime/lib/drone1.ts: any explicit model passes through.
+  const drone = { instanceId: "claudeAgent", model: "claude-haiku-5-5", options: [{ id: "effort", value: "xhigh" }] };
+  const droneKey = "issue-pool/cooldown/claudeAgent/claude-haiku-5-5";
+  const droneConfig = (overrides: Partial<PoolConfig> = {}) => baseConfig({
+    worker: { ...baseConfig().worker, model: drone },
+    approval: { ...baseConfig().approval!, model: drone },
+    // Back-to-back runs share one store; the host-wide launch gap is covered elsewhere.
+    admission: { maxWorkers: 2, maxRetries: 2, retryDelay: "1 minute", minLaunchGapSeconds: 0 },
+    ...overrides,
+  });
+  const cooldowns = (store: Map<string, unknown>) => [...store.keys()].filter(k => k.startsWith("issue-pool/cooldown/"));
+  const usageLimit = () => { throw new Error("Usage limit reached until tomorrow"); };
+
+  /**
+   * Mirrors model-budget-v1.ts: its guarded `agent.try` refuses `options.issue`
+   * because the isolated worker peer cannot bind primary-environment issues.
+   */
+  function harness(guardedRuntime: boolean | undefined, config = droneConfig(), tracker = new FakeTracker(),
+    { rejectIssue = true } = {}) {
+    const t3 = createFakeT3();
+    const { T3, Effect } = t3.globals;
+    const refused: string[] = [];
+    const agent = Object.assign(
+      (name: string) => Effect.die(new Error(`IPD must use agent.try (${name})`)),
+      {
+        try: (name: string, options: Record<string, unknown>) => Effect.suspend(() => {
+          if (rejectIssue && options["issue"] != null) {
+            refused.push(name);
+            return Effect.die(new Error("Invalid workflow dispatch"));
+          }
+          return T3.agent.try(name, options);
+        }),
+      },
+    );
+    const services = async (): Promise<PoolServices> => ({
+      run: async () => { throw new Error("no commands in tests"); },
+      tracker,
+      actor: null,
+    });
+    registerPoolWorkflows({ ...t3.globals, T3: { ...T3, agent } }, config, {
+      projectRoot, services, hostProbe: roomyHost, guardedRuntime,
+    });
+    return { t3, tracker, refused };
+  }
+  const approvalTracker = (issues: PoolIssue[] = []) => {
+    const tracker = new FakeTracker(issues);
+    tracker.events.set(5, 91);
+    return tracker;
+  };
+
+  test("the worker launch has no issue binding but keeps subject, pool, admission and the explicit model", async () => {
+    const { t3, refused } = harness(true, droneConfig(), withoutHistory(new FakeTracker([issue(12, { state: "closed" })])));
+    const result = await t3.execute("acme-worker", payload(12), workDone);
+    expect(result.outcome).toBe("completed");
+    expect(refused).toEqual([]);
+    expect(result.steps).toEqual(["repository", "admission/0", "availability", "claim-label", "claim", "release-closed"]);
+    expect(result.journal.find(e => e.kind === "within")).toMatchObject({ name: "acme:agents", options: { limit: 2 } });
+    expect(result.journal.find(e => e.kind === "subject")?.value).toBe("https://github.com/acme/app/issues/12");
+    const { returns, ...work } = agentCall(result.journal, "work")?.options;
+    expect(returns).toBeDefined();
+    expect(work).toEqual({
+      project: projectRoot,
+      title: "Acme #12",
+      workspace: { type: "worktree", baseRef: "origin/main", startFromOrigin: true },
+      brief: `Fix acme/app#12 on issue-pool/issue-12\n\n${workerResultGuide}`,
+      model: drone,
+      timeout: "6 hours",
+      quiet: "45 minutes",
+    });
+  });
+
+  test("the approval decision has no issue binding and keeps the explicit model", async () => {
+    const { t3, refused } = harness(true, droneConfig(), approvalTracker());
+    const result = await t3.execute("acme-approval", payload(5), { agents: { decide: () => verdict() } });
+    expect(result.outcome).toBe("completed");
+    expect(refused).toEqual([]);
+    expect(result.journal.find(e => e.kind === "subject")?.value).toBe("https://github.com/acme/app/issues/5");
+    const decide = agentCall(result.journal, "decide")?.options;
+    expect("issue" in decide).toBe(false);
+    expect(decide).toMatchObject({
+      project: projectRoot,
+      title: "acme/app#5 approval",
+      model: drone,
+      workspace: { type: "worktree", baseRef: "origin/main", startFromOrigin: true },
+      timeout: "4 hours",
+      quiet: "45 minutes",
+    });
+  });
+
+  test("failed and exhausted workers write no cooldown, and intake ignores an existing one", async () => {
+    const { t3, refused } = harness(true, droneConfig(), new FakeTracker([issue(1), issue(2), issue(3)]));
+    const failed = await t3.execute("acme-worker", payload(1), { agents: { work: usageLimit } });
+    const exhausted = await t3.execute("acme-worker", payload(2), {
+      agents: { work: () => ({ status: "blocked", providerExhausted: true, summary: "You've hit your usage limit.", pullRequests: [] }) },
+    });
+    for (const result of [failed, exhausted]) {
+      expect(result.outcome).toBe("stopped");
+      expect(result.steps.some(name => name.endsWith("provider-backoff"))).toBe(false);
+    }
+    expect(failed.journal.find(e => e.kind === "ask")?.options.data.body).toStartWith("Agent failed. Inspect the worker thread.\n");
+    expect(cooldowns(t3.store)).toEqual([]);
+    expect(refused).toEqual([]);
+
+    t3.store.set(droneKey, Number.MAX_SAFE_INTEGER);
+    const intake = await t3.execute("acme-intake", tick);
+    expect(intake.outcome).toBe("completed");
+    expect((intake.value as { skipped: string[] }).skipped).toEqual([]);
+    expect(t3.registry.map(r => r.key.split("/")[1])).toContain("3");
+  });
+
+  test("an exhausted decision opens recovery without writing a cooldown", async () => {
+    const { t3, refused } = harness(true, droneConfig(), approvalTracker([issue(5, { approval: true, labels: ["approval-needed"] })]));
+    const result = await t3.execute("acme-approval", { ...payload(5), event: 91 }, { agents: { decide: usageLimit } });
+    expect(result.outcome).toBe("stopped");
+    expect(refused).toEqual([]);
+    expect(result.steps).not.toContain("provider-backoff");
+    expect(result.journal.find(e => e.kind === "ask")?.options).toMatchObject({
+      kind: "approval-recovery", data: { diagnostic: "Decision agent failed. Inspect its run." },
+    });
+    expect(cooldowns(t3.store)).toEqual([]);
+  });
+
+  test("a decision retry neither checks nor is blocked by an existing cooldown", async () => {
+    const { t3 } = harness(true, droneConfig(), approvalTracker([issue(5, { approval: true, labels: ["approval-needed"] })]));
+    t3.store.set(droneKey, Number.MAX_SAFE_INTEGER);
+    const result = await t3.execute("acme-approval", { ...payload(5), event: 91 }, {
+      agents: { decide: () => { throw new Error("transport closed"); }, "retry/1/decide": () => verdict() },
+    });
+    expect(result.outcome).toBe("completed");
+    expect(result.steps).not.toContain("retry/1/cooling");
+    expect(result.journal.filter(e => e.kind === "sleep").map(e => e.name)).toEqual(["council-backoff/1"]);
+    expect(agentCall(result.journal, "retry/1/decide")?.options.model).toEqual(drone);
+    expect(cooldowns(t3.store)).toEqual([droneKey]);
+  });
+
+  test("automatic worker recovery resumes the thread despite an existing cooldown", async () => {
+    const blocked = () => ({
+      status: "blocked", summary: "Preview unavailable", providerExhausted: false,
+      retryReason: "preview", pullRequests: ["https://github.com/acme/app/pull/42"],
+    });
+    const config = droneConfig({
+      worker: { ...droneConfig().worker, autoRecover: true },
+      admission: { maxWorkers: 1, minLaunchGapSeconds: 0 },
+    });
+    const tracker = new FakeTracker([issue(1)]);
+    const { t3, refused } = harness(true, config, tracker);
+    const result = await t3.execute("acme-worker", payload(1), {
+      agents: {
+        work: blocked,
+        "retry/1/work": () => {
+          Object.assign(tracker.issues[0]!, { state: "closed" });
+          return workDone.agents.work();
+        },
+      },
+      afterSleep: () => t3.store.set(droneKey, Number.MAX_SAFE_INTEGER),
+    });
+    expect(result.outcome).toBe("completed");
+    expect(refused).toEqual([]);
+    const resumed = agentCall(result.journal, "retry/1/work")?.options;
+    expect(resumed.thread.threadId).toBe(`thread-${result.id}-work`);
+    expect("issue" in resumed).toBe(false);
+    expect(cooldowns(t3.store)).toEqual([droneKey]);
+  });
+
+  test.each([false, undefined])("guardedRuntime %p keeps the issue binding and provider cooldowns", async (guardedRuntime) => {
+    // The guarded agent refuses the legacy dispatch outright.
+    const strict = harness(guardedRuntime, droneConfig(), new FakeTracker([issue(1)]));
+    const refusedRun = await strict.t3.execute("acme-worker", payload(1), workDone);
+    expect(refusedRun.outcome).toBe("paused");
+    expect(strict.refused).toEqual(["work"]);
+
+    const { t3 } = harness(guardedRuntime, droneConfig(), new FakeTracker([issue(1), issue(2)]), { rejectIssue: false });
+    const failed = await t3.execute("acme-worker", payload(1), { agents: { work: usageLimit } });
+    expect(agentCall(failed.journal, "work")).toBeUndefined();
+    expect(failed.steps).toContain("provider-backoff");
+    expect(t3.store.get(droneKey)).toBe(Number.MAX_SAFE_INTEGER);
+    expect(failed.journal.find(e => e.kind === "ask")?.options.data.body)
+      .toStartWith("Agent failed. Inspect the worker thread and provider cooldown.\n");
+    const intake = await t3.execute("acme-intake", tick);
+    expect(intake).toMatchObject({ outcome: "stopped", reason: "provider backoff: check issue-pool/cooldown/ before resetting" });
+    expect(t3.registry).toHaveLength(0);
+
+    const approvals = harness(guardedRuntime, droneConfig(),
+      approvalTracker([issue(5, { approval: true, labels: ["approval-needed"] })]), { rejectIssue: false });
+    const done = await approvals.t3.execute("acme-approval", payload(5), { agents: { decide: () => verdict() } });
+    expect(agentCall(done.journal, "decide")?.options.issue).toEqual({ project: projectRoot, url: "https://github.com/acme/app/issues/5" });
+    approvals.t3.store.delete("issue-pool/acme/approval/5/91");
+    approvals.t3.store.set(droneKey, Number.MAX_SAFE_INTEGER);
+    const cooling = await approvals.t3.execute("acme-approval", { ...payload(5), event: 91 }, {
+      agents: { decide: () => { throw new Error("transport closed"); }, "retry/1/decide": () => verdict() },
+    });
+    expect(cooling.steps).toContain("retry/1/cooling");
+    expect(agentCall(cooling.journal, "retry/1/decide")).toBeUndefined();
+    expect(cooling.journal.find(e => e.kind === "ask")?.options.data.diagnostic).toBe("Decision provider is on cooldown");
+  });
+
+  test("a guarded stop during worker launch or resume still reaches claim recovery without swallowing non-stop errors", async () => {
+    const stopHarness = (stopReason: string | null, rawError?: unknown, onStep = "work") => {
+      const t3 = createFakeT3();
+      const T3: any = t3.globals.T3;
+      const Effect: any = t3.globals.Effect;
+      const tracker = new FakeTracker([issue(1)]);
+      const agent = Object.assign(
+        (name: string, options: Record<string, unknown>) => T3.agent(name, options),
+        {
+          try: (name: string, options: Record<string, unknown>) =>
+            name === onStep
+              ? (stopReason !== null ? T3.stop(stopReason) : Effect.fail(rawError))
+              : T3.agent.try(name, options),
+        },
+      );
+      const services = async (): Promise<PoolServices> => ({
+        run: async () => { throw new Error("no commands in tests"); },
+        tracker,
+        actor: null,
+      });
+      registerPoolWorkflows({ ...t3.globals, T3: { ...T3, agent } }, droneConfig({ worker: { ...droneConfig().worker, autoRecover: true } }), {
+        projectRoot, services, hostProbe: roomyHost, guardedRuntime: true,
+      });
+      return { t3, tracker };
+    };
+
+    // 1. T3.stop(...) during launch reaches recover question (claim is NOT stranded).
+    const disarmed = stopHarness("Model budget closed. Inspect quota, worker and outstanding leases.");
+    const r1 = await disarmed.t3.execute("acme-worker", payload(1), {
+      asks: { recover: { choice: "Release for a new worker after eligibility checks" } },
+    });
+    expect(r1.outcome).toBe("stopped");
+    expect(r1.reason).toBe("released for fresh intake checks");
+    expect(r1.journal.some(e => e.kind === "ask" && e.name === "recover")).toBe(true);
+    expect(disarmed.tracker.issues[0]?.claimed).toBe(false);
+
+    // 2. Real T3 0.1.16 WorkflowStop error shape is caught identically; WorkflowStop with skipped:true is NOT swallowed.
+    const wfStop = stopHarness(null, { _tag: "WorkflowStop", reason: "Stopped at the quota decision. No new dispatch." });
+    const r2 = await wfStop.t3.execute("acme-worker", payload(1), {
+      asks: { recover: { choice: "Stop automatic work and keep the issue reserved for manual follow-up" } },
+    });
+    expect(r2.journal.some(e => e.kind === "ask" && e.name === "recover")).toBe(true);
+    expect(wfStop.tracker.issues[0]?.claimed).toBe(true);
+
+    const skipped = stopHarness(null, { _tag: "WorkflowStop", reason: "skipped", skipped: true });
+    const rSkip = await skipped.t3.execute("acme-worker", payload(1), {});
+    expect(rSkip.journal.some(e => e.kind === "ask" && e.name === "recover")).toBe(false);
+
+    const otherErr = stopHarness(null, new Error("unexpected failure"));
+    const rErr = await otherErr.t3.execute("acme-worker", payload(1), {});
+    expect(rErr.outcome).toBe("paused");
+    expect(rErr.journal.some(e => e.kind === "ask" && e.name === "recover")).toBe(false);
+
+    // 3. Guarded stop during worker resume also reaches recover question.
+    const resumeStop = stopHarness("Stopped at the quota decision.", undefined, "decision/1/work");
+    const r3 = await resumeStop.t3.execute("acme-worker", payload(1), {
+      agents: { work: () => ({ status: "needs-human", question: "Proceed?", choices: ["Yes", "No"], recommendation: "Yes", summary: "x", pullRequests: [] }) },
+      asks: {
+        "decision/1/answer": { choice: "Yes", answeredBySession: "app" },
+        recover: { choice: "Release for a new worker after eligibility checks" },
+      },
+    });
+    expect(r3.journal.some(e => e.kind === "ask" && e.name === "recover")).toBe(true);
+    expect(resumeStop.tracker.issues[0]?.claimed).toBe(false);
+  });
+
+  test("a guarded stop during approval opens recover-approval once and preserves issue URL subject with peer environment", async () => {
+    const t3 = createFakeT3();
+    const T3: any = t3.globals.T3;
+    const Effect: any = t3.globals.Effect;
+    const tracker = approvalTracker([issue(5, { approval: true, labels: ["approval-needed"] })]);
+    let stopDecide = true;
+    const agent = Object.assign(
+      (name: string, options: Record<string, unknown>) => T3.agent(name, options),
+      {
+        try: (name: string, options: Record<string, unknown>) =>
+          stopDecide
+            ? T3.stop("Stopped at the quota decision. No new dispatch.")
+            : Effect.map(T3.agent.try(name, options), (res: any) =>
+                res.outcome === "done" ? { ...res, thread: { ...res.thread, environment: "worker-peer-1" } } : res),
+      },
+    );
+    const services = async (): Promise<PoolServices> => ({
+      run: async () => { throw new Error("no commands in tests"); },
+      tracker,
+      actor: null,
+    });
+    registerPoolWorkflows({ ...t3.globals, T3: { ...T3, agent } }, droneConfig(), {
+      projectRoot, services, hostProbe: roomyHost, guardedRuntime: true,
+    });
+
+    // Guarded stop goes straight to recover-approval (no sleeps/retries) and settles on hold so next intake does not re-ask.
+    const stopped = await t3.execute("acme-approval", { ...payload(5), event: 91 }, {
+      asks: { "recover-approval": { choice: "hold", answeredBySession: "app" } },
+    });
+    expect(stopped.outcome).toBe("stopped");
+    expect(stopped.journal.filter(e => e.kind === "sleep")).toEqual([]);
+    expect(stopped.journal.find(e => e.kind === "ask")?.options).toMatchObject({
+      kind: "approval-recovery",
+      data: { diagnostic: expect.stringContaining("Stopped at the quota decision") },
+    });
+    expect(stopped.journal.filter(e => e.kind === "subject").map(e => e.value)).toEqual([payload(5).url]);
+
+    // Human approval in guarded mode keeps issue URL as subject and records worker peer environment in data.ipd.
+    stopDecide = false;
+    t3.store.delete("issue-pool/acme/approval/5/91");
+    const human = await t3.execute("acme-approval", { ...payload(5), event: 91 }, {
+      agents: { decide: () => verdict({ classification: "human-required", outcome: "human-required" }) },
+      asks: { "human-approval": { choice: "defer", answeredBySession: "app" } },
+    });
+    expect(human.journal.filter(e => e.kind === "subject").map(e => e.value)).toEqual([payload(5).url]);
+    expect(human.journal.find(e => e.kind === "ask")?.options.data.ipd).toMatchObject({
+      environment: "worker-peer-1",
+      issueUrl: payload(5).url,
+    });
+  });
+
+  test("guarded worker decision and overlap continuations preserve peer environment and omit issue", async () => {
+    const t3 = createFakeT3();
+    const T3: any = t3.globals.T3;
+    const Effect: any = t3.globals.Effect;
+    const tracker = new FakeTracker([issue(1)]);
+    let prState: "open" | "merged" = "open";
+    Object.assign(tracker, { pullRequestState: async () => prState });
+    const seen: Array<{ name: string; opts: Record<string, unknown> }> = [];
+    const agent = Object.assign(
+      (name: string, options: Record<string, unknown>) => T3.agent(name, options),
+      {
+        try: (name: string, options: Record<string, unknown>) => {
+          seen.push({ name, opts: options });
+          if (options["issue"] != null) return Effect.die(new Error("issue forbidden"));
+          if (options["thread"] && (options["model"] || options["project"])) return Effect.die(new Error("continuation forbids model/project"));
+          return Effect.map(T3.agent.try(name, options), (res: any) =>
+            res.outcome === "done" ? { ...res, thread: { ...res.thread, environment: "worker-peer-1" } } : res);
+        },
+      },
+    );
+    const services = async (): Promise<PoolServices> => ({
+      run: async () => { throw new Error("no commands in tests"); },
+      tracker,
+      actor: null,
+    });
+    registerPoolWorkflows({ ...t3.globals, T3: { ...T3, agent } }, droneConfig(), {
+      projectRoot, services, hostProbe: roomyHost, guardedRuntime: true,
+    });
+    const res = await t3.execute("acme-worker", payload(1), {
+      agents: {
+        work: () => ({
+          status: "blocked", summary: "waiting on #99", providerExhausted: false,
+          waitForPullRequest: "https://github.com/acme/app/pull/99", pullRequests: [],
+        }),
+        "overlap/99/2/work": () => ({
+          status: "needs-human", question: "Ship?", choices: ["Yes", "No"], recommendation: "Yes", summary: "ready", pullRequests: [],
+        }),
+        "decision/1/work": () => {
+          Object.assign(tracker.issues[0]!, { state: "closed" });
+          return workDone.agents.work();
+        },
+      },
+      afterSleep: () => { prState = "merged"; },
+      asks: { "decision/1/answer": { choice: "Yes", answeredBySession: "app" } },
+    });
+    expect(res.outcome).toBe("completed");
+    expect(seen.map(s => s.name)).toEqual(["work", "overlap/99/2/work", "decision/1/work"]);
+    expect(seen[1]?.opts["thread"]).toMatchObject({ environment: "worker-peer-1" });
+    expect(seen[2]?.opts["thread"]).toMatchObject({ environment: "worker-peer-1" });
+  });
+});
