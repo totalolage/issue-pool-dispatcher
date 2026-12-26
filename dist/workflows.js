@@ -123,9 +123,10 @@ export function normalizeSignals(signals) {
 }
 /** Library-owned instructions appended to the worker brief. */
 export const workerResultGuide = `Submit the structured result only when your work on this issue is finished:
-- status: "completed" (fixed, merged or closed with a verified disposition), "not-actionable", "needs-human" (handed to a person), or "blocked".
+- status: "completed" (fixed, merged or closed with a verified disposition), "not-actionable" (you verified against the latest base branch that nothing is left to do), "needs-human" (handed to a person), or "blocked".
 - providerExhausted: true if a delegated agent provider ran out of usage quota (the workflow handles this worker's own usage limits automatically). Exclude product limits and external APIs.
 - summary: what you did and the outcome. pullRequests: URLs of the pull requests you opened.
+The base branch moving while you work is routine, whatever revision the issue names. It never makes an issue stale or finished work worthless: rebase, repeat the checks and independent review, and continue. An issue is stale only if the problem is gone on the latest base branch. If the moved base still keeps you from finishing, submit blocked with retryReason "base-moved" and the workflow brings you back.
 For a decision or manual step, immediately submit needs-human. This supersedes instructions to ask in chat or settle the thread. Provide question (one precise question), choices (2–5 distinct concise actions, or [] for written input), recommendation, summary and pullRequests. Never include secrets. Leave a short notice with the question and recommendation directing the user to Workflows → Needs you. The workflow asks once and returns the answer here. Do not separately prompt, wait in chat or treat a request as permission.
 When another owner's same-repository PR covers this work, do not compete or ask a person to manage the queue. Verify the overlap, then submit blocked with waitForPullRequest set to its exact https://github.com/OWNER/REPO/pull/NUMBER URL, providerExhausted false and no retryReason. Include only your own open linked PR in pullRequests, or [] if none. Never include the other PR or unrelated bot drafts in pullRequests. Explain the overlap in summary. IPD will wait for closure and return here for verification. Never use this for cancellations, uncertain ownership, your own checks or a pending decision.
 For a technical failure use blocked. While waiting for checks, reviews or Council, end your turn without submitting.`;
@@ -269,7 +270,7 @@ export function registerPoolWorkflows(globals, config, options) {
         choices: S.optional(S.Array(S.String)),
         recommendation: S.optional(S.String),
         waitForPullRequest: S.optional(S.String),
-        retryReason: S.optional(S.Literals(["ci", "preview", "rebase"])),
+        retryReason: S.optional(S.Literals(["ci", "preview", "rebase", "base-moved"])),
         summary: S.String,
         pullRequests: S.Array(S.String),
     });
@@ -422,7 +423,7 @@ export function registerPoolWorkflows(globals, config, options) {
     // ---- worker ------------------------------------------------------------------
     const automatic = config.worker.autoRecover === true;
     /** CI and preview outages can last hours. A rebase that fails twice needs a person. */
-    const retryDelays = (reason) => reason === "rebase" ? ["10 minutes", "30 minutes"] : ["10 minutes", "30 minutes", "2 hours", "6 hours", "12 hours"];
+    const retryDelays = (reason) => reason === "rebase" || reason === "base-moved" ? ["10 minutes", "30 minutes"] : ["10 minutes", "30 minutes", "2 hours", "6 hours", "12 hours"];
     /** Automation such as a release pipeline can close an issue after its worker has finished. */
     const settlingDelays = [...Array(4).fill("15 minutes"), ...Array(5).fill("1 hour")];
     const guide = automatic ? `${workerResultGuide}\n${retryGuide}` : workerResultGuide;
@@ -552,6 +553,16 @@ export function registerPoolWorkflows(globals, config, options) {
         let settling = 0;
         let questions = 0;
         let continuations = 0;
+        /** Why the worker goes back to its own thread now. Holds until its agent has started or the checks refuse it. */
+        let returning = "";
+        let returns = 0;
+        let moves = 0;
+        let confirmed = false;
+        /** What a "not actionable" verdict was based on. The issue stays set aside until this changes. */
+        let seen = null;
+        let watches = 0;
+        let polls = 0;
+        let rechecks = 0;
         /** Nothing automatic is left to try, so a person decides. */
         let stuck = false;
         /** A person asked this worker to continue. Holds until its agent has started or the checks refuse it. */
@@ -623,10 +634,26 @@ export function registerPoolWorkflows(globals, config, options) {
             const overlap = !continuing && result.outcome === "done" && result.value.status === "blocked"
                 ? result.value.waitForPullRequest : undefined;
             const dependency = overlap ? pullNumber(overlap) : null;
+            const resumable = claim != null && !!result.thread?.threadId && knownPR;
+            const notActionable = result.outcome === "done" && result.value.status === "not-actionable";
+            if (!continuing && !returning && overlap === undefined && resumable && result.outcome === "done" && result.value.providerExhausted !== true) {
+                if (result.value.retryReason === "base-moved" && (notActionable || result.value.status === "blocked") && moves < 3) {
+                    moves++;
+                    returning = resumeBrief(`origin/${baseBranch} moved`);
+                }
+                else if (notActionable && !confirmed) {
+                    confirmed = true;
+                    returning = `You reported ${config.repo}#${issue.number} as not actionable, but it is still open. Fetch origin/${baseBranch} and check your verdict against it once. If you stopped only because the base branch moved or the issue names an older revision, that is routine: rebase and finish the work under the original instructions. If another owner's open PR covers it, submit blocked with waitForPullRequest. If nothing is left to do, close the issue with the evidence only if project policy permits, and submit not-actionable again. The workflow then sets the issue aside without asking anyone. No human permission was granted.`;
+                }
+            }
             let brief;
             if (continuing) {
                 prefix = `continue/${questions}/${++continuations}/`;
                 brief = `${resumeBrief("a person asked you to continue")} That request grants no other permission.`;
+            }
+            else if (returning) {
+                prefix = `return/${++returns}/`;
+                brief = returning;
             }
             else if (decision) {
                 prefix = `decision/${++decisions}/`;
@@ -677,6 +704,35 @@ export function registerPoolWorkflows(globals, config, options) {
                 }
                 brief = `The overlapping PR ${overlap} is ${state === "merged" ? "merged" : "closed without merging"}. Recheck that PR and all active owners, fetch origin/${baseBranch} and verify the actual acceptance criteria for ${config.repo}#${issue.number}. Closure alone proves nothing. If fully satisfied, record the evidence and close the issue only if project policy permits. Otherwise finish only the remaining work under the original instructions. Respect approvals, never duplicate work or change another owner's PR. No human permission was granted.`;
             }
+            else if (notActionable && resumable) {
+                // Nobody needs to decide anything. Look again when the issue changes, and at most daily
+                // when only the base branch moves or the worker has already looked several times.
+                prefix = `watch/${++watches}/`;
+                const now = (yield* step(`${prefix}state`, { returns: S.Struct({ owned: S.Boolean, issue: S.String, base: S.String }), retry }, withServices(async ({ tracker }) => {
+                    if (!tracker.revisions)
+                        throw new Error("Tracker cannot tell whether the issue changed");
+                    const revisions = await tracker.revisions(issue.number, baseBranch);
+                    const closed = (await tracker.readIssue(issue.number)).state === "closed";
+                    return { ...revisions, owned: closed || await claimEvent(tracker, issue.number) === claim };
+                })));
+                if (!now.owned)
+                    return yield* stop("claim released while the issue was set aside as not actionable");
+                const issueChanged = seen !== null && seen.issue !== now.issue;
+                const baseChanged = seen !== null && seen.base !== now.base;
+                if ((issueChanged && (rechecks < 3 || polls >= 24)) || (baseChanged && polls >= 24)) {
+                    rechecks++;
+                    seen = null;
+                    polls = 0;
+                    returning = resumeBrief(`${issueChanged ? "the issue" : `origin/${baseBranch}`} changed since you reported it as not actionable`);
+                    continue;
+                }
+                if (seen === null)
+                    yield* tags(["not-actionable"]);
+                seen ??= { issue: now.issue, base: now.base };
+                polls++;
+                yield* sleep(`worker-backoff/${prefix}wait`, "1 hour");
+                continue;
+            }
             else if (result.outcome === "done" && result.value.status === "completed" && settling < settlingDelays.length) {
                 prefix = `settling/${settling + 1}/`;
                 yield* sleep(`worker-backoff/${prefix}wait`, settlingDelays[settling++]);
@@ -702,31 +758,32 @@ export function registerPoolWorkflows(globals, config, options) {
                 const admission = (yield* admit(run.id, prefix, token));
                 if ((continuing || !decision) && !admission.admitted)
                     return "defer";
-                const mayResume = (name, token) => step(name, { returns: S.Boolean, retry }, Effect.gen(function* () {
+                const mayResume = (name, token) => step(name, { returns: S.Literals(["yes", "no", "busy"]), retry }, Effect.gen(function* () {
                     const refuse = (reason) => decision || continuing
                         ? Effect.fail(new Error(`${continuing ? "Request to continue" : "Worker decision"} saved. ${reason}`))
-                        : Effect.succeed(false);
+                        : Effect.succeed("no");
                     const { event, reason } = yield* verifiedClaim(issue, run.id, pulls[0] ?? null);
                     if (event !== claim) {
                         if (dependency) {
                             const current = yield* withServices(({ tracker }) => tracker.readIssue(issue.number));
                             if (current.state === "closed")
-                                return false;
+                                return "no";
                             return yield* Effect.fail(new Error(`Overlapping PR ended (${reason}). Verify issue eligibility, ownership and linked PRs before resuming.`));
                         }
                         return yield* refuse(`Verify issue eligibility, ownership and PRs before resuming (${reason}).`);
                     }
                     if (dependency && (yield* pullState(dependency)) === "open")
-                        return false;
-                    if ((decision || dependency || continuing) && limits !== null) {
+                        return "no";
+                    if (limits !== null) {
                         const check = yield* admitOnce(limits, token);
                         if (!check.admitted)
-                            return yield* refuse(check.reasons.join(", "));
+                            return decision || continuing ? yield* refuse(check.reasons.join(", ")) : "busy";
                     }
-                    return true;
+                    return "yes";
                 }));
-                if (!(yield* mayResume(`${prefix}availability`, token)))
-                    return dependency ? "defer" : null;
+                const allowed = yield* mayResume(`${prefix}availability`, token);
+                if (allowed !== "yes")
+                    return dependency || allowed === "busy" ? "defer" : null;
                 const next = yield* limitedAgent(T3, run).try(`${prefix}work`, {
                     thread: result.thread,
                     issue: { project: projectRoot, url: issue.url },
@@ -739,7 +796,7 @@ export function registerPoolWorkflows(globals, config, options) {
                         : Effect.gen(function* () {
                             const again = `${run.id}/recheck/${at.step}`;
                             yield* readmit(at.step, again);
-                            return (yield* mayResume(`recheck/${at.step}/ownership`, again)) ? "" : "issue changed while waiting for the agent";
+                            return (yield* mayResume(`recheck/${at.step}/ownership`, again)) === "yes" ? "" : "issue changed while waiting for the agent";
                         }),
                     ...timing,
                 });
@@ -752,6 +809,11 @@ export function registerPoolWorkflows(globals, config, options) {
                 continue;
             }
             continuing = false;
+            const refusedReturn = resumed === null && !!returning && notActionable;
+            returning = "";
+            // Somebody else may be handling the issue. The verdict stands, so keep it set aside.
+            if (refusedReturn)
+                continue;
             if (dependency)
                 followed.add(dependency);
             if (resumed === null) {

@@ -80,6 +80,10 @@ This path is independent of automatic technical retries. With a known GitHub ide
 
 ### Waiting for overlapping work in workflow version 6
 
+A base branch that moves is routine in every pool, whatever `autoRecover` says. A worker that cannot finish because of it reports `retryReason: "base-moved"` with `blocked` or `not-actionable`, and goes straight back to its own thread, up to three times.
+
+A `not-actionable` verdict on an issue that stays open asks nobody. The worker checks its verdict once more. If it stands, the run keeps the claim and sets the issue aside: it checks hourly and returns to the worker when the issue changes, or after a day if only the base branch moved. After three such returns it waits at least a day each time. It ends when the issue closes or somebody removes the claim label.
+
 Every pool can wait for another owner’s PR, including pools without technical retries. Report `blocked`, `providerExhausted: false`, and `waitForPullRequest` with that PR’s canonical GitHub URL in the configured repository. Omit `retryReason`. List only your own linked work in `pullRequests`. A mention in prose never starts a wait. Use `needs-human` for actual decisions.
 
 The worker retains its claim and releases its agent slot. IPD checks the issue, claim and PR every 15 minutes for the first hour and hourly thereafter while open. Independent issue closure ends the wait. After merge or closure, IPD checks admission, ownership, eligibility and PR state again. The original thread verifies what landed and handles remaining work under its existing permissions. A PR merge alone never closes an issue. The same PR cannot trigger repeated continuations. A tracker needs claim history and `pullRequestState` for this path. Failed lookups retry and then pause for inspection.

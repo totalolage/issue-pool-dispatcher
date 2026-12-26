@@ -511,7 +511,7 @@ describe("registration", () => {
 
 describe("worker", () => {
   test("never counts unfinished work as delivered and only requeues on request", async () => {
-    for (const status of ["blocked", "needs-human", "completed", "not-actionable"]) {
+    for (const status of ["blocked", "needs-human", "completed"]) {
       const { t3, tracker } = setup(baseConfig(), new FakeTracker([issue(12)]));
       const result = await t3.execute("acme-worker", payload(12), {
         agents: { work: () => ({ status, summary: "pending", pullRequests: [] }) },
@@ -1914,6 +1914,130 @@ describe("overlapping work owned by another PR", () => {
   });
 });
 
+
+describe("main moves on or there is nothing to do", () => {
+  const verdict = (extra: object = {}) => ({ status: "not-actionable", summary: "stale", pullRequests: [], ...extra });
+  const config = (extra: Partial<PoolConfig> = {}) => baseConfig({ admission: { minLaunchGapSeconds: 0 }, ...extra });
+  /** `at` maps the number of the revision check to what it sees. */
+  const watched = (at: (check: number) => { issue?: string; base?: string }, overrides = config(), host = roomyHost) => {
+    const item = issue(1);
+    let checks = 0;
+    const tracker = Object.assign(new FakeTracker([item]), {
+      revisions: async () => ({ issue: "i0", base: "b0", ...at(++checks) }),
+    });
+    const finish = () => {
+      Object.assign(item, { state: "closed" });
+      return workDone.agents.work();
+    };
+    return { ...setup(overrides, tracker, host), item, finish, checks: () => checks };
+  };
+  const agentNames = (result: { journal: ReadonlyArray<{ kind: string; name: string }> }) =>
+    result.journal.filter(e => e.kind === "agent").map(e => e.name);
+  const asked = (result: { journal: ReadonlyArray<{ kind: string }> }) => result.journal.some(e => e.kind === "ask");
+
+  const sleeps = (result: { journal: ReadonlyArray<{ kind: string; name: string }> }) =>
+    result.journal.filter(e => e.kind === "sleep").map(e => e.name);
+
+  test("a moved base sends the worker back at once, without a question", async () => {
+    for (const status of ["not-actionable", "blocked"]) {
+      const { t3, finish } = watched(() => ({}));
+      const moved = () => verdict({ status, retryReason: "base-moved" });
+      const result = await t3.execute("acme-worker", payload(1), {
+        agents: { work: moved, "return/1/work": moved, "return/2/work": moved, "return/3/work": finish },
+      });
+      expect(result.outcome).toBe("completed");
+      expect(agentNames(result)).toEqual(["work", "return/1/work", "return/2/work", "return/3/work"]);
+      expect(agentCall(result.journal, "return/1/work")?.options.brief).toContain("origin/main moved");
+      expect(asked(result)).toBe(false);
+      expect(sleeps(result)).toEqual([]);
+      expect((await t3.execute("acme-worker", payload(1), {}, result)).steps).toEqual(result.steps);
+    }
+  });
+
+  test("a blocked worker asks a person only after three moves", async () => {
+    const { t3 } = watched(() => ({}));
+    const moved = () => verdict({ status: "blocked", retryReason: "base-moved" });
+    const result = await t3.execute("acme-worker", payload(1), {
+      agents: { work: moved, "return/1/work": moved, "return/2/work": moved, "return/3/work": moved },
+      asks: { recover: { choice: "Stop automatic work and keep the issue reserved for manual follow-up" } },
+    });
+    expect(agentNames(result)).toHaveLength(4);
+    expect(asked(result)).toBe(true);
+  });
+
+  test("an unexplained verdict on an open issue is checked once, then set aside until the issue changes", async () => {
+    const { t3, tracker, finish } = watched(check => (check > 3 ? { issue: "i1" } : {}));
+    const result = await t3.execute("acme-worker", payload(1), {
+      agents: { work: verdict, "return/1/work": verdict, "return/2/work": finish },
+    });
+    expect(result.outcome).toBe("completed");
+    expect(asked(result)).toBe(false);
+    expect(agentCall(result.journal, "return/1/work")?.options.brief).toContain("still open");
+    expect(agentCall(result.journal, "return/2/work")?.options.brief).toContain("the issue changed");
+    expect(sleeps(result))
+      .toEqual(["worker-backoff/watch/1/wait", "worker-backoff/watch/2/wait", "worker-backoff/watch/3/wait"]);
+    expect(tracker.calls.filter(call => call === "remove 1 pool:claimed")).toHaveLength(1);
+    expect((await t3.execute("acme-worker", payload(1), {}, result)).steps).toEqual(result.steps);
+  });
+
+  test("a moving base alone wakes the worker at most once a day", async () => {
+    const { t3, finish, checks } = watched(check => ({ base: `b${check}` }));
+    const result = await t3.execute("acme-worker", payload(1), {
+      agents: { work: verdict, "return/1/work": verdict, "return/2/work": finish },
+    });
+    expect(result.outcome).toBe("completed");
+    expect(checks()).toBe(25);
+  });
+
+  test("a busy issue wakes the worker at most daily after three looks", async () => {
+    const { t3, finish, checks } = watched(check => ({ issue: `i${check}` }));
+    const result = await t3.execute("acme-worker", payload(1), {
+      agents: {
+        work: verdict, "return/1/work": verdict, "return/2/work": verdict, "return/3/work": verdict,
+        "return/4/work": verdict, "return/5/work": finish,
+      },
+    });
+    expect(result.outcome).toBe("completed");
+    expect(checks()).toBe(3 * 2 + 25);
+  });
+
+  test("the issue stays set aside while somebody else handles it", async () => {
+    const { t3, tracker, item } = watched(check => {
+      if (check === 3) tracker.unavailable.set(1, "assigned");
+      if (check === 6) Object.assign(item, { state: "closed" });
+      return { issue: `i${Math.min(check, 3)}` };
+    });
+    const result = await t3.execute("acme-worker", payload(1), {
+      agents: { work: verdict, "return/1/work": verdict, "return/2/work": verdict },
+    });
+    expect(result.outcome).toBe("completed");
+    expect(asked(result)).toBe(false);
+    expect(agentNames(result)).toEqual(["work", "return/1/work", "return/2/work"]);
+  });
+
+  test("a released claim ends the watch", async () => {
+    const { t3, tracker } = watched(check => {
+      if (check === 2) tracker.workerClaimEvent = async () => null;
+      return {};
+    });
+    const result = await t3.execute("acme-worker", payload(1), { agents: { work: verdict, "return/1/work": verdict } });
+    expect(result).toMatchObject({ outcome: "stopped", reason: "claim released while the issue was set aside as not actionable" });
+    expect(asked(result)).toBe(false);
+  });
+
+  test("a busy host delays the return and keeps it", async () => {
+    let busy = false;
+    const { t3, finish } = watched(() => ({}), config({ admission: { maxWorkers: 1, minLaunchGapSeconds: 0 } }), {
+      ...roomyHost, memoryMiB: async () => (busy ? 100 : 500_000),
+    });
+    const result = await t3.execute("acme-worker", payload(1), {
+      agents: { work: () => { busy = true; return verdict({ retryReason: "base-moved" }); }, "return/2/work": finish },
+      afterSleep: (name: string) => { if (name.endsWith("/defer")) busy = false; },
+    });
+    expect(result.outcome).toBe("completed");
+    expect(asked(result)).toBe(false);
+  });
+});
 
 describe("limitedAgent integration", () => {
   const cooldownKey = "issue-pool/cooldown/codex/gpt-6.3-astra";
