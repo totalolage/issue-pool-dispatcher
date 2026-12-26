@@ -819,7 +819,7 @@ export function registerPoolWorkflows(
                 return yield* refuse(`Verify issue eligibility, ownership and PRs before resuming (${reason}).`);
               }
               if (dependency && (yield* pullState(dependency)) === "open") return false;
-              if ((decision || dependency) && limits !== null) {
+              if ((decision || dependency || continuing) && limits !== null) {
                 const check = yield* admitOnce(limits, token);
                 if (!check.admitted) return yield* refuse(check.reasons.join(", "));
               }

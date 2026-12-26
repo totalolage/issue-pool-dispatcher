@@ -718,7 +718,7 @@ export function registerPoolWorkflows(globals, config, options) {
                     }
                     if (dependency && (yield* pullState(dependency)) === "open")
                         return false;
-                    if ((decision || dependency) && limits !== null) {
+                    if ((decision || dependency || continuing) && limits !== null) {
                         const check = yield* admitOnce(limits, token);
                         if (!check.admitted)
                             return yield* refuse(check.reasons.join(", "));

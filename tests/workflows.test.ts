@@ -1408,6 +1408,51 @@ describe("automatic worker recovery", () => {
     expect(result.journal.some(e => e.kind === "sleep")).toBe(false);
   });
 
+  test("a saved request to continue keeps to the host limits on replay", async () => {
+    let disk = 500_000;
+    const item = issue(1);
+    const { t3, tracker } = setup(baseConfig({ admission: { minLaunchGapSeconds: 0, minDiskMiB: 8192 } }),
+      new FakeTracker([item]), { ...roomyHost, diskMiB: async () => disk });
+    const paused = await t3.execute("acme-worker", payload(1), {
+      agents: { work: unexplained },
+      asks: { get recover() { tracker.unavailable.set(1, "blocked"); return resume; } },
+    });
+    expect(paused.outcome).toBe("paused");
+    tracker.unavailable.clear();
+    disk = 100;
+    const agents = { "continue/1/1/work": () => {
+      Object.assign(item, { state: "closed" });
+      return workDone.agents.work();
+    } };
+    const full = await t3.execute("acme-worker", payload(1), { agents }, paused);
+    expect(full.outcome).toBe("paused");
+    expect(agentCall(full.journal, "continue/1/1/work")).toBeUndefined();
+    disk = 500_000;
+    const roomy = await t3.execute("acme-worker", payload(1), { agents }, full);
+    expect(roomy.outcome).toBe("completed");
+    expect(agentCall(roomy.journal, "continue/1/1/work")).toBeDefined();
+  });
+
+  test("an overlap wait followed by a continuation replays", async () => {
+    const item = issue(1);
+    const states = ["open", "merged", "merged"];
+    const { t3 } = setup(noGap(), Object.assign(new FakeTracker([item]), {
+      pullRequestState: async () => states.shift() as "open" | "merged",
+    }));
+    const overlap = () => ({ ...unexplained(), waitForPullRequest: "https://github.com/acme/app/pull/43", pullRequests: [] });
+    const result = await t3.execute("acme-worker", payload(1), {
+      agents: { work: overlap, "overlap/43/2/work": overlap, "continue/1/1/work": () => {
+        Object.assign(item, { state: "closed" });
+        return workDone.agents.work();
+      } },
+      asks: { recover: resume },
+    });
+    expect(result.outcome).toBe("completed");
+    const replay = await t3.execute("acme-worker", payload(1), {}, result);
+    expect(replay.steps).toEqual(result.steps);
+    expect(replay.outcome).toBe("completed");
+  });
+
   test("continuing never adopts a replaced claim, and a failed agent cannot continue", async () => {
     const { t3, tracker } = recovering();
     const changed = await t3.execute("acme-worker", payload(1), {
