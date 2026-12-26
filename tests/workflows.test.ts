@@ -1326,16 +1326,121 @@ describe("automatic worker recovery", () => {
 
   test("bounded retries produce a single actionable fallback and replay without relaunching", async () => {
     const { t3 } = recovering();
-    const result = await t3.execute("acme-worker", payload(1), {
-      agents: { work: blocked, "retry/1/work": blocked, "retry/2/work": blocked },
-    });
-    expect(result.journal.filter(e => e.kind === "agent")).toHaveLength(3);
+    const agents = Object.fromEntries(["work", ...[1, 2, 3, 4, 5].map(n => `retry/${n}/work`)].map(name => [name, blocked]));
+    const result = await t3.execute("acme-worker", payload(1), { agents });
+    expect(result.journal.filter(e => e.kind === "agent")).toHaveLength(6);
+    expect(result.journal.filter(e => e.kind === "sleep").map(e => e.options))
+      .toEqual(["10 minutes", "30 minutes", "2 hours", "6 hours", "12 hours"]);
     const asks = result.journal.filter(e => e.kind === "ask");
     expect(asks).toHaveLength(1);
     expect(asks[0]?.options.data.body).toContain("Preview unavailable");
     const replay = await t3.execute("acme-worker", payload(1), {}, result);
     expect(replay.steps).toEqual(result.steps);
     expect(replay.outcome).toBe("stopped");
+  });
+
+  test("a rebase that failed twice asks a person", async () => {
+    const { t3 } = recovering();
+    const rebase = () => ({ ...blocked(), retryReason: "rebase" });
+    const result = await t3.execute("acme-worker", payload(1), {
+      agents: { work: rebase, "retry/1/work": rebase, "retry/2/work": rebase },
+    });
+    expect(result.journal.filter(e => e.kind === "agent")).toHaveLength(3);
+    expect(result.journal.filter(e => e.kind === "ask")).toHaveLength(1);
+  });
+
+  test("a completed worker waits for automation to close its issue instead of asking", async () => {
+    const { t3, tracker } = recovering();
+    let sleeps = 0;
+    const result = await t3.execute("acme-worker", payload(1), {
+      agents: { work: workDone.agents.work },
+      afterSleep: () => { if (++sleeps === 2) Object.assign(tracker.issues[0]!, { state: "closed" }); },
+    });
+    expect(result.outcome).toBe("completed");
+    expect(result.journal.filter(e => e.kind === "sleep").map(e => e.name))
+      .toEqual(["worker-backoff/settling/1/wait", "worker-backoff/settling/2/wait"]);
+    expect(result.journal.some(e => e.kind === "ask")).toBe(false);
+    expect(tracker.issues[0]?.claimed).toBe(false);
+  });
+
+  test("a completed worker whose issue stays open asks once after six hours", async () => {
+    const { t3 } = recovering();
+    const result = await t3.execute("acme-worker", payload(1), { agents: { work: workDone.agents.work } });
+    expect(result.journal.filter(e => e.kind === "sleep")).toHaveLength(9);
+    expect(result.journal.filter(e => e.kind === "ask")).toHaveLength(1);
+  });
+
+  const unexplained = () => ({ ...blocked(), retryReason: undefined });
+  const resume = { choice: "Continue this worker in its own thread" };
+
+  test("a person can continue the same worker, more than once", async () => {
+    const { t3, tracker } = recovering();
+    const result = await t3.execute("acme-worker", payload(1), {
+      agents: {
+        work: unexplained, "continue/1/1/work": unexplained,
+        "continue/2/1/work": () => {
+          Object.assign(tracker.issues[0]!, { state: "closed" });
+          return workDone.agents.work();
+        },
+      },
+      asks: { recover: resume, "again/2/recover": resume },
+    });
+    expect(result.outcome).toBe("completed");
+    for (const name of ["continue/1/1/work", "continue/2/1/work"]) {
+      expect(agentCall(result.journal, name)?.options.thread.threadId).toBe(`thread-${result.id}-work`);
+    }
+    expect(tracker.calls.filter(x => x.startsWith("add "))).toEqual(["add 1 pool:claimed"]);
+  });
+
+  test("continuing after another owner's PR does not wait for that PR again", async () => {
+    const { t3, tracker } = recovering();
+    const result = await t3.execute("acme-worker", payload(1), {
+      agents: {
+        work: () => ({ ...blocked(), waitForPullRequest: "https://github.com/acme/app/pull/43" }),
+        "continue/1/1/work": () => {
+          Object.assign(tracker.issues[0]!, { state: "closed" });
+          return workDone.agents.work();
+        },
+      },
+      asks: { recover: resume },
+    });
+    expect(result.outcome).toBe("completed");
+    expect(result.journal.some(e => e.kind === "sleep")).toBe(false);
+  });
+
+  test("continuing never adopts a replaced claim, and a failed agent cannot continue", async () => {
+    const { t3, tracker } = recovering();
+    const changed = await t3.execute("acme-worker", payload(1), {
+      agents: { work: unexplained },
+      asks: { get recover() { tracker.workerClaimEvent = async () => 82; return resume; } },
+    });
+    expect(changed.outcome).toBe("paused");
+    expect(changed.journal.filter(e => e.kind === "agent")).toHaveLength(1);
+    const failed = await recovering().t3.execute("acme-worker", payload(1), {
+      failures: { work: "the agent's turn was cut short: failed" },
+    });
+    expect(failed.journal.find(e => e.kind === "ask")?.options.choices).not.toContain(resume.choice);
+  });
+
+  test("a busy host delays a retry or a continuation instead of asking a person", async () => {
+    for (const manual of [false, true]) {
+      let busy = false;
+      const { t3, tracker } = setup(baseConfig({
+        worker: { ...baseConfig().worker, autoRecover: true },
+        admission: { maxWorkers: 1, minLaunchGapSeconds: 0 },
+      }), new FakeTracker([issue(1)]), { ...roomyHost, memoryMiB: async () => busy ? 1024 : 500_000 });
+      const finish = () => {
+        Object.assign(tracker.issues[0]!, { state: "closed" });
+        return workDone.agents.work();
+      };
+      const result = await t3.execute("acme-worker", payload(1), {
+        agents: { work: () => { busy = true; return manual ? unexplained() : blocked(); }, "retry/2/work": finish, "continue/1/2/work": finish },
+        asks: { recover: resume },
+        afterSleep: (name: string) => { if (name.endsWith("/defer")) busy = false; },
+      });
+      expect(result.outcome).toBe("completed");
+      expect(result.journal.filter(e => e.kind === "ask")).toHaveLength(manual ? 1 : 0);
+    }
   });
 
   test("refuses ambiguous, human, provider and cancellation cases", async () => {
