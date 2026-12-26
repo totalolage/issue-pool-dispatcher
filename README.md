@@ -80,7 +80,9 @@ This path is independent of automatic technical retries. With a known GitHub ide
 
 ### Waiting for overlapping work in workflow version 6
 
-A base branch that moves is routine in every pool, whatever `autoRecover` says. A worker that cannot finish because of it reports `retryReason: "base-moved"` with `blocked` or `not-actionable`, and goes straight back to its own thread, up to three times.
+A base branch that moves is routine in every pool, whatever `autoRecover` says. A worker that cannot finish because of it reports `retryReason: "base-moved"` with `blocked` or `not-actionable`, and goes straight back to its own thread, up to three times. After that a blocked worker asks a person, without technical retries on top, and a `not-actionable` verdict sets the issue aside as described below.
+
+A busy host never counts as a failed return or technical retry. The launch waits and keeps its place in the schedule.
 
 A `not-actionable` verdict on an issue that stays open asks nobody. The worker checks its verdict once more. If it stands, the run keeps the claim and sets the issue aside: it checks hourly and returns to the worker when the issue changes, or after a day if only the base branch moved. After three such returns it waits at least a day each time. It ends when the issue closes or somebody removes the claim label.
 

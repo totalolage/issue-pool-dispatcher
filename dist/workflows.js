@@ -423,7 +423,8 @@ export function registerPoolWorkflows(globals, config, options) {
     // ---- worker ------------------------------------------------------------------
     const automatic = config.worker.autoRecover === true;
     /** CI and preview outages can last hours. A rebase that fails twice needs a person. */
-    const retryDelays = (reason) => reason === "rebase" || reason === "base-moved" ? ["10 minutes", "30 minutes"] : ["10 minutes", "30 minutes", "2 hours", "6 hours", "12 hours"];
+    /** A moved base has its own immediate returns, so it gets no technical retries on top. */
+    const retryDelays = (reason) => reason === "base-moved" ? [] : reason === "rebase" ? ["10 minutes", "30 minutes"] : ["10 minutes", "30 minutes", "2 hours", "6 hours", "12 hours"];
     /** Automation such as a release pipeline can close an issue after its worker has finished. */
     const settlingDelays = [...Array(4).fill("15 minutes"), ...Array(5).fill("1 hour")];
     const guide = automatic ? `${workerResultGuide}\n${retryGuide}` : workerResultGuide;
@@ -549,6 +550,8 @@ export function registerPoolWorkflows(globals, config, options) {
         let prefix = "";
         let decisions = 0;
         let attempt = 0;
+        /** Launch tries of the current technical retry, 0 when none is pending. A deferred try keeps its retry. */
+        let retryLaunches = 0;
         let checks = 0;
         let settling = 0;
         let questions = 0;
@@ -637,7 +640,11 @@ export function registerPoolWorkflows(globals, config, options) {
             const resumable = claim != null && !!result.thread?.threadId && knownPR;
             const notActionable = result.outcome === "done" && result.value.status === "not-actionable";
             if (!continuing && !returning && overlap === undefined && resumable && result.outcome === "done" && result.value.providerExhausted !== true) {
-                if (result.value.retryReason === "base-moved" && (notActionable || result.value.status === "blocked") && moves < 3) {
+                const moved = result.value.retryReason === "base-moved" && (notActionable || result.value.status === "blocked");
+                // Three moves already checked the verdict often enough.
+                if (moved && moves >= 3)
+                    confirmed = true;
+                if (moved && moves < 3) {
                     moves++;
                     returning = resumeBrief(`origin/${baseBranch} moved`);
                 }
@@ -742,13 +749,15 @@ export function registerPoolWorkflows(globals, config, options) {
                 if (!automatic || claim == null || !result.thread?.threadId || !knownPR ||
                     result.outcome !== "done" || result.value.status !== "blocked" ||
                     !result.value.retryReason || result.value.providerExhausted !== false ||
-                    attempt >= retryDelays(result.value.retryReason).length) {
+                    (retryLaunches === 0 && attempt >= retryDelays(result.value.retryReason).length)) {
                     stuck = true;
                     continue;
                 }
-                const delay = retryDelays(result.value.retryReason)[attempt];
-                prefix = `retry/${++attempt}/`;
-                yield* sleep(`worker-backoff/${attempt}`, delay);
+                if (retryLaunches === 0) {
+                    const delay = retryDelays(result.value.retryReason)[attempt++];
+                    yield* sleep(`worker-backoff/${attempt}`, delay);
+                }
+                prefix = ++retryLaunches === 1 ? `retry/${attempt}/` : `retry/${attempt}/${retryLaunches}/`;
                 brief = resumeBrief("a technical failure");
             }
             const resumed = yield* within(agentPool, { limit: maxWorkers }, Effect.gen(function* () {
@@ -795,8 +804,15 @@ export function registerPoolWorkflows(globals, config, options) {
                         ? recheckOwnership(issue, run.id, claim ?? null)(at)
                         : Effect.gen(function* () {
                             const again = `${run.id}/recheck/${at.step}`;
-                            yield* readmit(at.step, again);
-                            return (yield* mayResume(`recheck/${at.step}/ownership`, again)) === "yes" ? "" : "issue changed while waiting for the agent";
+                            // The host can fill up between its admission and the final check. That is no refusal, so wait and repeat both.
+                            for (let round = 1;; round++) {
+                                const name = round === 1 ? at.step : `${at.step}/busy-${round}`;
+                                yield* readmit(name, again);
+                                const allowed = yield* mayResume(`recheck/${name}/ownership`, again);
+                                if (allowed !== "busy")
+                                    return allowed === "yes" ? "" : "issue changed while waiting for the agent";
+                                yield* sleep(`recheck/${name}/busy-wait`, "15 minutes");
+                            }
                         }),
                     ...timing,
                 });
@@ -809,6 +825,7 @@ export function registerPoolWorkflows(globals, config, options) {
                 continue;
             }
             continuing = false;
+            retryLaunches = 0;
             const refusedReturn = resumed === null && !!returning && notActionable;
             returning = "";
             // Somebody else may be handling the issue. The verdict stands, so keep it set aside.
