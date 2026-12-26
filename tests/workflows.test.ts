@@ -1436,7 +1436,7 @@ describe("automatic worker recovery", () => {
   test("an overlap wait followed by a continuation replays", async () => {
     const item = issue(1);
     const states = ["open", "merged", "merged"];
-    const { t3 } = setup(noGap(), Object.assign(new FakeTracker([item]), {
+    const { t3 } = setup(baseConfig({ admission: { minLaunchGapSeconds: 0 } }), Object.assign(new FakeTracker([item]), {
       pullRequestState: async () => states.shift() as "open" | "merged",
     }));
     const overlap = () => ({ ...unexplained(), waitForPullRequest: "https://github.com/acme/app/pull/43", pullRequests: [] });
