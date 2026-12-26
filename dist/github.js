@@ -393,6 +393,15 @@ export function createIssueTracker(options) {
             return false;
         return issue.nodes.some((pr) => pr.state === "MERGED");
     }
+    async function revisions(number, branch) {
+        const message = "Unexpected GitHub revision response";
+        const issue = decode(await api(run, [`${base()}/issues/${number}`]), isRecord, message);
+        const ref = decode(await api(run, [`${base()}/git/ref/heads/${encodeURIComponent(branch)}`]), isRecord, message);
+        const target = ref["object"];
+        if (!isString(issue["updated_at"]) || !isRecord(target) || !isString(target["sha"]))
+            throw new PoolError(message);
+        return { issue: issue["updated_at"], base: target["sha"] };
+    }
     async function pullRequestState(number) {
         const message = "Unexpected GitHub pull request response";
         if (!isInt(number) || number < 1)
@@ -424,6 +433,7 @@ export function createIssueTracker(options) {
         readIssue: async (number) => toPoolIssue(await getIssue(number), labels),
         isAvailable,
         hasOpenBlockers,
+        revisions,
         approvalRequestEvent,
         async workerClaimBoundary(number) {
             if (!actor)

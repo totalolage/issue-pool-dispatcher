@@ -518,6 +518,20 @@ test("recovery requires a live claim and rejects missing or competing PRs", asyn
   await expect(tracker.workerClaimBoundary!(42)).rejects.toThrow("already active");
 });
 
+describe("revisions", () => {
+  const revisions = (issue: unknown, ref: unknown) => createIssueTracker({
+    config: baseConfig, actor,
+    run: fakeRun([[path("repos/Acme/App/issues/7"), () => issue], [path("repos/Acme/App/git/ref/heads/main"), () => ref]]).run,
+  }).revisions!(7, "main");
+
+  test("reads the issue update time and the branch head, and rejects anything else", async () => {
+    const issue = { updated_at: "2026-12-26T12:00:00Z" };
+    expect(await revisions(issue, { object: { sha: "abc" } })).toEqual({ issue: issue.updated_at, base: "abc" });
+    expect(revisions({}, { object: { sha: "abc" } })).rejects.toThrow("Unexpected GitHub revision response");
+    expect(revisions(issue, { object: {} })).rejects.toThrow("Unexpected GitHub revision response");
+  });
+});
+
 describe("pullRequestState", () => {
   const restPull = (overrides: Record<string, unknown> = {}) => ({
     number: 7,
