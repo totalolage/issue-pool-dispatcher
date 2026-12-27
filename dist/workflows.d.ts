@@ -49,6 +49,8 @@ export interface PoolRunPayload {
     readonly enrolledBySource?: boolean | undefined;
     readonly event?: number | undefined;
 }
+/** An ISO 8601 time with a time zone in milliseconds, else `NaN`. `Date.parse` alone takes "0" and 31 February. */
+export declare function zonedTime(value: string): number;
 /** Run statuses that still hold or will hold work for an issue. */
 export declare const activeStatuses: ReadonlySet<string>;
 export declare function poolWorkflowNames(name: string): PoolWorkflowNames;

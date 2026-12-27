@@ -941,6 +941,39 @@ describe("intake", () => {
     expect(result.steps).toEqual(["repository", "dispatch-plan"]);
   });
 
+  test("a pause starts nothing until its time, then ends by itself", async () => {
+    const { t3 } = setup(baseConfig(), new FakeTracker([issue(3), issue(5, { approval: true, labels: ["approval-needed"] })]));
+    const key = "issue-pool/acme/paused-until";
+    t3.store.set(key, "2999-01-01T00:00:00Z");
+    const paused = await t3.execute("acme-intake", tick);
+    expect(paused).toMatchObject({ outcome: "skipped", reason: "new work paused until 2999-01-01T00:00:00.000Z" });
+    expect(paused.steps).toEqual(["repository", "dispatch-plan"]);
+    for (const value of [
+      "next week", "", "0", "2020", "2020-01-01", "2020-01-01T09:00:00", "2020-02-31T09:00:00Z", "2020-13-01T09:00:00Z",
+      "2020-01-01T25:00:00Z", "2020-01-01T09:00:00+25:00", " 2020-01-01T09:00:00Z",
+    ]) {
+      t3.store.set(key, value);
+      const invalid = await t3.execute("acme-intake", tick);
+      expect(invalid.outcome).toBe("stopped");
+      expect(invalid.reason).toContain(`is not an ISO 8601 time with a time zone: ${value}`);
+    }
+    t3.store.set(key, "2999-01-01T02:00+02:00");
+    expect((await t3.execute("acme-intake", tick)).reason).toBe("new work paused until 2999-01-01T00:00:00.000Z");
+    expect(t3.registry).toEqual([]);
+    t3.store.set(key, "2020-01-01T00:00:00Z");
+    expect((await t3.execute("acme-intake", tick)).steps).toContain("start/worker/3");
+  });
+
+  test("a paused pool still files issues", async () => {
+    const { t3 } = setup(baseConfig({
+      intake: { collectors: [{ name: "posthog", collect: async () => [signal("a")] }] },
+    }), new FakeTracker([issue(3)]));
+    t3.store.set("issue-pool/acme/paused-until", "2999-01-01T00:00:00Z");
+    const result = await t3.execute("acme-intake", tick);
+    expect(result.value).toMatchObject({ filed: 1, started: [], pausedUntil: "2999-01-01T00:00:00.000Z" });
+    expect(t3.registry).toEqual([]);
+  });
+
   test("starts workers priority-first within free capacity, keyed per issue", async () => {
     const tracker = new FakeTracker([issue(3), issue(9, { priority: true, labels: ["urgent", "planned"] }), issue(4)]);
     const { t3 } = setup(baseConfig(), tracker);

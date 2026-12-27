@@ -91,6 +91,14 @@ const sourceEnrollment = (issue: { readonly enrolledBySource?: boolean | undefin
   enrolledBySource: issue.enrolledBySource === true,
 });
 
+/** An ISO 8601 time with a time zone in milliseconds, else `NaN`. `Date.parse` alone takes "0" and 31 February. */
+export function zonedTime(value: string): number {
+  const match = /^(\d{4}-\d\d-\d\d)T\d\d:\d\d(:\d\d(\.\d{1,3})?)?(Z|[+-]\d\d:\d\d)$/.exec(value);
+  const day = match ? Date.parse(`${match[1]}T00:00:00Z`) : NaN;
+  if (Number.isNaN(day) || new Date(day).toISOString().slice(0, 10) !== match?.[1]) return NaN;
+  return Date.parse(value);
+}
+
 /** Run statuses that still hold or will hold work for an issue. */
 export const activeStatuses: ReadonlySet<string> = new Set(["running", "waiting", "paused"]);
 
@@ -330,6 +338,7 @@ export function registerPoolWorkflows(
     capacity: S.Number,
     blocked: S.Array(S.Number),
     skipped: S.Array(S.String),
+    pausedUntil: S.optional(S.String),
   });
   const Filed = S.Struct({ number: S.Number, url: S.String });
   const Admission = S.Struct({
@@ -1327,6 +1336,15 @@ export function registerPoolWorkflows(
         "dispatch-plan",
         { returns: DispatchSchema, retry },
         Effect.gen(function* () {
+          // A person can pause new starts until a set time. Nothing has to end the pause.
+          const pause = yield* store.entry(`${storePrefix}paused-until`, S.String).get;
+          if (Option.isSome(pause)) {
+            const until = zonedTime(pause.value);
+            if (Number.isNaN(until)) return yield* Effect.fail(new Error(`${storePrefix}paused-until is not an ISO 8601 time with a time zone: ${pause.value}`));
+            if (Date.now() < until) {
+              return { selected: [], capacity: 0, blocked: [], skipped: [], pausedUntil: new Date(until).toISOString() };
+            }
+          }
           // A busy host starts nothing; started runs re-check inside the agent pool.
           if (limits !== null) {
             const host = (yield* io(() => checkHostAdmission(limits, probe))) as AdmissionDecision;
@@ -1455,6 +1473,7 @@ export function registerPoolWorkflows(
         capacity: number;
         blocked: ReadonlyArray<number>;
         skipped: ReadonlyArray<string>;
+        pausedUntil?: string;
       };
 
       const started: number[] = [];
@@ -1479,7 +1498,7 @@ export function registerPoolWorkflows(
       }
 
       if (filed === 0 && appended === 0 && started.length === 0 && failedSources.length === 0 && failures.length === 0) {
-        return yield* skip("no new work");
+        return yield* skip(dispatch.pausedUntil ? `new work paused until ${dispatch.pausedUntil}` : "no new work");
       }
       if (failedSources.length > 0 || failures.length > 0) {
         yield* tags([...(failedSources.length > 0 ? ["collector-failed"] : []), ...(failures.length > 0 ? ["intake-failed"] : [])]);
@@ -1493,6 +1512,7 @@ export function registerPoolWorkflows(
         failures,
         blocked: dispatch.blocked,
         skipped: dispatch.skipped,
+        ...(dispatch.pausedUntil ? { pausedUntil: dispatch.pausedUntil } : {}),
       };
     }),
   );
