@@ -19,6 +19,14 @@ import { defaultAgentTiming, poolWorkflowsVersion, resolveAdmissionLimits, resol
 const sourceEnrollment = (issue) => ({
     enrolledBySource: issue.enrolledBySource === true,
 });
+/** An ISO 8601 time with a time zone in milliseconds, else `NaN`. `Date.parse` alone takes "0" and 31 February. */
+export function zonedTime(value) {
+    const match = /^(\d{4}-\d\d-\d\d)T\d\d:\d\d(:\d\d(\.\d{1,3})?)?(Z|[+-]\d\d:\d\d)$/.exec(value);
+    const day = match ? Date.parse(`${match[1]}T00:00:00Z`) : NaN;
+    if (Number.isNaN(day) || new Date(day).toISOString().slice(0, 10) !== match?.[1])
+        return NaN;
+    return Date.parse(value);
+}
 /** Run statuses that still hold or will hold work for an issue. */
 export const activeStatuses = new Set(["running", "waiting", "paused"]);
 const workflowName = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -1200,9 +1208,9 @@ export function registerPoolWorkflows(globals, config, options) {
             // A person can pause new starts until a set time. Nothing has to end the pause.
             const pause = yield* store.entry(`${storePrefix}paused-until`, S.String).get;
             if (Option.isSome(pause)) {
-                const until = Date.parse(pause.value);
+                const until = zonedTime(pause.value);
                 if (Number.isNaN(until))
-                    return yield* Effect.fail(new Error(`${storePrefix}paused-until is not a date: ${pause.value}`));
+                    return yield* Effect.fail(new Error(`${storePrefix}paused-until is not an ISO 8601 time with a time zone: ${pause.value}`));
                 if (Date.now() < until) {
                     return { selected: [], capacity: 0, blocked: [], skipped: [], pausedUntil: new Date(until).toISOString() };
                 }

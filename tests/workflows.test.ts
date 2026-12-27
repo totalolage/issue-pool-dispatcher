@@ -948,8 +948,18 @@ describe("intake", () => {
     const paused = await t3.execute("acme-intake", tick);
     expect(paused).toMatchObject({ outcome: "skipped", reason: "new work paused until 2999-01-01T00:00:00.000Z" });
     expect(paused.steps).toEqual(["repository", "dispatch-plan"]);
-    t3.store.set(key, "next week");
-    expect(await t3.execute("acme-intake", tick)).toMatchObject({ outcome: "stopped", reason: expect.stringContaining("is not a date: next week") });
+    for (const value of [
+      "next week", "", "0", "2020", "2020-01-01", "2020-01-01T09:00:00", "2020-02-31T09:00:00Z", "2020-13-01T09:00:00Z",
+      "2020-01-01T25:00:00Z", "2020-01-01T09:00:00+25:00", " 2020-01-01T09:00:00Z",
+    ]) {
+      t3.store.set(key, value);
+      const invalid = await t3.execute("acme-intake", tick);
+      expect(invalid.outcome).toBe("stopped");
+      expect(invalid.reason).toContain(`is not an ISO 8601 time with a time zone: ${value}`);
+    }
+    t3.store.set(key, "2999-01-01T02:00+02:00");
+    expect((await t3.execute("acme-intake", tick)).reason).toBe("new work paused until 2999-01-01T00:00:00.000Z");
+    expect(t3.registry).toEqual([]);
     t3.store.set(key, "2020-01-01T00:00:00Z");
     expect((await t3.execute("acme-intake", tick)).steps).toContain("start/worker/3");
   });
