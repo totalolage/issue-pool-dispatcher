@@ -941,6 +941,29 @@ describe("intake", () => {
     expect(result.steps).toEqual(["repository", "dispatch-plan"]);
   });
 
+  test("a pause starts nothing until its time, then ends by itself", async () => {
+    const { t3 } = setup(baseConfig(), new FakeTracker([issue(3), issue(5, { approval: true, labels: ["approval-needed"] })]));
+    const key = "issue-pool/acme/paused-until";
+    t3.store.set(key, "2999-01-01T00:00:00Z");
+    const paused = await t3.execute("acme-intake", tick);
+    expect(paused).toMatchObject({ outcome: "skipped", reason: "new work paused until 2999-01-01T00:00:00.000Z" });
+    expect(paused.steps).toEqual(["repository", "dispatch-plan"]);
+    t3.store.set(key, "next week");
+    expect(await t3.execute("acme-intake", tick)).toMatchObject({ outcome: "stopped", reason: expect.stringContaining("is not a date: next week") });
+    t3.store.set(key, "2020-01-01T00:00:00Z");
+    expect((await t3.execute("acme-intake", tick)).steps).toContain("start/worker/3");
+  });
+
+  test("a paused pool still files issues", async () => {
+    const { t3 } = setup(baseConfig({
+      intake: { collectors: [{ name: "posthog", collect: async () => [signal("a")] }] },
+    }), new FakeTracker([issue(3)]));
+    t3.store.set("issue-pool/acme/paused-until", "2999-01-01T00:00:00Z");
+    const result = await t3.execute("acme-intake", tick);
+    expect(result.value).toMatchObject({ filed: 1, started: [], pausedUntil: "2999-01-01T00:00:00.000Z" });
+    expect(t3.registry).toEqual([]);
+  });
+
   test("starts workers priority-first within free capacity, keyed per issue", async () => {
     const tracker = new FakeTracker([issue(3), issue(9, { priority: true, labels: ["urgent", "planned"] }), issue(4)]);
     const { t3 } = setup(baseConfig(), tracker);

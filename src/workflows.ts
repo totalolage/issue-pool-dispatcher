@@ -330,6 +330,7 @@ export function registerPoolWorkflows(
     capacity: S.Number,
     blocked: S.Array(S.Number),
     skipped: S.Array(S.String),
+    pausedUntil: S.optional(S.String),
   });
   const Filed = S.Struct({ number: S.Number, url: S.String });
   const Admission = S.Struct({
@@ -1327,6 +1328,15 @@ export function registerPoolWorkflows(
         "dispatch-plan",
         { returns: DispatchSchema, retry },
         Effect.gen(function* () {
+          // A person can pause new starts until a set time. Nothing has to end the pause.
+          const pause = yield* store.entry(`${storePrefix}paused-until`, S.String).get;
+          if (Option.isSome(pause)) {
+            const until = Date.parse(pause.value);
+            if (Number.isNaN(until)) return yield* Effect.fail(new Error(`${storePrefix}paused-until is not a date: ${pause.value}`));
+            if (Date.now() < until) {
+              return { selected: [], capacity: 0, blocked: [], skipped: [], pausedUntil: new Date(until).toISOString() };
+            }
+          }
           // A busy host starts nothing; started runs re-check inside the agent pool.
           if (limits !== null) {
             const host = (yield* io(() => checkHostAdmission(limits, probe))) as AdmissionDecision;
@@ -1455,6 +1465,7 @@ export function registerPoolWorkflows(
         capacity: number;
         blocked: ReadonlyArray<number>;
         skipped: ReadonlyArray<string>;
+        pausedUntil?: string;
       };
 
       const started: number[] = [];
@@ -1479,7 +1490,7 @@ export function registerPoolWorkflows(
       }
 
       if (filed === 0 && appended === 0 && started.length === 0 && failedSources.length === 0 && failures.length === 0) {
-        return yield* skip("no new work");
+        return yield* skip(dispatch.pausedUntil ? `new work paused until ${dispatch.pausedUntil}` : "no new work");
       }
       if (failedSources.length > 0 || failures.length > 0) {
         yield* tags([...(failedSources.length > 0 ? ["collector-failed"] : []), ...(failures.length > 0 ? ["intake-failed"] : [])]);
@@ -1493,6 +1504,7 @@ export function registerPoolWorkflows(
         failures,
         blocked: dispatch.blocked,
         skipped: dispatch.skipped,
+        ...(dispatch.pausedUntil ? { pausedUntil: dispatch.pausedUntil } : {}),
       };
     }),
   );
